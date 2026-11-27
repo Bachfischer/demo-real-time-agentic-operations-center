@@ -6,7 +6,8 @@
 -- Reads both sources from the earliest offset, so it replays the history ops-sim has built
 -- (up to 24 hours): there is nothing to train, so its verdicts are right from the first row.
 -- Running it twice writes every window twice. To change the query and start clean, run
--- `uv run reset-health`, then run the new INSERT.
+-- `uv run reset`, then run the new INSERT. reset also drops the agents, so create them again
+-- (4.2) before their INSERTs (4.3).
 INSERT INTO `service_error_rate`
 WITH enriched AS (
   SELECT

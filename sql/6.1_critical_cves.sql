@@ -13,11 +13,12 @@
 -- are named rather than `SELECT *`, to show that a finding moves as it is (the INSERT is
 -- positional).
 -- Reads cve_scans from the earliest offset, the table's default, so it replays the findings
--- ops-sim has written (up to 24 hours). The filter is cheap, and the security agent reads
--- critical_cves from the latest offset: start 6.4's INSERT once this one has caught up, and
--- the replay costs no model call and no patch.
--- Running it twice copies every finding twice. To start clean, run `uv run reset-health`,
--- then run this INSERT again.
+-- ops-sim has written (up to 24 hours). The filter is cheap; the security agent reads
+-- critical_cves from the earliest offset too (D-071), so every replayed critical finding costs
+-- a model call, and a PATCH a call to the patch agent.
+-- Running it twice copies every finding twice. To start clean, run `uv run reset`, then run
+-- this INSERT again. reset also drops the agents, the tool and the connection, so create them
+-- again (6.2, 6.3) before 6.4's INSERT.
 INSERT INTO `critical_cves`
 SELECT `event_time`, `finding_id`, `repository`, `cve_id`, `package`, `installed_version`,
   `fixed_version`, `cvss_score`, `finding`

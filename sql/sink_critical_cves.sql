@@ -16,7 +16,7 @@
 -- so a committed reader of this table would see each finding up to a minute late, and the
 -- security agent would wait that long for every critical one (D-063). Delete cleanup (not
 -- compaction) with 24h matches the source tables and is what lets `uv run reset` and
--- `uv run reset-health` empty the topic with delete-records. One bucket keeps the order.
+-- `uv run reset-all` empty the topic with delete-records. One bucket keeps the order.
 -- IF NOT EXISTS never changes an existing table: a changed DDL needs a DROP TABLE first.
 
 CREATE TABLE IF NOT EXISTS `critical_cves` (

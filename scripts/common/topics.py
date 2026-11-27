@@ -1,4 +1,4 @@
-"""Empty Kafka topics without dropping them: the shared half of `reset` and `reset-health`.
+"""Empty Kafka topics without dropping them: the shared half of `reset` and `reset-all`.
 
 Every workshop topic has delete cleanup (the DDL in `sql/` sets it), so Kafka's
 delete-records call can move each partition's start offset up to its end. The topic,

@@ -7,9 +7,9 @@
 -- previous version is rolled back.
 --
 -- Same shape as 4.3_insert_release_agent.sql, which explains the rest: the filter sits below
--- the LATERAL join (one agent call per flagged row), the table is read from the latest
--- offset (starting the statement replays no history through the model), and a failed or
--- out-of-set answer becomes INVALID, and the last column, ticket_id, is null.
+-- the LATERAL join (one agent call per flagged row), the table is read from the earliest
+-- offset (a start replays up to 24 hours of the table through the model, D-071), and a failed
+-- or out-of-set answer becomes INVALID, and the last column, ticket_id, is null.
 INSERT INTO `remediation_decisions`
 SELECT
   h.`window_end`,
@@ -29,7 +29,7 @@ SELECT
   CAST(NULL AS STRING)
 FROM (
   SELECT *
-  FROM `service_error_rate` /*+ OPTIONS('scan.startup.mode'='latest-offset') */
+  FROM `service_error_rate` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
   WHERE `error_status` = 'HIGH'
 ) h,
 LATERAL TABLE(AI_RUN_AGENT(

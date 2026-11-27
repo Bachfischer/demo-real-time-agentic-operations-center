@@ -220,7 +220,8 @@ and `patch_decisions`' Real-Time Context Engine topic.
 each stack applied before that:
 
 1. Stop the statements that write `remediation_decisions`: the developer's lab 4.3
-   `INSERT`s (`uv run reset-health` deletes them).
+   `INSERT`s (`uv run reset` deletes them, and drops the agents, which lab 4.2 creates
+   again).
 2. In a Flink SQL workspace of that environment (database `RIVER-OOPS-DEMO-CLUSTER`), run
    ``DROP TABLE `remediation_decisions`;``.
 3. Re-run the `plan -out` / `apply` / `rm` commands above. Its statement's SQL changed, so
@@ -368,20 +369,22 @@ a `demo` workspace in this folder, with its own variables file.
 `confluent flink statement list` then shows the ten `INSERT`s `RUNNING` and the other 22
 statements `COMPLETED`.
 
-**Only on empty topics.** Turn `deploy_labs` on only in the apply that creates the demo
-environment, or right after `uv run reset`, and never where `ops-sim` has already written
-data. The order the statements start in matters:
-- 2.2, 2.5, 5.1 and 6.1 replay their sources from the earliest offset;
-- the agents' `INSERT`s read from the latest offset;
-- Terraform starts each statement once the one before is running, not once it has caught up.
+**Only on empty output topics.** Turn `deploy_labs` on only in the apply that creates the
+demo environment, or right after `uv run reset` or `uv run reset-all`. Over output topics that
+already hold rows, every replayed row would be written a second time. Every lab `INSERT` reads
+from the earliest offset (D-071):
+- 2.2, 2.5, 5.1 and 6.1 replay their sources, up to the 24 hours the topics keep;
+- the agents' `INSERT`s replay what those write, so the order Terraform starts them in (each
+  once the one before is running, not once it has caught up) doesn't matter.
 
-Over existing data, the agents would call the model for every replayed anomaly, P1 and
-critical finding, and the security agent would call the patch agent for the ones it patches.
+Over source data `ops-sim` has already written, the agents call the model for every replayed
+anomaly, P1 and critical finding, and the security agent calls the patch agent for the ones
+it patches, before they reach the live data and the wall catches up.
 
 ### Starting the demo over
 
-1. Stop `ops-sim`, then run `uv run reset`. It stops every statement, drops the five agents,
-   then lab 6.2's tool and connection, and empties all fourteen topics.
+1. Stop `ops-sim`, then run `uv run reset-all`. It stops every statement, drops the five
+   agents, then lab 6.2's tool and connection, and empties all fourteen topics.
 2. Check that the patch agent and its tunnel are still running. If the tunnel's URL has
    changed, put the new one in `demo.tfvars` as `patch_agent_url`.
 3. Re-apply in the `demo` workspace, with the five agents, the connection and the tool
@@ -405,8 +408,12 @@ critical finding, and the security agent would call the patch agent for the ones
     The plan says `17 to add, 0 to change, 7 to destroy`.
 4. Start `ops-sim` again.
 
-Don't use `uv run reset-health` and an apply instead: it empties only the output topics, so
-the sources' history would replay through the agents.
+To keep the sources' history, and `ops-sim` running, use `uv run reset` in step 1 instead,
+and skip step 4. It drops the same agents, tool and connection and empties only the seven
+output topics, and it deletes the completed `CREATE` statements too, so a plain
+`terraform apply -var-file=demo.tfvars` in the `demo` workspace starts all seventeen again,
+with no `-replace`. The agents then replay up to 24 hours of the sources through the model,
+and the patch agent, before the wall catches up.
 
 The same steps bring in a lab's changed SQL, or a new tunnel URL. A plain apply would replace
 the changed statements in place: a replaced `INSERT` writes its output topic's rows a second

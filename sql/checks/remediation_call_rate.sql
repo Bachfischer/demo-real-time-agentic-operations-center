@@ -9,15 +9,17 @@
 -- The ticket legs (D-068) cost one call per ticket that reaches them: the classifier one per
 -- P1 ticket (`ticket_triage rows` tracks `p1_tickets rows`, about 1.2 a minute), the
 -- responder one per HIGH verdict (`ticket decisions` tracks `HIGH ticket_triage rows`). Both
--- agent INSERTs read from the latest offset, so the tickets that came in before one was
--- started have no row: a 5.2 started after 5.1's replay leaves `ticket_triage rows` behind
--- `p1_tickets rows` by that replay, and only the gap that keeps growing is a problem. P2
--- and P3 tickets cost nothing; `p1_tickets` holds none (lab 5.1's filter).
+-- agent INSERTs read from the earliest offset (D-071), so the tickets that came in before one
+-- was started get a row too: `ticket_triage rows` falls behind `p1_tickets rows` only while
+-- 5.2 works through its replay, one model call per P1, and only a gap that keeps growing
+-- once it has caught up is a problem. P2 and P3 tickets cost nothing; `p1_tickets` holds
+-- none (lab 5.1's filter).
 --
 -- Section 6 (D-070) works the same way: the security agent costs one call per critical
 -- finding (`patch_decisions rows` tracks `critical_cves rows`, about 1.2 a minute), and the
 -- patch agent on the laptop one call per PATCH decision (about half of them). Lab 6.4 reads
--- from the latest offset, like 5.2, so a gap left by 6.1's replay is expected. `PATCHED
+-- from the earliest offset, like 5.2, so a gap is expected only while it works through its
+-- replay, about 6 s a patch. `PATCHED
 -- decisions` short of `PATCH decisions` means PATCH decisions with no commit in their Patch
 -- line (patch_status FAILED): the call to the patch agent failed or timed out, or the
 -- security agent did not copy the reply exactly. A stopped patch agent shows up elsewhere:

@@ -52,7 +52,7 @@ variable "csp_hosted_model" {
 }
 
 variable "deploy_labs" {
-  description = "Also run the labs' 17 statements (the INSERTs and agents of labs 2.2 to 6.4, and lab 6.2's connection and tool) in every environment of this apply, for a demo environment (D-069). Never in the workshop's apply: attendees write these statements themselves. Turn it on only while the topics are empty, in the apply that creates the environment or right after `uv run reset` (README, \"A demo environment\"). Needs patch_agent_url."
+  description = "Also run the labs' 17 statements (the INSERTs and agents of labs 2.2 to 6.4, and lab 6.2's connection and tool) in every environment of this apply, for a demo environment (D-069). Never in the workshop's apply: attendees write these statements themselves. Turn it on only while the output topics are empty: in the apply that creates the environment, or right after `uv run reset` or `uv run reset-all` (README, \"A demo environment\"). Every lab INSERT reads from the earliest offset (D-071), so the agents replay the sources' history through the model. Needs patch_agent_url."
   type        = bool
   default     = false
 }

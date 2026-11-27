@@ -707,20 +707,24 @@ resource "confluent_flink_statement" "llm_textgen_model" {
 # the connection and the tool, D-070), and tests/test_platform_team_sync.py checks the copies
 # character for character. The one difference is lab 6.2's endpoint, patch_agent_url.
 #
-# Turn deploy_labs on only while the environment's topics are empty: in the apply that
-# creates the environment, or right after `uv run reset`. The agent INSERTs (4.3, 5.2, 5.3
-# and 6.4) read from the latest offset, while 2.2, 2.5, 5.1 and 6.1 replay their sources, and
-# depends_on waits only until the statement before is RUNNING, not until it has caught up.
-# Started over data that is already there, the agents would call the model for every
-# replayed anomaly, P1 and critical finding.
+# Turn deploy_labs on only while the environment's output topics are empty: in the apply that
+# creates the environment, or right after `uv run reset` (or `uv run reset-all`, which empties
+# the source topics too). Every INSERT reads from the earliest offset (D-071): 2.2, 2.5, 5.1
+# and 6.1 replay their sources, up to the 24 hours they keep, and the agent INSERTs (4.3, 5.2,
+# 5.3 and 6.4) replay what those write, so the agents call the model for every replayed
+# anomaly, P1 and critical finding, and 6.4 the patch agent for every PATCH. depends_on waits
+# only until the statement before is RUNNING, not until it has caught up, which no longer
+# matters: each agent INSERT catches up on whatever its table holds.
 #
 # Every statement here is replaced when its SQL changes (the provider's statement argument
 # forces a new resource): a replaced INSERT replays into its output topic, and a replaced
 # CREATE AGENT, CREATE TOOL or CREATE CONNECTION fails while its object exists, since an
 # agent, like a table, outlives the statement that created it. They have no IF NOT EXISTS
-# here, as in sql/. So after `uv run reset`, which stops the INSERTs and drops the agents, the
-# tool and the connection, re-apply with -replace on the five create_*_agent statements and
-# lab 6.2's connection and tool: platform-team/README.md, "A demo environment".
+# here, as in sql/. `uv run reset` deletes these statements, the completed CREATEs included,
+# and drops the agents, the tool and the connection, so a plain apply runs all seventeen
+# again. `uv run reset-all` drops the same objects but deletes only the running statements,
+# so after it re-apply with -replace on the five create_*_agent statements and lab 6.2's
+# connection and tool: platform-team/README.md, "A demo environment".
 
 # Lab 2.2 (sql/2.2_service_error_rate.sql): web-gateway's error-rate rule, written to service_error_rate.
 resource "confluent_flink_statement" "insert_service_error_rate" {
@@ -1058,7 +1062,7 @@ resource "confluent_flink_statement" "insert_release_agent_errors" {
       CAST(NULL AS STRING)
     FROM (
       SELECT *
-      FROM `service_error_rate` /*+ OPTIONS('scan.startup.mode'='latest-offset') */
+      FROM `service_error_rate` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
       WHERE `error_status` = 'HIGH'
     ) h,
     LATERAL TABLE(AI_RUN_AGENT(
@@ -1118,7 +1122,7 @@ resource "confluent_flink_statement" "insert_release_agent" {
       CAST(NULL AS STRING)
     FROM (
       SELECT *
-      FROM `service_health` /*+ OPTIONS('scan.startup.mode'='latest-offset') */
+      FROM `service_health` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
       WHERE `latency_status` = 'HIGH' AND `traffic_status` NOT IN ('HIGH', 'LOW')
     ) h,
     LATERAL TABLE(AI_RUN_AGENT(
@@ -1178,7 +1182,7 @@ resource "confluent_flink_statement" "insert_capacity_agent" {
       CAST(NULL AS STRING)
     FROM (
       SELECT *
-      FROM `service_health` /*+ OPTIONS('scan.startup.mode'='latest-offset') */
+      FROM `service_health` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
       WHERE `traffic_status` IN ('HIGH', 'LOW')
     ) h,
     LATERAL TABLE(AI_RUN_AGENT(
@@ -1333,7 +1337,7 @@ resource "confluent_flink_statement" "insert_ticket_classifier" {
       a.`agent_response`
     FROM (
       SELECT *
-      FROM `p1_tickets` /*+ OPTIONS('scan.startup.mode'='latest-offset') */
+      FROM `p1_tickets` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
     ) t,
     LATERAL TABLE(AI_RUN_AGENT(
       'ticket_classifier',
@@ -1467,7 +1471,7 @@ resource "confluent_flink_statement" "insert_ticket_responder" {
       tr.`ticket_id`
     FROM (
       SELECT *
-      FROM `ticket_triage` /*+ OPTIONS('scan.startup.mode'='latest-offset') */
+      FROM `ticket_triage` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
       WHERE `severity` = 'HIGH'
     ) tr,
     LATERAL TABLE(AI_RUN_AGENT(
@@ -1748,7 +1752,7 @@ resource "confluent_flink_statement" "insert_security_agent" {
       a.`agent_response`
     FROM (
       SELECT *
-      FROM `critical_cves` /*+ OPTIONS('scan.startup.mode'='latest-offset') */
+      FROM `critical_cves` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
     ) f,
     LATERAL TABLE(AI_RUN_AGENT(
       'security_agent',

@@ -590,9 +590,10 @@ def _render_decisions(rep: DecisionReport, source: str, details: bool) -> None:
         f"out of {cov.total_rows} rows"
     )
     console.print(
-        f"    [dim]counted from {_t(cov.counted_from)}, the first decision: the INSERTs read "
-        f"service_health from the latest offset, so anomalies from before the agents were "
-        f"created have no decision by design.[/dim]"
+        f"    [dim]counted from {_t(cov.counted_from)}, the first health row: the INSERTs read "
+        f"service_health from the earliest offset, so anomalies from before the agents were "
+        f"created get a decision too. While the agents still work through that replay, the "
+        f"ones they have not reached show as missing: run evaluate again once they catch up.[/dim]"
     )
     if cov.in_flight:
         console.print(f"    [dim]{cov.in_flight} anomalous rows are too recent to have a decision yet.[/dim]")

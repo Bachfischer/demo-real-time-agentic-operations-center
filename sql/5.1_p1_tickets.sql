@@ -10,11 +10,11 @@
 -- positional). Reporters over-prioritise, so a P1 is not always a real outage: the
 -- classifier (5.2) recovers the real severity.
 -- Reads support_tickets from the earliest offset, the table's default, so it replays the
--- tickets ops-sim has written (up to 24 hours). The filter is cheap, and the agents downstream
--- read from the latest offset: start 5.2's INSERT once this one has caught up, and the replay
--- costs no model call.
--- Running it twice copies every P1 twice. To start clean, run `uv run reset-health`, then
--- run this INSERT again.
+-- tickets ops-sim has written (up to 24 hours). The filter is cheap; the agents downstream
+-- read from the earliest offset too (D-071), so every replayed P1 costs a classifier call.
+-- Running it twice copies every P1 twice. To start clean, run `uv run reset`, then run this
+-- INSERT again. reset also drops the agents, so create them again (5.2, 5.3) before their
+-- INSERTs.
 INSERT INTO `p1_tickets`
 SELECT `event_time`, `ticket_id`, `source`, `service_name`, `priority`, `subject`, `description`
 FROM `support_tickets`

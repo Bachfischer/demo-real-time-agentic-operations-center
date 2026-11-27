@@ -123,7 +123,7 @@ def test_calls_track_anomalous_rows_not_windows():
     ]
     cov = _score(decisions, rows, []).coverage
     assert (cov.expected, cov.decided) == (2, 2)
-    assert cov.total_rows == 90  # counted from the first decision, at window 10
+    assert cov.total_rows == 100  # counted from the first health row, not the first decision
     assert cov.missing == [] and cov.unexpected == []
 
 
@@ -134,14 +134,21 @@ def test_an_anomalous_row_without_a_decision_is_missing_unless_it_is_recent():
     assert cov.in_flight == 1  # window 98 closes inside the in-flight tail
 
 
-def test_anomalies_from_before_the_agents_started_are_not_missing():
-    """The INSERTs read service_health from the latest offset, so windows older than the
-    first decision were never offered to an agent."""
+def test_anomalies_from_before_the_first_decision_are_missing():
+    """D-071: the INSERTs read service_health from the earliest offset, so every row in range was
+    offered to an agent, those older than the first decision too."""
     rows = _series("checkout", 100, {10: {"lat": "HIGH"}, 60: {"lat": "HIGH"}})
     cov = _score([_dec("checkout", 60)], rows, []).coverage
-    assert cov.counted_from == T0 + 610
-    assert (cov.expected, cov.decided) == (1, 1)
-    assert cov.missing == []
+    assert cov.counted_from == T0 + 10
+    assert (cov.expected, cov.decided) == (2, 1)
+    assert cov.missing == [("checkout", T0 + 110, RELEASE_AGENT)]
+
+
+def test_coverage_starts_at_the_first_health_row_inside_the_range():
+    rows = _series("checkout", 100, {10: {"lat": "HIGH"}, 60: {"lat": "HIGH"}})
+    cov = _score([_dec("checkout", 60)], rows, [], frm=T0 + 300).coverage
+    assert cov.counted_from == T0 + 300
+    assert (cov.expected, cov.decided) == (1, 1) and cov.missing == []
 
 
 def test_coverage_is_empty_when_no_agent_ever_answered():
@@ -401,11 +408,11 @@ def _ticket_decision(k):
                 ticket_id=f"ZD-{48215 + k}")  # fmt: skip
 
 
-def test_a_ticket_decision_is_never_an_unexpected_metric_decision_and_never_moves_counted_from():
+def test_a_ticket_decision_is_never_an_unexpected_metric_decision():
     rows = _series("payments", 100, {60: {"lat": "HIGH"}})
     rep = _score([_ticket_decision(5), _dec("payments", 60), _ticket_decision(80)], rows, [])
     assert rep.total_decisions == 1
-    assert rep.coverage.counted_from == T0 + 610
+    assert rep.coverage.counted_from == T0 + 10 and rep.coverage.missing == []
     assert rep.coverage.unexpected == []
     assert [d.service_name for d in rep.outside] == ["payments"] and set(rep.agents) == {RELEASE_AGENT}
 

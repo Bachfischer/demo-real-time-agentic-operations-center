@@ -18,7 +18,7 @@
 -- The same options as p1_tickets, 5 s watermark included. Read-uncommitted matters here
 -- too: a committed reader would see each verdict up to a minute late, and the responder
 -- would wait that long (D-063). Delete cleanup (not compaction) with 24h is what lets
--- `uv run reset` and `uv run reset-health` empty the topic with delete-records. One
+-- `uv run reset` and `uv run reset-all` empty the topic with delete-records. One
 -- bucket keeps the order. IF NOT EXISTS never changes an existing table: a changed DDL
 -- needs a DROP TABLE first.
 

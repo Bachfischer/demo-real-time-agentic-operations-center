@@ -1252,7 +1252,7 @@ the topics it has just emptied. A statement that stays up is reported as a probl
 **Resolved by D-069.** The replacement is the platform team's `deploy_labs`, for a demo
 environment only; attendees still start the labs themselves.
 
-### D-052 · DECISION · `uv run reset-health`: a clean slate for the detection and the agents
+### D-052 · DECISION · `uv run reset-health`: a clean slate for the detection and the agents (superseded by D-071)
 **What.** An attendee who improves their `service_health` query and re-runs the INSERT
 appends a second copy of the replayed history; there was no easy way back to a clean slate.
 **Choice.** A new command, for attendees. It deletes every running statement whose SQL is
@@ -4042,3 +4042,94 @@ critical findings, the oldest pill dropped at 1440 px and all three shown at 820
 hover and focus with the tooltip and the dimming, focus on a diamond whose pill has dropped, the axis
 at 600 px, and the three service rows. Those rows, checkout's ticket timeline included, are the same PNG byte for byte
 and the same DOM as HEAD's page draws them from HEAD's state, at 1440 and 820 px in twelve scenes.
+
+### D-071 · DECISION · `uv run reset` empties the output topics for another try; every INSERT reads from the earliest offset
+**What.** Participants should be able to reset again and again while they improve their
+algorithms: the output topics emptied, the topics ops-sim writes left alone, and every
+statement rebuilt over the whole history. Before this, `uv run reset` was a full wipe that
+emptied the source topics too and refused to run beside ops-sim. `uv run reset-health`
+(D-052) came close but kept the agents. The six agent INSERTs read from the latest offset,
+so after a reset they only saw new rows.
+**Options.** Decided with the user in a grilling session on 2026-11-27 (two rounds). The
+branches that mattered:
+- Two commands or one. → One: the new `reset` replaces `reset-health`, which is removed.
+- Archive the full wipe as a runnable entry point, as an unwired file, or in git history only.
+  → Runnable, as `uv run reset-all`, with its tests. It shares the topic lists, so it stays
+  correct at no cost.
+- Which topics are emptied. → Only the seven output topics. The seven ops-sim topics
+  (`service_metrics`, `service_deployments`, `service_incidents`, `support_tickets`,
+  `ticket_answer_key`, `cve_scans`, `cve_answer_key`) are never touched. Tables a
+  participant creates are not touched either: reset would also have to delete the statements
+  writing them, and a `CREATE TABLE AS` cannot run again while its table exists.
+- Which statements are deleted. → Every statement, in any phase, that inserts into an output
+  table or names one of the five agents, `patch_agent_tool` or `patch_agent_connection`.
+  Statements already finished are deleted too, so the list ends up clean. A participant's
+  other statements keep running. (The old reset deleted every running statement in the
+  environment, ad-hoc SELECTs included.)
+- Keep or drop the agents, the tool and the connection. → Drop them: participants may change
+  them locally and create them again.
+- A statement that won't go away. → Nothing is dropped or emptied, and reset exits nonzero,
+  as `reset-health` did, so no INSERT writes into a freshly emptied topic.
+- `latest-offset`, `earliest-offset` or a bounded replay for the agent INSERTs. →
+  `earliest-offset`, accepting more model calls and an ops wall that shows misses until the
+  agents have caught up.
+**Choice.**
+- `uv run reset`:
+  1. does not look for ops-sim and leaves `generator_state.json` alone;
+  2. prints each target statement's SQL, then deletes it;
+  3. waits up to 60 s for them to go;
+  4. drops the five agents, then the tool, then the connection;
+  5. empties the seven output topics;
+  6. ends with the rebuild steps (CREATE before INSERT, `uv run patch-agent` and its tunnel
+     before 6.2) and a warning about the catch-up.
+
+  Statements are matched on their text, with comments ignored. A name inside a
+  `COMMENT '...'` clause doesn't count: the platform team's `remediation_decisions` DDL names
+  three agents in its column comments, and deleting its `CREATE TABLE` statement would take a
+  Terraform resource away (D-050). A name passed as a string, as in `AI_RUN_AGENT('…')`, does
+  count.
+- `uv run reset-all` is the old `reset`, renamed and otherwise unchanged.
+- The six agent INSERTs (4.3 ×3, 5.2, 5.3, 6.4) read their table from the earliest offset, like
+  2.2, 2.5, 5.1 and 6.1. The Terraform copies for a demo environment follow (D-069).
+- `evaluate` expects a decision for every anomalous row, no longer only for those after the
+  first decision.
+**Why.** A participant who changes their detection or an agent wants to see the new version
+over the whole history, not only over what arrives after the reset. Leaving the source topics
+alone keeps the shared timeline going: ops-sim runs all day, and its state file stays in step
+with the topics it numbers past (D-046, D-067, D-068, D-070).
+**Impact.** More model calls: every agent INSERT replays up to 24 h of its table at every
+start, and 6.4 calls the patch agent on the participant's laptop for every replayed critical
+finding, about 6 s each. Started before the patch agent and its tunnel are up, 6.4 writes
+`FAILED` for all of them. With `earliest-offset`, the only hard ordering rule left when
+rebuilding is CREATE before INSERT. In a demo environment (D-069), reset deletes the
+Terraform-run INSERTs and CREATEs too, so a plain apply runs them again; only after `reset-all`
+does the README still say to apply with `-replace`. Files:
+- Scripts: `scripts/reset.py` (new), `scripts/reset_all.py` (the old `reset.py`),
+  `scripts/reset_health.py` (removed), and `scripts/common/lab_objects.py` (new), which holds
+  the lab agents, tool and connection and the drops for both scripts. Also `pyproject.toml`
+  and the docstrings of `scripts/common/flink.py` and `topics.py`.
+- SQL: the six agent INSERTs, and the comments in 2.2, 2.5, 5.1, 6.1, the seven `sink_*.sql`
+  and `sql/checks/remediation_call_rate.sql`.
+- Platform team: `platform-team/modules/developer/statements.tf` (the six copies and the
+  comment above them), `platform-team/variables.tf` and `platform-team/README.md`.
+- Evaluate: `scripts/evaluation/decisions.py` and `scripts/evaluate.py`. Coverage is now
+  counted from the first health row in range, and stays empty when no metric decision exists
+  at all.
+
+Tests:
+- `tests/test_reset.py`, new, from `test_reset_health.py`. It covers the matcher both ways
+  (output INSERTs, lab object names, comments and `COMMENT` clauses), finished statements
+  deleted too, the order deletes → drops → empties, a stuck statement, and source topics and
+  state never touched.
+- `tests/test_reset_all.py`, the old `test_reset.py`.
+- `tests/test_agent_sql.py`, `tests/test_evaluate_decisions.py`, `tests/test_sql_pipeline.py`
+  (comments) and `tests/conftest.py`.
+
+**Pending (live check).** Statement delete, the drops and delete-records were tested only
+against fakes. In a participant environment with the labs running, check three things.
+`uv run reset` deletes exactly the output INSERTs and the agent statements, drops the agents,
+the tool and the connection, empties the seven output topics, and leaves ops-sim and the source
+topics alone. The rebuilt INSERTs fill the tables again with no duplicates. And how long the
+agents take to catch up on a full day's history. In a demo environment, also check that a plain
+apply after `reset` creates the deleted statements again: this assumes the provider drops a
+statement it can no longer find from the state, instead of failing.

@@ -7,7 +7,10 @@
 --
 -- The filter sits in a derived table *below* the LATERAL join on purpose: the agent is
 -- called once per anomalous row, not once per window. service_health is read from the
--- latest offset, so starting this statement does not replay history through the model.
+-- earliest offset, so a start replays the table's history, up to 24 hours, through the
+-- model: one call per anomalous row it holds, then the new ones as they come (D-071). After
+-- `uv run reset`, which empties the table and drops the agents, it fills again as lab 2.5's
+-- INSERT replays; create the agents again (4.2) before you start this.
 --
 -- An agent that failed (status other than SUCCESS) or answered outside its allowed set
 -- yields action = 'INVALID' (D-007); raw_response always keeps the full answer.
@@ -33,7 +36,7 @@ SELECT
   CAST(NULL AS STRING)
 FROM (
   SELECT *
-  FROM `service_health` /*+ OPTIONS('scan.startup.mode'='latest-offset') */
+  FROM `service_health` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
   WHERE `latency_status` = 'HIGH' AND `traffic_status` NOT IN ('HIGH', 'LOW')
 ) h,
 LATERAL TABLE(AI_RUN_AGENT(

@@ -1,12 +1,14 @@
 -- 6.4 Every critical finding to the security agent, and its decision into patch_decisions.
 --
--- It reads critical_cves, lab 6.1's output, from the latest offset. Every row is one call to
--- the security agent, which calls the model, and for a PATCH the patch agent on your laptop,
--- so starting it, or starting it again after a stop, never sends old findings to either of
--- them. Start it once 6.1 has caught up with its replay, with `uv run patch-agent` and its
--- tunnel running: the findings that came in before this INSERT started get no decision. There
--- is no filter here, because 6.1 already kept only the critical findings: about 1.2 calls a
--- minute, half of them PATCH.
+-- It reads critical_cves, lab 6.1's output, from the earliest offset (D-071). Every row is one
+-- call to the security agent, which calls the model, and for a PATCH the patch agent on your
+-- laptop, about 6 s a patch through your tunnel. So a start, or a start again after a stop,
+-- replays up to 24 hours of findings through both of them, and every finding in the table gets
+-- a decision, those from before this INSERT started too. Start `uv run patch-agent` and its
+-- tunnel first: every finding decided while it cannot be reached is written unpatched (see
+-- below), every replayed one included, and only `uv run reset` takes those rows back out.
+-- There is no filter here, because 6.1 already kept only the critical findings: about 1.2
+-- calls a minute once it has caught up, half of them PATCH.
 --
 -- Every critical finding is written, DISMISS ones included, so the ops wall sees each
 -- decision. The finding's time, id, repository, CVE and score are copied as they came.
@@ -40,8 +42,8 @@
 -- scores of 9.0 and above, never a null one.
 --
 -- Running it twice calls the agent, and the patch agent, twice for every finding, and writes
--- every decision twice. To start clean, run `uv run reset-health`, then 6.1 and this INSERT
--- again.
+-- every decision twice. To start clean, run `uv run reset`, which empties the table and drops
+-- the agents, the tool and the connection; then run 6.1, 6.2, 6.3 and this INSERT again.
 INSERT INTO `patch_decisions`
 SELECT
   f.`event_time`, f.`finding_id`, f.`repository`, f.`cve_id`, f.`cvss_score`,
@@ -75,7 +77,7 @@ SELECT
   a.`agent_response`
 FROM (
   SELECT *
-  FROM `critical_cves` /*+ OPTIONS('scan.startup.mode'='latest-offset') */
+  FROM `critical_cves` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 ) f,
 LATERAL TABLE(AI_RUN_AGENT(
   'security_agent',

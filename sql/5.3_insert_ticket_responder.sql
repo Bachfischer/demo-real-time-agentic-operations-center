@@ -7,9 +7,9 @@
 -- topic. So the responder is called once per HIGH ticket, about 0.6 a minute, and a customer
 -- shouting about a discount code stops at the classifier.
 --
--- It reads ticket_triage from the latest offset, so starting it, or starting it again after a
--- stop, never sends old tickets to the model again. The HIGH verdicts written before it
--- started get no decision.
+-- It reads ticket_triage from the earliest offset (D-071), so the HIGH verdicts written before
+-- it started get a decision too: a start replays up to 24 hours of verdicts, one model call per
+-- HIGH one, and so does starting it again after a stop.
 --
 -- remediation_decisions is the same fan-in table the three 4.3 legs write, so ops-sim, the ops
 -- wall and `uv run evaluate` read one table of decisions. A ticket decision is the one with a
@@ -49,7 +49,7 @@ SELECT
   tr.`ticket_id`
 FROM (
   SELECT *
-  FROM `ticket_triage` /*+ OPTIONS('scan.startup.mode'='latest-offset') */
+  FROM `ticket_triage` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
   WHERE `severity` = 'HIGH'
 ) tr,
 LATERAL TABLE(AI_RUN_AGENT(

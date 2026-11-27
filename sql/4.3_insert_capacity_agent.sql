@@ -6,7 +6,8 @@
 -- The agent answers INVESTIGATE_UPSTREAM for a drop and OBSERVE for more traffic than
 -- forecast (D-068), so it gets the count, the forecast and the band, and nothing to compute.
 -- Its Target line is always N/A, which NULLIF turns into a null target. The last column,
--- ticket_id, is null, as in the release legs.
+-- ticket_id, is null, as in the release legs. Like them, it reads service_health from the
+-- earliest offset, so a start replays up to 24 hours of anomalies through the model (D-071).
 INSERT INTO `remediation_decisions`
 SELECT
   h.`window_end`,
@@ -26,7 +27,7 @@ SELECT
   CAST(NULL AS STRING)
 FROM (
   SELECT *
-  FROM `service_health` /*+ OPTIONS('scan.startup.mode'='latest-offset') */
+  FROM `service_health` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
   WHERE `traffic_status` IN ('HIGH', 'LOW')
 ) h,
 LATERAL TABLE(AI_RUN_AGENT(

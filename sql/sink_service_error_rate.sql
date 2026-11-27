@@ -25,7 +25,7 @@
 --
 -- Append-only and read-uncommitted, like the other tables. Delete cleanup (not
 -- compaction) with 24h matches them and is what lets `uv run reset` and
--- `uv run reset-health` empty the topic with delete-records. One bucket keeps the
+-- `uv run reset-all` empty the topic with delete-records. One bucket keeps the
 -- order. No custom watermark: the default $rowtime is the Kafka record time the
 -- INSERT writes.
 

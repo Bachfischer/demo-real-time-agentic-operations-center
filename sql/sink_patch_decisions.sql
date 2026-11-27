@@ -22,7 +22,7 @@
 -- The same options as critical_cves, 5 s watermark included. Read-uncommitted matters here
 -- too: a committed reader would see each decision up to a minute late (D-063), and the
 -- wall would draw it that much later. Delete cleanup (not compaction) with 24h is what lets
--- `uv run reset` and `uv run reset-health` empty the topic with delete-records. One bucket
+-- `uv run reset` and `uv run reset-all` empty the topic with delete-records. One bucket
 -- keeps the order. IF NOT EXISTS never changes an existing table: a changed DDL needs a
 -- DROP TABLE first.
 

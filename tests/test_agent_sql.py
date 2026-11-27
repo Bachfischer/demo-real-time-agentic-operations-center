@@ -320,7 +320,7 @@ def test_the_shouting_example_is_low_for_one_customer_while_checkout_works():
 
 def test_the_classifier_insert_writes_every_p1_ticket_to_ticket_triage():
     """One statement; every P1 is classified and written, LOW ones included, so the wall and
-    `evaluate` see each verdict. The latest offset is checked with the other INSERTs."""
+    `evaluate` see each verdict. The earliest offset is checked with the other INSERTs."""
     sql = read(CLASSIFIER_INSERT)
     body = sql[sql.index("INSERT INTO") :]
     assert body.startswith("INSERT INTO `ticket_triage`\nSELECT\n")
@@ -449,7 +449,7 @@ def test_each_responder_example_reason_names_its_cue():
 def test_the_responder_insert_turns_every_high_verdict_into_a_decision():
     """One statement, from ticket_triage into remediation_decisions. The HIGH filter is here,
     as the error-rate leg's is: 5.2 writes every verdict, and there is no high-severity topic.
-    The latest offset and the filter below the join are checked with the other INSERTs."""
+    The earliest offset and the filter below the join are checked with the other INSERTs."""
     sql = read(RESPONDER_INSERT)
     body = sql[sql.index("INSERT INTO") :]
     assert body.startswith("INSERT INTO `remediation_decisions`\nSELECT\n")
@@ -916,7 +916,7 @@ def _decision(answer: str | None, status: str = "SUCCESS", finding: dict | None 
 
 def test_the_security_insert_writes_a_decision_for_every_critical_finding():
     """One statement, from critical_cves into patch_decisions, with no filter: lab 6.1 kept only the
-    critical findings, and each one is decided and written, DISMISS ones included. The latest
+    critical findings, and each one is decided and written, DISMISS ones included. The earliest
     offset is checked with the other INSERTs."""
     sql = read(SECURITY_INSERT)
     body = sql[sql.index("INSERT INTO") :]
@@ -1087,14 +1087,15 @@ def test_the_insert_reads_back_every_answer_the_security_agent_is_shown():
 
 
 def test_the_security_insert_header_says_what_it_costs_and_how_its_times_compare():
-    """The header: the latest offset (every row is a model call, and on PATCH a call to the laptop),
-    patch_status worked out here, two runs writing every decision twice, and the time zones
-    checked: event_time and TO_TIMESTAMP both hold UTC."""
+    """The header: the earliest offset (every replayed row is a model call, and on PATCH a call to
+    the laptop, so the patch agent starts first), patch_status worked out here, two runs writing
+    every decision twice, and the time zones checked: event_time and TO_TIMESTAMP both hold UTC."""
     sql = read(SECURITY_INSERT)
     header = " ".join(line.removeprefix("--").strip() for line in sql[: sql.index("INSERT INTO")].splitlines())
     assert header.startswith("6.4 ")
-    for words in ("from the latest offset", "the patch agent on your laptop", "patch_status is worked out here",
-                  "writes every decision twice", "TO_TIMESTAMP", "UTC+0", "event_time"):  # fmt: skip
+    for words in ("from the earliest offset", "the patch agent on your laptop", "tunnel first",
+                  "patch_status is worked out here", "writes every decision twice", "TO_TIMESTAMP",
+                  "UTC+0", "event_time"):  # fmt: skip
         assert words in header, words
 
 
@@ -1189,10 +1190,13 @@ def test_insert_filters_below_the_lateral_join(name):
 
 
 @pytest.mark.parametrize("name", INSERTS)
-def test_insert_reads_its_table_from_the_latest_offset(name):
-    """Brief 5.5: starting a statement must not replay history through the model."""
+def test_insert_reads_its_table_from_the_earliest_offset(name):
+    """D-071: a start, or a start after `uv run reset`, replays the table through the model, so
+    every row it holds gets a decision and the reset-and-iterate loop sees the whole history."""
     _, table = INSERTS[name]
-    assert f"`{table}` /*+ OPTIONS('scan.startup.mode'='latest-offset') */" in read(name)
+    sql = read(name)
+    assert f"`{table}` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */" in sql
+    assert "latest-offset" not in sql
 
 
 @pytest.mark.parametrize("name", INSERTS)
@@ -1253,7 +1257,7 @@ def test_table_is_append_only_and_readable_before_commit(table_sql):
 
 
 def test_table_is_created_by_the_platform_team_and_can_be_emptied(table_sql):
-    """D-050: Terraform runs this DDL, so it must be re-runnable; `reset` and `reset-health`
+    """D-050: Terraform runs this DDL, so it must be re-runnable; `reset` and `reset-all`
     empty the topic with delete-records, which needs delete cleanup."""
     assert "CREATE TABLE IF NOT EXISTS `remediation_decisions`" in table_sql
     assert "'kafka.cleanup-policy' = 'delete'" in table_sql

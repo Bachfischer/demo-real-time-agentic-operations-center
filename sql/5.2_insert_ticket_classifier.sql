@@ -1,10 +1,10 @@
 -- 5.2 Every P1 ticket to the ticket classifier, and its verdict into ticket_triage.
 --
--- It reads p1_tickets, lab 5.1's output, from the latest offset, so starting it, or starting
--- it again after a stop, never re-classifies old tickets with fresh model calls. Start it once
--- 5.1 has caught up with its replay: the P1s that came in before this INSERT started get no
--- verdict. There is no filter here, because 5.1 already kept only the P1s: every row is one
--- agent call, about 1.2 a minute.
+-- It reads p1_tickets, lab 5.1's output, from the earliest offset (D-071), so every P1 in the
+-- table gets a verdict, those from before this INSERT started too: a start replays up to 24
+-- hours of P1s through the model, and so does starting it again after a stop. There is no
+-- filter here, because 5.1 already kept only the P1s: every row is one agent call, about 1.2 a
+-- minute once it has caught up.
 --
 -- Every P1 is written, LOW ones included, so the ops wall and `uv run evaluate` see each
 -- verdict, not only the tickets that go on. Lab 5.3 reads the HIGH rows and hands each one to
@@ -31,7 +31,7 @@ SELECT
   a.`agent_response`
 FROM (
   SELECT *
-  FROM `p1_tickets` /*+ OPTIONS('scan.startup.mode'='latest-offset') */
+  FROM `p1_tickets` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 ) t,
 LATERAL TABLE(AI_RUN_AGENT(
   'ticket_classifier',

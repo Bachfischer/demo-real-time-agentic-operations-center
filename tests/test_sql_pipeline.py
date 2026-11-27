@@ -435,7 +435,7 @@ def test_the_p1_filter_names_the_p1_tickets_columns_in_order():
 
 def test_the_p1_filter_reads_from_the_tables_default_offset():
     # support_tickets' default is the earliest offset, so the filter replays the history with
-    # no hint. The filter is cheap, and 5.2 and 5.3 read from the latest offset anyway.
+    # no hint. The filter is cheap; 5.2 and 5.3 replay from the earliest offset too (D-071).
     body = _body(P1_FILE)
     assert "/*+" not in body and "scan.startup.mode" not in body
     assert "'scan.startup.mode' = 'earliest-offset'" in (SQL / "source_support_tickets.sql").read_text()
@@ -477,7 +477,7 @@ def test_the_critical_filter_names_the_critical_cves_columns_in_order():
 
 def test_the_critical_filter_reads_from_the_tables_default_offset():
     # cve_scans' default is the earliest offset, so the filter replays the history with no
-    # hint. The filter is cheap, and 6.4 reads from the latest offset anyway.
+    # hint. The filter is cheap; 6.4 replays from the earliest offset too (D-071).
     body = _body(CRITICAL_FILE)
     assert "/*+" not in body and "scan.startup.mode" not in body
     assert "'scan.startup.mode' = 'earliest-offset'" in (SQL / "source_cve_scans.sql").read_text()

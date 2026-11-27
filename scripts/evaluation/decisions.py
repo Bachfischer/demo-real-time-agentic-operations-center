@@ -14,19 +14,19 @@ are:
   **Mutual exclusivity**: no (service, window) may appear under both metric agents.
 - **Ticket decisions** (D-068) are the rows with a `ticket_id`: the responder's answer about a
   ticket, not a window. `score_decisions` leaves them out, here and nowhere else, since they
-  have no health row and would count as unexpected and move `counted_from`; `tickets.py`
-  scores them.
+  have no health row and would count as unexpected; `tickets.py` scores them.
 - **Coverage.** Every anomalous `service_health` row should produce exactly one decision,
   and no other row should produce any: agent calls track anomalies, not windows. A row is
   *expected to call* the capacity agent when `traffic_status` is HIGH or LOW, and the
   release agent when `latency_status` is HIGH and traffic is normal, or when a
   `service_error_rate` row's `error_status` is HIGH.
-  Coverage is counted **from the first decision in range, not from the start of the
-  range**: the INSERT statements read `service_health` from the latest offset, so
-  anomalies from before they were created have no decision by design and are not
-  missing. The first decision is the best available proxy for when the agents started,
-  which means an anomaly the agents missed at the very start of their life is not
-  counted either. Missing decisions at the very end of the range are usually in flight.
+  Coverage is counted **from the first health row in range** (D-071): the INSERT statements
+  read `service_health` and `service_error_rate` from the earliest offset, so every row the
+  tables hold was offered to an agent, those from before the agents were created too. With
+  no metric decision in range at all, coverage is left empty: the agents have not been
+  started. While they still work through their replay, the anomalies they have not reached
+  yet count as missing; run `evaluate` again once they have caught up. Missing decisions at
+  the very end of the range are usually in flight.
 - **Per incident.** The decisions on that service's windows inside the incident span.
   The **headline** decision is the one on the earliest such window: the first
   recommendation the on-call team would see. It matches when its action equals the
@@ -228,7 +228,7 @@ class AgentSummary:
 class Coverage:
     """Anomalous `service_health` rows against the decisions they should have produced."""
 
-    counted_from: float | None = None  # when the agents first answered; see the module docstring
+    counted_from: float | None = None  # the first health row in range; see the module docstring
     expected: int = 0
     decided: int = 0
     missing: list[tuple[str, float, str]] = field(default_factory=list)  # service, window_end, agent
@@ -306,7 +306,7 @@ def score_decisions(
 
     bad_targets = [d for d in scoped if check_target(d, health.get(d.key)) is False]
 
-    coverage = _coverage(scoped, health_rows, by_window, range_to)
+    coverage = _coverage(scoped, health_rows, by_window, range_from, range_to)
     return DecisionReport(
         range_from=range_from,
         range_to=range_to,
@@ -326,14 +326,16 @@ def _coverage(
     scoped: list[DecisionRow],
     health_rows: list[HealthRow],
     by_window: dict[Key, list[DecisionRow]],
+    range_from: float,
     range_to: float,
 ) -> Coverage:
     cov = Coverage()
-    if not scoped:
+    in_range = [row.window_end for row in health_rows if range_from <= row.window_end < range_to]
+    if not scoped or not in_range:
         return cov
-    # The agents read service_health from the latest offset, so they can only answer for
-    # windows from their own creation onward.
-    cov.counted_from = min(d.window_end for d in scoped)
+    # The agents read their tables from the earliest offset (D-071), so every row in range was
+    # offered to them, from before their creation too.
+    cov.counted_from = min(in_range)
     seen: set[tuple[str, float, str]] = set()
     for key, ds in by_window.items():
         for d in ds:
