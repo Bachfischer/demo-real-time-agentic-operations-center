@@ -4,7 +4,7 @@
 -- Terraform (platform-team/modules/developer/statements.tf) creates this table
 -- together with the source tables, so it exists before lab 2.1. Attendees only
 -- write the INSERT in sql/2.5_service_health.sql; ops-wall and `uv run evaluate`
--- read it, and the two agent INSERTs in section 4 read it too. (D-050)
+-- read it, and so does the health agent's INSERT in section 4 (lab 4.3, D-072). (D-050)
 --
 -- The 19 columns are the 19 columns of the 2.4 status query, in the same order: the
 -- INSERT is positional, and tests/test_sql_pipeline.py checks the two lists against

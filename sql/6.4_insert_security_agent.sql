@@ -13,7 +13,7 @@
 -- Every critical finding is written, DISMISS ones included, so the ops wall sees each
 -- decision. The finding's time, id, repository, CVE and score are copied as they came.
 --
--- The answer is parsed as in the 4.3 legs (see 4.3_insert_release_agent.sql): action is the
+-- The answer is parsed as in the 4.3 INSERTs (see 4.3_insert_release_agent.sql): action is the
 -- Action line when the call succeeded and that line says PATCH or DISMISS, and INVALID
 -- otherwise, so it is never null. The Reason line is not the last line here, so it is read to
 -- the end of its line. The commit and the patch's start and finish are read out of the Patch

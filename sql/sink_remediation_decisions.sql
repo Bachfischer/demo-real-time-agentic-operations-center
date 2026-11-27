@@ -2,11 +2,11 @@
 --
 -- SINGLE SOURCE OF TRUTH for the remediation_decisions schema. The platform team's
 -- Terraform (platform-team/modules/developer/statements.tf) creates this table up
--- front. Three agents write it, in four INSERT statements, which is why it is an explicit
--- table and not the result of one CREATE TABLE AS: three in lab 4.3 (the release agent on
--- error rates and on latency, the capacity agent) and one in lab 5.3 (the ticket responder,
--- on the tickets the classifier called HIGH). ops-sim, ops-wall and `uv run evaluate` read
--- it. (D-050, D-065, D-067, D-068)
+-- front. Three agents write it, in three INSERT statements, which is why it is an explicit
+-- table and not the result of one CREATE TABLE AS: two in lab 4.3, one per use case (the
+-- release agent on web-gateway's error rates, the health agent on every payments anomaly),
+-- and one in lab 5.3 (the ticket responder, on the tickets the classifier called HIGH).
+-- ops-sim, ops-wall and `uv run evaluate` read it. (D-050, D-065, D-067, D-068, D-072)
 --
 -- Deliberately small (D-034): what happened, who answered, what to do. Everything the
 -- agent was told is already in `service_health` (or, for ERROR_RATE_HIGH, in
@@ -16,7 +16,7 @@
 --
 -- A ticket decision (D-068) has the ticket's id in ticket_id, the ticket's event_time in
 -- window_end (the column keeps its name), agent_name ticket_responder, trigger
--- HIGH_SEVERITY_TICKET and a null target. The three 4.3 legs write a null ticket_id. Only
+-- HIGH_SEVERITY_TICKET and a null target. The two 4.3 INSERTs write a null ticket_id. Only
 -- a ROLLBACK carries a target.
 --
 -- `trigger` and `action` are quoted because they are reserved words in Flink SQL.
@@ -31,10 +31,10 @@
 CREATE TABLE IF NOT EXISTS `remediation_decisions` (
   `window_end` TIMESTAMP(3) NOT NULL COMMENT 'End of the window (service_health or service_error_rate) the decision was made on, or the ticket event_time for a ticket decision',
   `service_name` STRING NOT NULL,
-  `agent_name` STRING NOT NULL COMMENT 'release_agent, capacity_agent or ticket_responder',
+  `agent_name` STRING NOT NULL COMMENT 'release_agent, health_agent or ticket_responder',
   `trigger` STRING NOT NULL COMMENT 'LATENCY_HIGH, ERROR_RATE_HIGH, TRAFFIC_HIGH, TRAFFIC_LOW or HIGH_SEVERITY_TICKET',
   `action` STRING NOT NULL COMMENT 'ROLLBACK, SCALE_OUT (from ticket_responder only), INVESTIGATE_UPSTREAM, OBSERVE, or INVALID',
-  `target` STRING COMMENT 'Version for ROLLBACK from the release agent, otherwise null',
+  `target` STRING COMMENT 'Version for a ROLLBACK from the release agent or the health agent, otherwise null',
   `reason` STRING COMMENT 'The agent explanation, one or two sentences',
   `raw_response` STRING COMMENT 'The full agent answer, kept for debugging when parsing returns null',
   `ticket_id` STRING COMMENT 'The ticket a ticket_responder decision is about; null for the metric agents'

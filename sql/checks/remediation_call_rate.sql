@@ -31,10 +31,11 @@
 -- window TVF over it has no time attribute to use. The totals keep updating while the
 -- query runs; read them once they settle, then stop it.
 --
--- The flagged counts follow the routing rules: traffic anomalies go to the capacity
--- agent, latency anomalies to the release agent only when traffic is normal, and a HIGH
--- error rate to the release agent, so each flagged row is one expected call. A decision with
--- a ticket_id is the responder's (lab 5.3); the metric agents write it as null.
+-- The flagged counts follow the routing, one agent per use case (D-072): every anomalous
+-- service_health row goes to the health agent, whether latency or traffic was flagged, and
+-- every HIGH service_error_rate row to the release agent, so each flagged row is one expected
+-- call. A decision with a ticket_id is the responder's (lab 5.3); the metric agents write it
+-- as null.
 SELECT 'service_health rows' AS what, COUNT(*) AS n
 FROM `service_health` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
@@ -42,11 +43,8 @@ SELECT 'service_error_rate rows', COUNT(*)
 FROM `service_error_rate` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
 SELECT 'anomalous service_health rows (one expected agent call each)', CAST(SUM(
-  CASE
-    WHEN traffic_status IN ('HIGH', 'LOW') THEN 1
-    WHEN latency_status = 'HIGH' THEN 1
-    ELSE 0
-  END) AS BIGINT)
+  CASE WHEN latency_status = 'HIGH' OR traffic_status IN ('HIGH', 'LOW') THEN 1 ELSE 0 END
+) AS BIGINT)
 FROM `service_health` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
 SELECT 'HIGH service_error_rate rows (one expected agent call each)', CAST(SUM(

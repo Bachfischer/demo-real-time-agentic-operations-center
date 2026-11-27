@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from scripts.common.flink import FlinkSession
 
-# Labs 4.2, 5.2, 5.3 and 6.3 create them (D-068 added the two ticket agents, D-070 the security agent).
-LAB_AGENTS = ("release_agent", "capacity_agent", "ticket_classifier", "ticket_responder", "security_agent")
+# Labs 4.2, 5.2, 5.3 and 6.3 create them (D-068 added the two ticket agents, D-070 the security agent,
+# and D-072 renamed lab 4.2's capacity agent the health agent).
+LAB_AGENTS = ("release_agent", "health_agent", "ticket_classifier", "ticket_responder", "security_agent")
 # Lab 6.2 creates them (D-070). security_agent uses the tool and the tool uses the connection,
 # so they are dropped after the agents, the tool first.
 LAB_TOOLS_AND_CONNECTIONS = (("TOOL", "patch_agent_tool"), ("CONNECTION", "patch_agent_connection"))

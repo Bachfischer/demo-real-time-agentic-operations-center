@@ -17,7 +17,8 @@ reads that and prints:
 
 - per agent: how many decisions, how many carry a valid action, routing errors;
 - per incident: the recommended action against the expected one, with the target;
-- routing and coverage: mutual exclusivity, and agent calls against anomalous rows.
+- routing and coverage: one agent per window, and agent calls against anomalous rows, each
+  answered by its table's agent with the trigger its 4.3 INSERT works out (D-072).
 
 Ticket half (D-068): if `support_tickets` and `ticket_answer_key` have rows (ops-sim writes
 both), it also reads `p1_tickets` (lab 5.1), `ticket_triage` (lab 5.2) and the ticket decisions,
@@ -344,9 +345,7 @@ def main(argv: list[str] | None = None) -> None:
     records, error_records = _load_rows(args, root), _load_error_rate_rows(args, root)
     tickets = _load_tickets(args, root)
     if not records and not error_records and tickets is None:
-        raise SystemExit(
-            f"Neither `{args.topic}`, `{args.error_rate_topic}` nor `{args.tickets_topic}` has rows yet."
-        )
+        raise SystemExit(f"Neither `{args.topic}`, `{args.error_rate_topic}` nor `{args.tickets_topic}` has rows yet.")
     rows = merge_rows([HealthRow.from_record(r) for r in records], [HealthRow.from_record(r) for r in error_records])
     if args.rescale and rows:
         base, target = (float(x) for x in args.rescale.split(":"))
@@ -499,11 +498,10 @@ def _render(rep: DetectionReport, source: str, gt_source: str, n_incidents: int,
 
 def _render_decisions(rep: DecisionReport, source: str, details: bool) -> None:
     console.print(
-        f"\n[bold]{source}[/bold]: {rep.total_decisions} decisions in the scored range "
-        f"({rep.read} read in total)\n"
+        f"\n[bold]{source}[/bold]: {rep.total_decisions} decisions in the scored range ({rep.read} read in total)\n"
     )
     if not rep.total_decisions:
-        console.print("[yellow]No decisions in range. Are both INSERT statements running?[/yellow]")
+        console.print("[yellow]No decisions in range. Are both 4.3 INSERTs running?[/yellow]")
         return
 
     t = Table(title="Agents", title_justify="left")
@@ -519,7 +517,9 @@ def _render_decisions(rep: DecisionReport, source: str, details: bool) -> None:
     console.print(
         "[dim]valid action = the parsed action is one the agent is allowed to take "
         "(INVALID covers a failed call or an answer outside the set). routing errors = "
-        "the trigger belongs to the other agent.[/dim]\n"
+        "the trigger belongs to another agent: ERROR_RATE_HIGH to release_agent, LATENCY_HIGH, "
+        "TRAFFIC_HIGH and TRAFFIC_LOW to health_agent (D-072). Every answer from an agent that no "
+        "longer exists, such as one from a statement an older lab 4.3 left running, is one.[/dim]\n"
     )
 
     t = Table(title="Incidents (decisions)", title_justify="left")
@@ -575,23 +575,25 @@ def _render_decisions(rep: DecisionReport, source: str, details: bool) -> None:
         console.print(f"\n[bold]Targets[/bold]: [red]{len(rep.bad_targets)} wrong[/red]")
         for d in rep.bad_targets[: None if details else 10]:
             console.print(
-                f"  {d.service_name:12} {_t(d.window_end)} {d.action:20} target={d.target!r} "
-                f"— {rep.context(d)}"
+                f"  {d.service_name:12} {_t(d.window_end)} {d.action:20} target={d.target!r} — {rep.context(d)}"
             )
 
     cov = rep.coverage
     console.print("\n[bold]Routing and coverage[/bold]")
     console.print(
-        f"  Mutually exclusive: {_ok(not rep.both_agents)} "
-        f"({len(rep.both_agents)} windows went to both agents)"
+        f"  One agent per window: {_ok(not rep.two_agents)} ({len(rep.two_agents)} windows reached two agents)"
     )
     console.print(
-        f"  Agent calls track anomalies: {cov.decided}/{cov.expected} anomalous rows have a decision, "
-        f"out of {cov.total_rows} rows"
+        "    [dim]each agent reads its own table, and the two hold different services: a window "
+        "two agents answered means the 4.3 INSERTs drifted apart, or an older one still runs.[/dim]"
+    )
+    console.print(
+        f"  Agent calls track anomalies: {cov.decided}/{cov.expected} anomalous rows have a decision "
+        f"with the right agent and trigger, out of {cov.total_rows} rows"
     )
     console.print(
         f"    [dim]counted from {_t(cov.counted_from)}, the first health row: the INSERTs read "
-        f"service_health from the earliest offset, so anomalies from before the agents were "
+        f"their tables from the earliest offset, so anomalies from before the agents were "
         f"created get a decision too. While the agents still work through that replay, the "
         f"ones they have not reached show as missing: run evaluate again once they catch up.[/dim]"
     )
@@ -599,10 +601,13 @@ def _render_decisions(rep: DecisionReport, source: str, details: bool) -> None:
         console.print(f"    [dim]{cov.in_flight} anomalous rows are too recent to have a decision yet.[/dim]")
     if cov.missing:
         console.print(f"  [red]Missing decisions: {len(cov.missing)}[/red]")
-        for svc, we, agent in cov.missing if details else cov.missing[:10]:
-            console.print(f"    {svc:12} {_t(we)} {agent}")
+        for svc, we, agent, trigger in cov.missing if details else cov.missing[:10]:
+            console.print(f"    {svc:12} {_t(we)} {agent:14} {trigger}")
     if cov.unexpected:
-        console.print(f"  [red]Decisions on rows that were not anomalous: {len(cov.unexpected)}[/red]")
+        console.print(
+            f"  [red]Decisions no anomalous row called for (a normal row, or the wrong agent or trigger "
+            f"for it): {len(cov.unexpected)}[/red]"
+        )
     if cov.duplicates:
         console.print(f"  [yellow]Duplicate decisions (same window and agent): {len(cov.duplicates)}[/yellow]")
 
@@ -620,7 +625,7 @@ def _render_decisions(rep: DecisionReport, source: str, details: bool) -> None:
         f"(target ≥ {VALID_ACTION_TARGET:.0%})"
     )
     console.print(f"  Action matches ground truth: {sum(i.matched for i in scored)}/{len(scored)} incidents")
-    console.print(f"  Routing mutually exclusive: {_ok(not rep.both_agents)}")
+    console.print(f"  One agent per window: {_ok(not rep.two_agents)}")
 
 
 def _render_tickets(rep: TicketReport, source: str, total_read: int, details: bool) -> None:

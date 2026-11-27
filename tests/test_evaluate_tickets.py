@@ -368,10 +368,10 @@ def test_with_no_ticket_and_no_metric_rows_there_is_nothing_to_score(monkeypatch
 
 
 def _metric_tables():
-    """A payments latency anomaly at window 30 and the release agent's decision on it."""
+    """A payments latency anomaly at window 30 and the health agent's decision on it (D-072)."""
     health = _health(100)
     health[30]["latency_status"] = "HIGH"
-    decision = {"window_end": health[30]["window_end"], "service_name": "payments", "agent_name": "release_agent",
+    decision = {"window_end": health[30]["window_end"], "service_name": "payments", "agent_name": "health_agent",
                 "trigger": "LATENCY_HIGH", "action": "OBSERVE", "target": None, "reason": "r",
                 "raw_response": "Action: OBSERVE", "ticket_id": None}  # fmt: skip
     return {"service_health": health, "service_incidents": [], "remediation_decisions": [decision]}

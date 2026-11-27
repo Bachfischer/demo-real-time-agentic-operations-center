@@ -197,11 +197,11 @@ def test_an_incident_end_line_says_who_resolved_it_and_when():
     sim.tick(0.0)
     for k in range(1, 17):
         sim.tick(float(k))
-    answer = Decision("payments", 10.0, "release_agent", "LATENCY_HIGH", "ROLLBACK")
+    answer = Decision("payments", 10.0, "health_agent", "LATENCY_HIGH", "ROLLBACK")
     [end] = sim.tick(17.0, decisions=[answer]).events
     assert format_event(end, clock="00:17") == (
         "[00:17] INCIDENT END    BAD_DEPLOY     payments     rollback 2.9.5 -> 2.9.4, "
-        "resolved by release_agent ROLLBACK after 17 s"
+        "resolved by health_agent ROLLBACK after 17 s"
     )
 
 
@@ -304,7 +304,7 @@ def test_show_records_prints_the_services_record_every_5_seconds_as_sent(capsys)
         assert clock.startswith("[") and len(clock) == len("[10:42:05")
         prefix = "service_metrics key=payments "
         assert rest.startswith(prefix)
-        assert json.loads(rest[len(prefix):]) == payments[k]  # the record the sink was given
+        assert json.loads(rest[len(prefix) :]) == payments[k]  # the record the sink was given
 
 
 def test_without_show_records_nothing_more_is_printed_and_stdout_is_unchanged(capsys):
@@ -378,7 +378,7 @@ def test_show_records_checkout_prints_each_ticket_and_its_answer_key_as_produced
         assert clock == "[" + datetime.fromtimestamp(record["event_time"] / 1000, tz=timezone.utc).strftime("%H:%M:%S")
         prefix = f"{topic} key={key} "
         assert rest.startswith(prefix), line
-        assert json.loads(rest[len(prefix):]) == record  # the record the sink was given
+        assert json.loads(rest[len(prefix) :]) == record  # the record the sink was given
     assert "service_metrics" not in " ".join(lines)  # checkout has none
 
 

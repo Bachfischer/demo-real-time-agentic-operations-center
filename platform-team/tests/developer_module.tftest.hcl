@@ -410,10 +410,9 @@ run "no_lab_statements_without_deploy_labs" {
         confluent_flink_statement.insert_service_error_rate,
         confluent_flink_statement.insert_service_health,
         confluent_flink_statement.create_release_agent,
-        confluent_flink_statement.create_capacity_agent,
-        confluent_flink_statement.insert_release_agent_errors,
+        confluent_flink_statement.create_health_agent,
         confluent_flink_statement.insert_release_agent,
-        confluent_flink_statement.insert_capacity_agent,
+        confluent_flink_statement.insert_health_agent,
         confluent_flink_statement.insert_p1_tickets,
         confluent_flink_statement.create_ticket_classifier,
         confluent_flink_statement.insert_ticket_classifier,
@@ -430,7 +429,7 @@ run "no_lab_statements_without_deploy_labs" {
   }
 }
 
-run "deploy_labs_runs_the_seventeen_lab_statements_as_principal_in_the_developer_catalog" {
+run "deploy_labs_runs_the_sixteen_lab_statements_as_principal_in_the_developer_catalog" {
   variables {
     deploy_labs     = true
     patch_agent_url = "https://patch-agent.example.com"
@@ -441,8 +440,8 @@ run "deploy_labs_runs_the_seventeen_lab_statements_as_principal_in_the_developer
   }
 
   assert {
-    condition     = length(output.flink_statements) == 32
-    error_message = "with deploy_labs, the module must create the fourteen tables, the model and the labs' 17 statements"
+    condition     = length(output.flink_statements) == 31
+    error_message = "with deploy_labs, the module must create the fourteen tables, the model and the labs' 16 statements"
   }
 
   assert {
@@ -457,23 +456,22 @@ run "deploy_labs_runs_the_seventeen_lab_statements_as_principal_in_the_developer
     condition = (
       can(regex("^INSERT INTO `service_error_rate`\n", confluent_flink_statement.insert_service_error_rate[0].statement)) &&
       can(regex("^INSERT INTO `service_health`\n", confluent_flink_statement.insert_service_health[0].statement)) &&
-      can(regex("^INSERT INTO `remediation_decisions`\n", confluent_flink_statement.insert_release_agent_errors[0].statement)) &&
       can(regex("^INSERT INTO `remediation_decisions`\n", confluent_flink_statement.insert_release_agent[0].statement)) &&
-      can(regex("^INSERT INTO `remediation_decisions`\n", confluent_flink_statement.insert_capacity_agent[0].statement)) &&
+      can(regex("^INSERT INTO `remediation_decisions`\n", confluent_flink_statement.insert_health_agent[0].statement)) &&
       can(regex("^INSERT INTO `p1_tickets`\n", confluent_flink_statement.insert_p1_tickets[0].statement)) &&
       can(regex("^INSERT INTO `ticket_triage`\n", confluent_flink_statement.insert_ticket_classifier[0].statement)) &&
       can(regex("^INSERT INTO `remediation_decisions`\n", confluent_flink_statement.insert_ticket_responder[0].statement)) &&
       can(regex("^INSERT INTO `critical_cves`\n", confluent_flink_statement.insert_critical_cves[0].statement)) &&
       can(regex("^INSERT INTO `patch_decisions`\n", confluent_flink_statement.insert_security_agent[0].statement))
     )
-    error_message = "the ten lab INSERTs must write the output tables (heredoc indent stripped)"
+    error_message = "the nine lab INSERTs must write the output tables (heredoc indent stripped)"
   }
 
   assert {
     condition = alltrue([
       for pair in [
         ["release_agent", confluent_flink_statement.create_release_agent[0].statement],
-        ["capacity_agent", confluent_flink_statement.create_capacity_agent[0].statement],
+        ["health_agent", confluent_flink_statement.create_health_agent[0].statement],
         ["ticket_classifier", confluent_flink_statement.create_ticket_classifier[0].statement],
         ["ticket_responder", confluent_flink_statement.create_ticket_responder[0].statement],
         ["security_agent", confluent_flink_statement.create_security_agent[0].statement],

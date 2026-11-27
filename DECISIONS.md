@@ -2598,7 +2598,7 @@ pipeline. The shared scheduler serves payments alone (about 19 incidents an hour
 examples are an `INVESTIGATE_UPSTREAM` and an `OBSERVE` on payments. The release agent's
 latency ROLLBACK example is on payments too.
 
-### D-068 · DECISION · checkout becomes a ticket pipeline; payments alone keeps ARIMA
+### D-068 · DECISION · checkout becomes a ticket pipeline; payments alone keeps ARIMA (partly superseded by D-072)
 **What.** checkout and payments were detected the same way: the simulator produced per-second
 metrics, labs 2.3–2.5 windowed them, and `ML_DETECT_ANOMALIES` (ARIMA) flagged latency and
 traffic spikes and lows for the release and capacity agents. Two services told one story. The
@@ -3307,6 +3307,12 @@ traffic chart draws their lines, and the other rows are as in issue 02's render.
 
 Amends D-032, D-034, D-040, D-043, D-046, D-050, D-056, D-058, D-059, D-060, D-061, D-065, D-066
 and D-067.
+
+**Partly superseded by D-072.** One agent per use case. The capacity agent is renamed
+`health_agent` and answers every payments anomaly, latency included, with `ROLLBACK`,
+`INVESTIGATE_UPSTREAM` or `OBSERVE`; the payments latency `ROLLBACK` example moves to it from
+the release agent, which answers web-gateway's error-rate breaches alone. Lab 4.3 is two
+INSERTs, one per use case, rather than three legs.
 
 ### D-069 · DECISION · A demo environment: the platform team's Terraform starts the labs' statements behind `deploy_labs`
 **What.** Showing the finished pipeline meant starting the labs' twelve statements by hand,
@@ -4133,3 +4139,190 @@ topics alone. The rebuilt INSERTs fill the tables again with no duplicates. And 
 agents take to catch up on a full day's history. In a demo environment, also check that a plain
 apply after `reset` creates the deleted statements again: this assumes the provider drops a
 statement it can no longer find from the state, instead of failing.
+
+### D-072 · DECISION · One agent per use case: the release agent for web-gateway, a health agent for payments
+**What.** Section 4 has two use cases, each with its own detector and table: web-gateway's
+fixed error-rate threshold (lab 2.2, `service_error_rate`, D-067) and payments' ARIMA on
+latency and traffic (labs 2.3–2.5, `service_health`, D-068). The agents didn't follow that
+split. The release agent answered both web-gateway's error-rate breaches
+(`4.3_insert_release_agent_errors.sql`) and payments' latency anomalies
+(`4.3_insert_release_agent.sql`), and the capacity agent answered payments' traffic anomalies
+(`4.3_insert_capacity_agent.sql`). One agent spanning two use cases confused participants. And
+since D-068 retired `SCALE_OUT`, the capacity agent answered `INVESTIGATE_UPSTREAM` or
+`OBSERVE` and made no capacity decision, so its name promised something it didn't do. Spec:
+`.scratch/one-agent-per-use-case/spec.md`.
+**Options.** Agreed with the user on 2026-11-27, who asked for a clear separation, one agent
+per use case, so that no participant meets an agent serving two:
+- (a) Keep the release agent shared and only rename the capacity agent. → Leaves the
+  confusion: one agent, two use cases, two tables.
+- (b) A third agent: the release agent for web-gateway, a new latency agent for payments and
+  the capacity agent for payments' traffic. → payments would still have two agents, and two
+  agents would roll back on the same rule.
+- (c) Merge payments into one agent: the capacity agent, renamed `health_agent`, takes
+  payments' latency anomalies too, and the release agent keeps web-gateway alone.
+**Choice.** (c).
+- **The release agent: web-gateway alone.** Trigger `ERROR_RATE_HIGH`, actions
+  `ROLLBACK | OBSERVE`, the same rule as before: `ROLLBACK` only when Last Change is `DEPLOY`,
+  Seconds Since Deploy is under 600 and Previous Version is not N/A. Its prompt loses the
+  payments latency example and every mention of latency, `LATENCY_HIGH`,
+  `ML_DETECT_ANOMALIES` and payments. Its two examples are web-gateway's: the 3.4.3
+  `ROLLBACK`, and a new `OBSERVE` on a breach (131 of 500 requests failed, 26.2 percent) whose
+  last deploy went live 41 minutes ago, so there is no recent release to blame.
+- **The health agent: every payments anomaly.** `capacity_agent` is renamed `health_agent`,
+  after the table it reads. Actions `ROLLBACK | INVESTIGATE_UPSTREAM | OBSERVE`; Target is the
+  version for a `ROLLBACK`, otherwise N/A. Its framework, stopping at the first match:
+  1. `INVESTIGATE_UPSTREAM` when the trigger is `TRAFFIC_LOW`, even when a deploy went live
+     minutes ago;
+  2. `ROLLBACK` when the trigger is `LATENCY_HIGH` and the release agent's three conditions
+     hold, with Previous Version copied into Target;
+  3. `OBSERVE` for everything else: `TRAFFIC_HIGH` (no surge is ever injected, so more traffic
+     than forecast is noise or the rebound after a drop), or `LATENCY_HIGH` with no recent
+     deploy or no previous version.
+
+  Four examples, one per path, in the spec's order rather than the framework's: the payments
+  `ROLLBACK` (893 ms against 226 ms, back to 2.9.4, moved from the release agent), the
+  `INVESTIGATE_UPSTREAM` and the `OBSERVE` on `TRAFFIC_HIGH` (kept from the capacity agent),
+  and an `OBSERVE` on `LATENCY_HIGH` whose deploy went live 41 minutes ago (moved from the
+  release agent). The role paragraph says payments normally takes about 300 requests per
+  window on 2 replicas, explains the three triggers and says no surge is expected. The prompt
+  keeps the house shape: OUTPUT FORMAT with the three labelled lines, the examples, `---`, the
+  role, DECISION FRAMEWORK and STRICT VALUES, in one single-quoted string with no apostrophe,
+  on `llm_textgen_model` with the same `WITH` options.
+- **One INSERT per use case.** Lab 4.3 is no longer a three-leg fan-out off shared tables but
+  two INSERTs. The latency leg is deleted and `4.3_insert_release_agent.sql` is the old
+  `_errors` file under its name: it reads `service_error_rate`'s HIGH rows, and its header
+  now carries the explanation the latency leg had (the filter below the join, the earliest
+  offset, `INVALID`, the null `ticket_id`), since 5.2, 5.3 and 6.4 point at it.
+  `4.3_insert_health_agent.sql` reads `service_health` from the earliest offset, with
+  `latency_status = 'HIGH' OR traffic_status IN ('HIGH', 'LOW')` in a derived table below the
+  `LATERAL` join. Each table has one reader, so no window reaches two agents.
+- **The trigger keeps its precedence and is computed once.** The derived table works out
+  `TRAFFIC_LOW` when `traffic_status` is LOW, `TRAFFIC_HIGH` when it is HIGH, otherwise
+  `LATENCY_HIGH`, and that one alias feeds both the agent's `Trigger:` line and
+  `remediation_decisions.trigger`. A window whose traffic is flagged is a traffic problem,
+  whatever latency does, as when the routing between the latency and capacity legs carried the
+  rule. So every window gets exactly the trigger it got before, and ops-sim (which resolves by
+  trigger and action, never by agent, D-065), `evaluate` and the wall see the same triggers.
+- **One input shape for every trigger**, every field always present: `SERVICE payments
+  (CRITICAL)`, `Trigger:`, the latency line (average, expected, upper bound), the traffic line
+  (count, expected, band), `Last Change` with `Seconds Since Deploy`, and `Previous Version`.
+  The two detectors share their configuration and windows (lab 2.4), so they warm up together
+  and a flagged row has every forecast and bound; the numeric fields take no `COALESCE`, as in
+  the old legs.
+- **Terraform (`deploy_labs`).** `create_release_agent`, `create_health_agent`,
+  `insert_release_agent` (the error-rate INSERT) and `insert_health_agent`, chained in lab
+  order after `insert_service_health`; `create_capacity_agent`, `insert_release_agent_errors`
+  and `insert_capacity_agent` go. 16 lab statements, 31 statements and 38 resources with
+  `deploy_labs`. No `moved` blocks: every renamed resource's SQL changed too, so Terraform
+  replaces it either way.
+- **Names everywhere else.** `LAB_AGENTS`, `uv run reset`'s printed steps, `reset-all`'s
+  docstring, the wall's one comment that named an agent (it matches decisions by trigger),
+  opsgen's docstrings and fixtures (a payments decision is `health_agent`, a web-gateway one
+  stays `release_agent`), `sql/checks`, and `remediation_decisions`' header and column
+  comments: `agent_name` is `release_agent, health_agent or ticket_responder`, and `target` is
+  the version for a `ROLLBACK` from the release agent or the health agent, since both roll
+  back. `uv run reset` drops only the current agents, so a leftover `capacity_agent` stays; an
+  old 4.3 capacity INSERT is still deleted, because it writes `remediation_decisions`.
+- **`evaluate` scores triggers, not only agents.** `AGENT_FOR_TRIGGER` sends
+  `ERROR_RATE_HIGH` to the release agent and the three payments triggers to the health agent.
+  With one agent per table, the agent no longer carries the traffic-before-latency rule; the
+  trigger does. So `expected_agent` became `expected_triggers(row)`, the trigger the 4.3 INSERT
+  works out for each table that flagged the row, and coverage matches on (service, window,
+  agent, trigger): a decision with the wrong trigger leaves its row missing and is itself
+  unexpected, which keeps the precedence check the per-agent coverage gave. "One agent per
+  window" (`two_agents`) replaces "Mutually exclusive". A decision's context shows what its
+  agent was given: the error rate, or the latency, the request count and the last deploy.
+- **Out of scope**: the detectors, `service_health`, `service_error_rate`, the simulator's
+  incidents and expected actions, and the ticket and security sections. Historical records
+  stay as they were: older entries here, `checkpoints/`, `runs/`, other `.scratch` features,
+  and `tests/fixtures/opswall/remediation_decisions.jsonl`, the 2026-11-12 live run, whose
+  payments `LATENCY_HIGH` rows say `release_agent`.
+**Why.**
+- **Participants.** One agent per use case lets section 4 read as two stories, each with its
+  own detector, table, INSERT and agent. An agent that answered web-gateway's breaches and
+  payments' latency left participants unsure which use case it served.
+- **The name.** The capacity agent has made no capacity decision since D-068 retired
+  `SCALE_OUT`. `health_agent` names what it reads, `service_health`, and covers latency and
+  traffic alike.
+- **A merge, not a third agent.** A payments latency agent beside the release agent would
+  make two agents that both roll back on the same rule, and payments would still have two
+  agents, so it wouldn't be one per use case either. The merged rules don't conflict:
+  `TRAFFIC_LOW` comes first, so a drop right after a deploy is still investigated upstream, as
+  the separate legs had it.
+- **The trigger in SQL, not in the prompt.** Computed once by the INSERT, every window keeps
+  its trigger, so nothing downstream that keys on triggers moves, and the agent never has to
+  choose between latency and traffic.
+- One long-running statement fewer in section 4.
+**Pending (live check).**
+- The health agent against the answer key on Confluent Cloud: ≥ 95 % correct on every path,
+  in particular no `ROLLBACK` on a `TRAFFIC_LOW` window that falls within 600 s of a deploy.
+- Section 4 with two long-running INSERTs instead of three, against the pool's 10 CFU.
+**Impact.** Four issues under `.scratch/one-agent-per-use-case/issues/`.
+
+Issue 01 (the agents and their INSERTs): `sql/4.2_release_agent.sql` (web-gateway only; the
+header names its one INSERT and D-072), `sql/4.2_health_agent.sql` (from
+`4.2_capacity_agent.sql`), `sql/4.3_insert_release_agent.sql` (the old
+`4.3_insert_release_agent_errors.sql`, under the deleted latency leg's name),
+`sql/4.3_insert_health_agent.sql` (from `4.3_insert_capacity_agent.sql`). Comments:
+`sql/sink_remediation_decisions.sql` (its header, `agent_name` and `target`),
+`sink_service_error_rate.sql` and `sink_service_health.sql` ("the two agent INSERTs" was no
+longer true), and "4.3 legs" → "4.3 INSERTs" in `5.2_insert_ticket_classifier.sql`,
+`5.3_insert_ticket_responder.sql` and `6.4_insert_security_agent.sql`. The checks:
+`sql/checks/remediation_routing.sql`, rewritten with three problems (the wrong agent for the
+trigger, new; a window that reached two agents; the ticket routing), its row in
+`sql/checks/README.md`, and `remediation_call_rate.sql` (its routing paragraph; the anomalous
+count's `CASE` is the health INSERT's filter). Tests: `tests/test_agent_sql.py` (`HEALTH_AGENT`
+for `CAPACITY_AGENT`, and the two 4.3 INSERTs; the release agent web-gateway only, with the
+same rule and its two examples, their error-rate arithmetic checked; the health agent's four
+examples, framework order and role; the health INSERT's filter; the trigger computed once and
+used twice; the precedence, run on the `CASE` through the file's small SQL evaluator, whose
+tokenizer now takes a bare backticked column; the input shape, every column it reads named in
+the derived table and present in `service_health`; both metric INSERTs parse the answer
+alike; labs 4.2 and 4.3 two files each; no file under `sql/` names the capacity agent, the
+`_errors` file, "4.3 legs" or a "fan-out leg"; the ticket and security parse comparisons made
+against the release INSERT).
+
+Issue 02 (`deploy_labs`): `platform-team/modules/developer/statements.tf` (the four resources,
+copied from their `sql/` files; `insert_p1_tickets` waits for `insert_health_agent`;
+`remediation_decisions` takes both column comments; the counts in its comments),
+`modules/developer/outputs.tf` (`lab_statements`), `modules/developer/variables.tf`,
+`platform-team/variables.tf` (16 statements; `flink_max_cfu` names seven long-running
+statements in sections 2 to 5) and `terraform.tfvars.example`; `platform-team/README.md` (the
+`-replace` on `create_health_agent`; the two agent INSERTs of 4.3, one per use case; nine
+workshop INSERTs, 16 lab statements, 38 resources, and `16 to add, 0 to change, 7 to destroy`
+on starting over; "release and health agents" in the cost paragraph; stacks applied before
+D-072 need nothing dropped, since only `remediation_decisions`' column comments changed and
+nothing reads them); `platform-team/tests/developer_module.tftest.hcl` (the new names; 31
+statements, nine lab INSERTs) and `environments.tftest.hcl` (31); `tests/test_platform_team_sync.py`
+(`COPIED_LAB_STATEMENTS`). `terraform fmt`, `validate` and `test` (23 passed) offline; no
+apply.
+
+Issue 03 (reset, `evaluate`, the wall, opsgen): `scripts/common/lab_objects.py`
+(`LAB_AGENTS`), `scripts/reset.py` (step 2 prints 4.2's two agents, then 4.3's two INSERTs),
+`scripts/reset_all.py` (docstring), `scripts/evaluation/decisions.py` (`HEALTH_AGENT`,
+`AGENT_FOR_TRIGGER`, `expected_triggers`, coverage by trigger, `two_agents`, `describe`, the
+docstring), `scripts/evaluate.py` (the routing note, "One agent per window" in the report and
+in Acceptance, the missing list with agent and trigger, the unexpected line),
+`scripts/opswall/state.py` (the `DecisionMark.agent` comment), `opsgen/sinks.py` (docstring).
+Tests: `tests/test_evaluate_decisions.py`, rewritten for one agent per table (health rows on
+payments; the trigger-to-agent map, an agent no lab creates, the wrong trigger for a row, a
+window in both tables, the context for every health trigger, a render of the routing
+section), `tests/test_reset.py` (also: every file the next steps name exists under `sql/`),
+`test_reset_all.py`, `test_opswall_state.py`, `test_evaluate_tickets.py`,
+`tests/test_agent_sql.py` (`HEALTH_AGENT` from the scorer, so the prompt is checked against
+`ALLOWED_ACTIONS` again; the scorer's `expected_triggers` agrees with the INSERT's `CASE`),
+and the fixtures in `opsgen/tests/test_engine.py`, `test_simulation.py`, `test_decisions.py`
+and `test_output.py`. `scripts/evaluate.py`, `test_engine.py` and `test_output.py` also take
+`ruff format`'s fixes to a few lines already unformatted at HEAD.
+`opsgen/tests/test_deploy_clock.py` keeps `release_agent` on its web-gateway decision.
+
+Issue 04 (this entry and the docs): D-068's heading and a closing note. The prose docs needed
+nothing more: the root `README.md` is the title and the video, issue 02 had updated
+`platform-team/README.md`, and `PLAN.md` is the gitignored Phase 0 plan, kept as history.
+`uv run pytest`: 961 passed.
+
+Amends D-032 (routing and coverage by trigger), D-067 (the release agent's error-rate INSERT is
+`4.3_insert_release_agent.sql`, and its prompt names one trigger), D-069 and its D-070
+amendment (16 statements, 38 resources, `create_health_agent` among the seven replaced on
+starting over) and D-071 (five agent INSERTs, not six). Partly supersedes D-068 (the metric
+agents).

@@ -1,5 +1,5 @@
 """Score `remediation_decisions` against the generator's ground truth (`service_incidents`)
-and against the `service_health` rows the agents were supposed to see.
+and against the `service_health` and `service_error_rate` rows the agents were supposed to see.
 
 Pure functions over plain data, so they're unit-tested offline. The definitions (D-032)
 are:
@@ -7,19 +7,31 @@ are:
 - **Valid action.** The parsed `action` is one of the agent's allowed actions. The SQL
   maps a failed agent call, or an answer outside the set, to `INVALID` (D-007), so
   anything but `INVALID` is valid. Brief section 11 wants at least 95% valid.
-- **Routing.** `LATENCY_HIGH` and `ERROR_RATE_HIGH` (D-067) belong to the release agent,
-  `TRAFFIC_HIGH` and `TRAFFIC_LOW` to the capacity agent, and `HIGH_SEVERITY_TICKET` to the
-  ticket responder (D-068), whose actions are `ROLLBACK`, `SCALE_OUT` and
-  `INVESTIGATE_UPSTREAM`. A decision whose agent doesn't match its trigger is a routing error.
-  **Mutual exclusivity**: no (service, window) may appear under both metric agents.
+- **Routing.** One agent per use case (D-072): `ERROR_RATE_HIGH` (D-067), web-gateway's
+  error-rate breach, belongs to the release agent; `LATENCY_HIGH`, `TRAFFIC_HIGH` and
+  `TRAFFIC_LOW`, the anomalies the ARIMA detector flags on payments, to the health agent; and
+  `HIGH_SEVERITY_TICKET` to the ticket responder (D-068), whose actions are `ROLLBACK`,
+  `SCALE_OUT` and `INVESTIGATE_UPSTREAM`. A decision whose agent doesn't match its trigger is a
+  routing error, and so is every decision from an agent that no longer exists, such as one
+  written by a statement left running from an older lab 4.3.
+  **One agent per window**: each metric agent reads its own table, the release agent
+  `service_error_rate` and the health agent `service_health`, and the two tables hold
+  different services (web-gateway, payments), so no (service, window) may appear under two
+  metric agents. One that does means the two 4.3 INSERTs have drifted apart, or an older one
+  still runs beside them.
 - **Ticket decisions** (D-068) are the rows with a `ticket_id`: the responder's answer about a
   ticket, not a window. `score_decisions` leaves them out, here and nowhere else, since they
   have no health row and would count as unexpected; `tickets.py` scores them.
-- **Coverage.** Every anomalous `service_health` row should produce exactly one decision,
-  and no other row should produce any: agent calls track anomalies, not windows. A row is
-  *expected to call* the capacity agent when `traffic_status` is HIGH or LOW, and the
-  release agent when `latency_status` is HIGH and traffic is normal, or when a
-  `service_error_rate` row's `error_status` is HIGH.
+- **Coverage.** Every anomalous row should produce exactly one decision, from its table's
+  agent and with the trigger its 4.3 INSERT works out for it, and no other row should produce
+  any: agent calls track anomalies, not windows. A `service_health` row flagged in latency or
+  traffic *expects* a health agent decision whose trigger puts traffic first: `TRAFFIC_LOW`
+  when `traffic_status` is LOW, `TRAFFIC_HIGH` when it is HIGH, and `LATENCY_HIGH` only when
+  traffic is not flagged. A `service_error_rate` row whose `error_status` is HIGH expects a
+  release agent decision, `ERROR_RATE_HIGH`. Since D-072 one agent answers both kinds of
+  payments anomaly, so the trigger, not the agent, says which kind it was: a decision counts
+  only with the right agent and the right trigger, and one with the wrong trigger for its row
+  leaves that row's decision missing and is itself unexpected.
   Coverage is counted **from the first health row in range** (D-071): the INSERT statements
   read `service_health` and `service_error_rate` from the earliest offset, so every row the
   tables hold was offered to an agent, those from before the agents were created too. With
@@ -34,10 +46,12 @@ are:
 - **Target.** One free-text column (D-034). Only a `ROLLBACK` carries one, checked against
   the joined `service_health` (or `service_error_rate`) row, the input the agent answered
   (D-045): it should name that row's `previous_version`. Any other action should carry none:
-  the capacity agent's Target line is always N/A since D-068, which took `SCALE_OUT` and its
-  replica count away from it.
-- **Context.** The decision rows hold no metrics, so everything else is read from the
-  `service_health` (or `service_error_rate`) row with the same (service_name, window_end).
+  both metric agents answer N/A on the Target line unless they roll back, since D-068 took
+  `SCALE_OUT` and its replica count away.
+- **Context.** The decision rows hold no metrics, so the numbers the agent was given are read
+  from the `service_health` (or `service_error_rate`) row with the same (service_name,
+  window_end): the error rate for the release agent, the latency and the request count for the
+  health agent (its input holds both whatever the trigger, D-072), each with the last deploy.
 - **Outside incidents.** Decisions on rows outside every incident span of their service.
   These follow the detector's false positives; `OBSERVE` is the appropriate answer there.
 """
@@ -58,8 +72,8 @@ from scripts.evaluation.detection import (
     error_rate_text,
 )
 
-RELEASE_AGENT = "release_agent"
-CAPACITY_AGENT = "capacity_agent"
+RELEASE_AGENT = "release_agent"  # web-gateway's error-rate breaches (D-067, D-072)
+HEALTH_AGENT = "health_agent"  # every payments anomaly (D-072)
 TICKET_RESPONDER = "ticket_responder"  # D-068
 HIGH_SEVERITY_TICKET = "HIGH_SEVERITY_TICKET"
 
@@ -72,18 +86,21 @@ INVALID = "INVALID"
 # One shared vocabulary (D-034, D-043); each agent is offered its own subset in its
 # prompt. Every incident type has exactly one correct action; OBSERVE answers a false alarm.
 # No metric agent offers SCALE_OUT since D-068 (surges are retired); it stays in the
-# vocabulary for the ticket responder.
+# vocabulary for the ticket responder. The health agent rolls back a latency anomaly right
+# after a deploy and sends a traffic drop upstream (D-072).
 ACTIONS = (ROLLBACK, SCALE_OUT, INVESTIGATE_UPSTREAM, OBSERVE)
 ALLOWED_ACTIONS = {
     RELEASE_AGENT: (ROLLBACK, OBSERVE),
-    CAPACITY_AGENT: (INVESTIGATE_UPSTREAM, OBSERVE),
+    HEALTH_AGENT: (ROLLBACK, INVESTIGATE_UPSTREAM, OBSERVE),
     TICKET_RESPONDER: (ROLLBACK, SCALE_OUT, INVESTIGATE_UPSTREAM),  # D-068
 }
+# One agent per use case (D-072): web-gateway's trigger to the release agent, the three payments
+# triggers to the health agent.
 AGENT_FOR_TRIGGER = {
-    LATENCY_HIGH: RELEASE_AGENT,
     ERROR_RATE_HIGH: RELEASE_AGENT,  # D-067
-    TRAFFIC_HIGH: CAPACITY_AGENT,
-    TRAFFIC_LOW: CAPACITY_AGENT,
+    LATENCY_HIGH: HEALTH_AGENT,
+    TRAFFIC_HIGH: HEALTH_AGENT,
+    TRAFFIC_LOW: HEALTH_AGENT,
     HIGH_SEVERITY_TICKET: TICKET_RESPONDER,  # D-068
 }
 
@@ -93,6 +110,7 @@ VALID_ACTION_TARGET = 0.95
 IN_FLIGHT_SECONDS = 60.0
 
 Key = tuple[str, float]
+Call = tuple[str, float, str, str]  # an expected decision: service, window_end, agent, trigger
 
 
 def _num(v: float | int | None) -> str:
@@ -148,31 +166,43 @@ class DecisionRow:
         return AGENT_FOR_TRIGGER.get(self.trigger) == self.agent_name
 
 
-def expected_agent(row: HealthRow) -> str | None:
-    """Which agent a `service_health` row should call, per the routing rules."""
-    if row.traffic_status in ("HIGH", "LOW"):
-        return CAPACITY_AGENT
-    if row.latency_status == "HIGH" or row.error_status == "HIGH":
-        return RELEASE_AGENT
-    return None
+def expected_triggers(row: HealthRow) -> tuple[str, ...]:
+    """The triggers of the decisions a row should produce, one for each table that flagged it,
+    each answered by that table's agent (`AGENT_FOR_TRIGGER`, D-072). A `service_health` row
+    flagged in traffic or latency gets the trigger sql/4.3_insert_health_agent.sql works out for
+    it: traffic comes first, so `TRAFFIC_LOW` or `TRAFFIC_HIGH` whatever latency does, and
+    `LATENCY_HIGH` only when traffic is not flagged. A HIGH `service_error_rate` row gets
+    `ERROR_RATE_HIGH`. The two tables hold different services, so a row has one trigger at most,
+    unless it is a window found in both (an old `service_health` row for web-gateway, which
+    `merge_rows` joins to its error-rate row)."""
+    found = []
+    if row.traffic_status == "LOW":
+        found.append(TRAFFIC_LOW)
+    elif row.traffic_status == "HIGH":
+        found.append(TRAFFIC_HIGH)
+    elif row.latency_status == "HIGH":
+        found.append(LATENCY_HIGH)
+    if row.error_status == "HIGH":
+        found.append(ERROR_RATE_HIGH)
+    return tuple(found)
 
 
 def describe(d: DecisionRow, health: HealthRow | None) -> str:
-    """The numbers behind a decision, read from its `service_health` row."""
+    """The numbers behind a decision, as its agent was given them, read from its row: the error
+    rate for the release agent's trigger; the latency and the request count, each against its
+    forecast, for the health agent's, whose input holds both whatever the trigger (D-072); then
+    the last deploy."""
     if health is None:
         return "no matching service_health or service_error_rate row in range"
-    if d.trigger in (LATENCY_HIGH, ERROR_RATE_HIGH):
+    if d.trigger == ERROR_RATE_HIGH:
+        body = error_rate_text(health)
+    else:
         body = (
-            error_rate_text(health)
-            if d.trigger == ERROR_RATE_HIGH
-            else f"{_num(health.avg_latency_ms)}ms vs {_num(health.expected_latency_ms)}ms expected"
+            f"{_num(health.avg_latency_ms)}ms vs {_num(health.expected_latency_ms)}ms expected, "
+            f"{_num(health.traffic_count)} req vs {_num(health.expected_traffic_count)} expected"
         )
-        if health.seconds_since_deploy is not None:
-            body += f", {health.last_change or 'no change'} {health.seconds_since_deploy}s ago"
-        return body
-    body = f"{_num(health.traffic_count)} req vs {_num(health.expected_traffic_count)} expected"
-    if health.ready_replicas is not None:
-        body += f", {health.ready_replicas} replicas"
+    if health.seconds_since_deploy is not None:
+        body += f", {health.last_change or 'no change'} {health.seconds_since_deploy}s ago"
     return body
 
 
@@ -226,15 +256,18 @@ class AgentSummary:
 
 @dataclass
 class Coverage:
-    """Anomalous `service_health` rows against the decisions they should have produced."""
+    """Anomalous `service_health` and `service_error_rate` rows against the decisions they
+    should have produced, each from its table's agent with its trigger (`expected_triggers`)."""
 
     counted_from: float | None = None  # the first health row in range; see the module docstring
     expected: int = 0
     decided: int = 0
-    missing: list[tuple[str, float, str]] = field(default_factory=list)  # service, window_end, agent
+    missing: list[Call] = field(default_factory=list)
     in_flight: int = 0
+    # Decisions no anomalous row called for: on a row that was not anomalous, or with the wrong
+    # agent or the wrong trigger for the row.
     unexpected: list[DecisionRow] = field(default_factory=list)
-    duplicates: list[tuple[str, float, str]] = field(default_factory=list)
+    duplicates: list[tuple[str, float, str]] = field(default_factory=list)  # service, window_end, agent
     total_rows: int = 0  # all health rows in range, to contrast calls with windows
 
 
@@ -248,7 +281,7 @@ class DecisionReport:
     incidents: list[IncidentDecisions]
     outside: list[DecisionRow]
     coverage: Coverage
-    both_agents: list[Key]  # (service, window_end) seen under both agents
+    two_agents: list[Key]  # (service, window_end) answered by more than one metric agent
     bad_targets: list[DecisionRow]  # wrong version, wrong count, or a target that shouldn't be there
     health: dict[Key, HealthRow] = field(default_factory=dict)
 
@@ -289,7 +322,9 @@ def score_decisions(
     by_window: dict[Key, list[DecisionRow]] = {}
     for d in scoped:
         by_window.setdefault(d.key, []).append(d)
-    both = sorted(k for k, ds in by_window.items() if len({d.agent_name for d in ds}) > 1)
+    # One agent per window (D-072): each agent reads its own table, and the tables hold
+    # different services.
+    two_agents = sorted(k for k, ds in by_window.items() if len({d.agent_name for d in ds}) > 1)
 
     per_incident = []
     claimed: set[int] = set()
@@ -316,7 +351,7 @@ def score_decisions(
         incidents=per_incident,
         outside=outside,
         coverage=coverage,
-        both_agents=both,
+        two_agents=two_agents,
         bad_targets=bad_targets,
         health=health,
     )
@@ -336,32 +371,37 @@ def _coverage(
     # The agents read their tables from the earliest offset (D-071), so every row in range was
     # offered to them, from before their creation too.
     cov.counted_from = min(in_range)
-    seen: set[tuple[str, float, str]] = set()
+    answered: set[tuple[str, float, str]] = set()
     for key, ds in by_window.items():
         for d in ds:
             triple = (*key, d.agent_name)
-            if triple in seen:
+            if triple in answered:
                 cov.duplicates.append(triple)
-            seen.add(triple)
+            answered.add(triple)
+    # A decision answers a row only with the agent and the trigger the row calls for: since one
+    # agent answers every payments anomaly (D-072), the trigger is what tells them apart.
+    seen = {_call(d) for d in scoped}
 
-    wanted: set[tuple[str, float, str]] = set()
+    wanted: set[Call] = set()
     for row in health_rows:
         if not (cov.counted_from <= row.window_end < range_to):
             continue
         cov.total_rows += 1
-        agent = expected_agent(row)
-        if agent is None:
-            continue
-        cov.expected += 1
-        triple = (row.service_name, row.window_end, agent)
-        wanted.add(triple)
-        if triple in seen:
-            cov.decided += 1
-        elif row.window_end >= range_to - IN_FLIGHT_SECONDS:
-            cov.in_flight += 1
-        else:
-            cov.missing.append(triple)
+        for trigger in expected_triggers(row):
+            cov.expected += 1
+            call = (row.service_name, row.window_end, AGENT_FOR_TRIGGER[trigger], trigger)
+            wanted.add(call)
+            if call in seen:
+                cov.decided += 1
+            elif row.window_end >= range_to - IN_FLIGHT_SECONDS:
+                cov.in_flight += 1
+            else:
+                cov.missing.append(call)
     if wanted:
-        cov.unexpected = [d for d in scoped if (d.service_name, d.window_end, d.agent_name) not in wanted]
+        cov.unexpected = [d for d in scoped if _call(d) not in wanted]
     cov.missing.sort()
     return cov
+
+
+def _call(d: DecisionRow) -> Call:
+    return (d.service_name, d.window_end, d.agent_name, d.trigger)

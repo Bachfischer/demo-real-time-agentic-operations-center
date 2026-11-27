@@ -305,11 +305,12 @@ def test_incident_ends_on_a_tick_at_the_logged_ended_at():
 
 # --- resolving an incident (D-065) ---------------------------------------------
 
+# One agent per use case (D-072).
 AGENT_FOR_TRIGGER = {
-    "LATENCY_HIGH": "release_agent",
     "ERROR_RATE_HIGH": "release_agent",  # D-067
-    "TRAFFIC_HIGH": "capacity_agent",
-    "TRAFFIC_LOW": "capacity_agent",
+    "LATENCY_HIGH": "health_agent",
+    "TRAFFIC_HIGH": "health_agent",
+    "TRAFFIC_LOW": "health_agent",
 }
 ONE_OF_EACH = [(BAD_DEPLOY, "payments"), (UPSTREAM_DROP, "payments")]
 

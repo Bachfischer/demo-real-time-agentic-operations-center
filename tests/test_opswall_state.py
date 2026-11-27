@@ -41,7 +41,10 @@ def _health(st, service, window_end, lat="NORMAL", trf="NORMAL", detected_at="de
 
 
 def _decide(st, service, window_end, at, action="ROLLBACK", trigger="LATENCY_HIGH", target="2.9.4",
-            agent="release_agent"):
+            agent=None):
+    # By default the agent its trigger belongs to, one per use case (D-072): web-gateway's error
+    # rate to the release agent, the payments anomalies to the health agent.
+    agent = agent or ("release_agent" if trigger == "ERROR_RATE_HIGH" else "health_agent")
     st.apply_decision({"service_name": service, "window_end": _dt(window_end), "agent_name": agent,
                        "trigger": trigger, "action": action, "target": target, "reason": "because"},
                       kafka_ts=at)
@@ -199,7 +202,7 @@ def test_start_record_after_end_is_ignored():
 
 def _phase4_payments(st):
     """The real Phase 4 shape: a 40 s bad deploy flags 4 windows, one normal, one more flag,
-    and the release agent answers all 5 flagged windows."""
+    and the health agent answers all 5 flagged windows."""
     _incident(st, "payments", T0, T0 + 40)
     statuses = ["HIGH", "HIGH", "HIGH", "HIGH", "NORMAL", "HIGH", "NORMAL"]
     for k, status in enumerate(statuses, start=1):
@@ -312,8 +315,7 @@ def test_agents_starting_mid_run_still_close_the_block():
 def test_a_decision_for_another_trigger_or_no_run_is_ignored():
     st = OpsWallState()
     _health(st, "payments", T0 + 10, lat="HIGH")
-    _decide(st, "payments", T0 + 10, at=T0 + 20, action="SCALE_OUT", trigger="TRAFFIC_HIGH",
-            agent="capacity_agent")
+    _decide(st, "payments", T0 + 10, at=T0 + 20, action="SCALE_OUT", trigger="TRAFFIC_HIGH")
     _decide(st, "payments", T0 + 100, at=T0 + 110)  # a window that was never flagged
     [block] = _svc(st, "payments", T0 + 30)["blocks"]
     assert block["open"] is True and block["decisionCount"] == 0
@@ -401,8 +403,7 @@ def test_a_block_on_the_other_metric_does_not_belong_to_the_incident():
     st = OpsWallState()
     _incident(st, "payments", T0, T0 + 40)  # a bad deploy is latency
     _health(st, "payments", T0 + 10, trf="HIGH")
-    _decide(st, "payments", T0 + 10, at=T0 + 24, action="OBSERVE", trigger="TRAFFIC_HIGH", target=None,
-            agent="capacity_agent")
+    _decide(st, "payments", T0 + 10, at=T0 + 24, action="OBSERVE", trigger="TRAFFIC_HIGH", target=None)
     s = _svc(st, "payments")
     assert s["blocks"][0]["incidentId"] is None
     assert s["groundTruth"][0]["verdict"] == "missed"
@@ -482,7 +483,7 @@ def test_time_to_remediate_runs_from_the_incidents_start_to_its_answer():
     _incident(st, "payments", T0 + 50, T0 + 90, incident_type="UPSTREAM_DROP", iid="INC-B")
     _health(st, "payments", T0 + 70, trf="LOW")
     _decide(st, "payments", T0 + 70, at=T0 + 88, action="INVESTIGATE_UPSTREAM", trigger="TRAFFIC_LOW",
-            target=None, agent="capacity_agent")
+            target=None)
     # detected, not answered yet: counted, but in neither median
     _incident(st, "payments", NOW - 20, iid="INC-C")
     _health(st, "payments", NOW - 10, lat="HIGH")

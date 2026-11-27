@@ -254,11 +254,12 @@ def test_gap_and_rests_count_from_the_scheduled_end():
 
 # --- resolving an incident (D-065) ---------------------------------------------
 
+# One agent per use case (D-072). The engine never reads the agent; resolved_by names it.
 AGENT_FOR_TRIGGER = {
-    "LATENCY_HIGH": "release_agent",
     "ERROR_RATE_HIGH": "release_agent",  # D-067
-    "TRAFFIC_HIGH": "capacity_agent",
-    "TRAFFIC_LOW": "capacity_agent",
+    "LATENCY_HIGH": "health_agent",
+    "TRAFFIC_HIGH": "health_agent",
+    "TRAFFIC_LOW": "health_agent",
 }
 ONE_OF_EACH = [(BAD_DEPLOY, "payments"), (UPSTREAM_DROP, "payments")]
 
@@ -318,7 +319,7 @@ def test_a_correct_decision_ends_its_incident_on_the_tick_that_reads_it(itype, s
         (BAD_DEPLOY, "payments", "INVALID"),
         (UPSTREAM_DROP, "payments", "OBSERVE"),
         (UPSTREAM_DROP, "payments", "INVALID"),
-        (UPSTREAM_DROP, "payments", "SCALE_OUT"),  # no longer a capacity action (D-068)
+        (UPSTREAM_DROP, "payments", "SCALE_OUT"),  # no metric agent's action since D-068
     ],
 )
 def test_any_other_action_leaves_the_incident_running_to_its_cap(itype, svc, action):
@@ -335,7 +336,7 @@ def test_a_correct_answer_on_a_later_window_still_resolves_it():
     decisions = {13: [_answer(inc, window_end=10.0, action="OBSERVE")], 23: [_answer(inc, window_end=20.0)]}
     [end] = _tick_through(eng, deployments, range(1, 40), decisions)
     assert end.now == inc.degradation_end == 23.0
-    assert inc.resolved_by == "capacity_agent INVESTIGATE_UPSTREAM"
+    assert inc.resolved_by == "health_agent INVESTIGATE_UPSTREAM"
 
 
 @pytest.mark.parametrize(
@@ -364,7 +365,7 @@ def test_only_the_first_correct_decision_resolves_it():
     assert eng.resolve(_answer(inc, window_end=20.0, agent_name="someone_else"), 17.0) is False
     assert _tick_through(eng, deployments, [17])[0].now == 17.0
     assert eng.resolve(_answer(inc, window_end=20.0), 18.0) is False
-    assert inc.degradation_end == 17.0 and inc.resolved_by == "capacity_agent INVESTIGATE_UPSTREAM"
+    assert inc.degradation_end == 17.0 and inc.resolved_by == "health_agent INVESTIGATE_UPSTREAM"
 
 
 def test_a_correct_decision_after_the_incident_expired_is_ignored():
@@ -522,9 +523,7 @@ def test_incident_numbering_continues_after_a_restart(tmp_path):
     save_state(path, first.state_snapshot())
     # a restarted generator picks up after the last id it used, and keeps the versions
     second = Simulation(2, start=1000.0, config=config, initial_state=load_state(path))
-    assert {n: d.version for n, d in second.deployments.items()} == {
-        n: d.version for n, d in first.deployments.items()
-    }
+    assert {n: d.version for n, d in second.deployments.items()} == {n: d.version for n, d in first.deployments.items()}
     # D-067: and the highest version each service has run, so a deploy never reuses a number
     assert {n: d.highest_version for n, d in second.deployments.items()} == {
         n: d.highest_version for n, d in first.deployments.items()

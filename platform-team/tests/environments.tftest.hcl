@@ -78,8 +78,8 @@ run "deploy_labs_reaches_every_environment" {
   }
 
   assert {
-    condition     = alltrue([for m in values(module.developer) : length(m.flink_statements) == 32])
-    error_message = "with deploy_labs, every developer's stack must run the labs' 17 statements"
+    condition     = alltrue([for m in values(module.developer) : length(m.flink_statements) == 31])
+    error_message = "with deploy_labs, every developer's stack must run the labs' 16 statements"
   }
 }
 

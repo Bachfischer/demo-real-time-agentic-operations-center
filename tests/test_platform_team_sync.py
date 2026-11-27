@@ -1,6 +1,7 @@
 """platform-team/ must work when copied out of the repo, so its developer module
 carries its own copies of the fourteen CREATE TABLE statements (seven source tables, seven
-output tables) and of the labs' seventeen statements (D-069, and section 6's five, D-070).
+output tables) and of the labs' sixteen statements (D-069; section 4's four are one agent and
+one INSERT per use case, D-072, and section 6's five come from D-070).
 This test keeps those copies in step with the single source of truth in sql/ (the tables
 with whitespace normalized, the labs character for character, apart from lab 6.2's
 endpoint, which is patch_agent_url), the labs' statements behind deploy_labs, the
@@ -43,10 +44,9 @@ COPIED_LAB_STATEMENTS = (
     ("insert_service_error_rate", "sql/2.2_service_error_rate.sql"),
     ("insert_service_health", "sql/2.5_service_health.sql"),
     ("create_release_agent", "sql/4.2_release_agent.sql"),
-    ("create_capacity_agent", "sql/4.2_capacity_agent.sql"),
-    ("insert_release_agent_errors", "sql/4.3_insert_release_agent_errors.sql"),
+    ("create_health_agent", "sql/4.2_health_agent.sql"),  # D-072: one agent per use case
     ("insert_release_agent", "sql/4.3_insert_release_agent.sql"),
-    ("insert_capacity_agent", "sql/4.3_insert_capacity_agent.sql"),
+    ("insert_health_agent", "sql/4.3_insert_health_agent.sql"),
     ("insert_p1_tickets", "sql/5.1_p1_tickets.sql"),
     ("create_ticket_classifier", "sql/5.2_ticket_classifier.sql"),
     ("insert_ticket_classifier", "sql/5.2_insert_ticket_classifier.sql"),

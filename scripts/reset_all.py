@@ -5,7 +5,7 @@ the continuous workshop never needs it in the normal flow. It:
 
 1. refuses to run while a local `uv run ops-sim` is still producing (`--force` overrides);
 2. stops the developer's running Flink statements and waits until they are gone;
-3. drops the five agents, section 4's `release_agent` and `capacity_agent`, section 5's
+3. drops the five agents, section 4's `release_agent` and `health_agent`, section 5's
    `ticket_classifier` and `ticket_responder` and section 6's `security_agent`, then lab
    6.2's `patch_agent_tool` and `patch_agent_connection`, in that order, since each uses the
    next (D-070). `CREATE AGENT`, `CREATE TOOL` and `CREATE CONNECTION` have no

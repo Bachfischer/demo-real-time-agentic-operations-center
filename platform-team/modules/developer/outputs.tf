@@ -11,16 +11,15 @@ output "cluster_id" {
 }
 
 locals {
-  # The labs' statements that exist: all seventeen with deploy_labs, none without (D-069).
+  # The labs' statements that exist: all sixteen with deploy_labs, none without (D-069).
   lab_statements = {
     for key, list in {
       insert_service_error_rate     = confluent_flink_statement.insert_service_error_rate
       insert_service_health         = confluent_flink_statement.insert_service_health
       create_release_agent          = confluent_flink_statement.create_release_agent
-      create_capacity_agent         = confluent_flink_statement.create_capacity_agent
-      insert_release_agent_errors   = confluent_flink_statement.insert_release_agent_errors
+      create_health_agent           = confluent_flink_statement.create_health_agent
       insert_release_agent          = confluent_flink_statement.insert_release_agent
-      insert_capacity_agent         = confluent_flink_statement.insert_capacity_agent
+      insert_health_agent           = confluent_flink_statement.insert_health_agent
       insert_p1_tickets             = confluent_flink_statement.insert_p1_tickets
       create_ticket_classifier      = confluent_flink_statement.create_ticket_classifier
       insert_ticket_classifier      = confluent_flink_statement.insert_ticket_classifier

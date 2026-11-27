@@ -40,7 +40,7 @@ variable "region" {
 }
 
 variable "flink_max_cfu" {
-  description = "Autoscaling ceiling for each developer's Flink compute pool; CFUs are consumed on demand, not reserved. Sized for the eight long-running statements of sections 2 to 5 (the INSERTs of labs 2.2 and 2.5, the three agent legs of 4.3, and 5.1, 5.2 and 5.3) and ad-hoc queries. Section 6 adds two more, 6.1 and 6.4, whose use against 10 is not checked yet (D-070)."
+  description = "Autoscaling ceiling for each developer's Flink compute pool; CFUs are consumed on demand, not reserved. Sized for the seven long-running statements of sections 2 to 5 (the INSERTs of labs 2.2 and 2.5, the two agent INSERTs of 4.3, one per use case, D-072, and 5.1, 5.2 and 5.3) and ad-hoc queries. Section 6 adds two more, 6.1 and 6.4, whose use against 10 is not checked yet (D-070)."
   type        = number
   default     = 10
 }
@@ -52,7 +52,7 @@ variable "csp_hosted_model" {
 }
 
 variable "deploy_labs" {
-  description = "Also run the labs' 17 statements (the INSERTs and agents of labs 2.2 to 6.4, and lab 6.2's connection and tool) in every environment of this apply, for a demo environment (D-069). Never in the workshop's apply: attendees write these statements themselves. Turn it on only while the output topics are empty: in the apply that creates the environment, or right after `uv run reset` or `uv run reset-all` (README, \"A demo environment\"). Every lab INSERT reads from the earliest offset (D-071), so the agents replay the sources' history through the model. Needs patch_agent_url."
+  description = "Also run the labs' 16 statements (the INSERTs and agents of labs 2.2 to 6.4, and lab 6.2's connection and tool) in every environment of this apply, for a demo environment (D-069). Never in the workshop's apply: attendees write these statements themselves. Turn it on only while the output topics are empty: in the apply that creates the environment, or right after `uv run reset` or `uv run reset-all` (README, \"A demo environment\"). Every lab INSERT reads from the earliest offset (D-071), so the agents replay the sources' history through the model. Needs patch_agent_url."
   type        = bool
   default     = false
 }

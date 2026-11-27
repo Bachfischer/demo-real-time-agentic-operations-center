@@ -86,7 +86,7 @@ def test_drops_the_agents_then_the_tool_then_the_connection_and_never_a_table(ru
     h = run_reset()
     assert h.session.submitted == [
         "DROP AGENT IF EXISTS `release_agent`;",
-        "DROP AGENT IF EXISTS `capacity_agent`;",
+        "DROP AGENT IF EXISTS `health_agent`;",
         "DROP AGENT IF EXISTS `ticket_classifier`;",
         "DROP AGENT IF EXISTS `ticket_responder`;",
         "DROP AGENT IF EXISTS `security_agent`;",

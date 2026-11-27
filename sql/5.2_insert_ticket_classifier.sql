@@ -11,7 +11,7 @@
 -- the responder. The seven ticket columns are copied as they came, so 5.3 reads one table
 -- without a join.
 --
--- The answer is parsed as in the 4.3 legs (see 4.3_insert_release_agent.sql): severity is
+-- The answer is parsed as in the 4.3 INSERTs (see 4.3_insert_release_agent.sql): severity is
 -- the Severity line when the call succeeded and that line says HIGH or LOW, and INVALID
 -- otherwise, so it is never null. raw_response always keeps the full answer.
 -- CONCAT returns null when any argument is null, and the agent would get no ticket to read,

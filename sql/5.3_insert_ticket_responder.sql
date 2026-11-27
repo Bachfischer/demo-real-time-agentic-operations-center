@@ -2,7 +2,7 @@
 -- remediation_decisions.
 --
 -- The filter on HIGH lives here, in a derived table below the LATERAL join, the way
--- 4.3_insert_release_agent_errors.sql reads error_status = 'HIGH'. Lab 5.2 writes every
+-- 4.3_insert_release_agent.sql reads error_status = 'HIGH'. Lab 5.2 writes every
 -- verdict to ticket_triage, LOW and INVALID ones included, and there is no high-severity
 -- topic. So the responder is called once per HIGH ticket, about 0.6 a minute, and a customer
 -- shouting about a discount code stops at the classifier.
@@ -11,17 +11,17 @@
 -- it started get a decision too: a start replays up to 24 hours of verdicts, one model call per
 -- HIGH one, and so does starting it again after a stop.
 --
--- remediation_decisions is the same fan-in table the three 4.3 legs write, so ops-sim, the ops
--- wall and `uv run evaluate` read one table of decisions. A ticket decision is the one with a
--- ticket_id (the 4.3 legs write it as null): its window_end holds the ticket's event_time, its
--- agent is ticket_responder, its trigger HIGH_SEVERITY_TICKET, and its target is always null,
--- because there is never a version or a replica count to give.
+-- remediation_decisions is the same fan-in table the two 4.3 INSERTs write, so ops-sim, the
+-- ops wall and `uv run evaluate` read one table of decisions. A ticket decision is the one with
+-- a ticket_id (the 4.3 INSERTs write it as null): its window_end holds the ticket's event_time,
+-- its agent is ticket_responder, its trigger HIGH_SEVERITY_TICKET, and its target is always
+-- null, because there is never a version or a replica count to give.
 --
 -- The simulator takes no action on a ticket decision. A correct metric decision resolves its
 -- incident (D-065), but a ticket is about checkout, which never has an incident, so nothing
 -- the responder answers changes the simulation.
 --
--- The answer is parsed as in the 4.3 legs (see 4.3_insert_release_agent.sql): action is the
+-- The answer is parsed as in the 4.3 INSERTs (see 4.3_insert_release_agent.sql): action is the
 -- Action line when the call succeeded and that line is one of the three actions, and INVALID
 -- otherwise, so it is never null. raw_response always keeps the full answer.
 -- The input ends with the classifier's reason, so the responder starts from why the ticket

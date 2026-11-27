@@ -1,14 +1,15 @@
 """The agent files must keep the contract the agents, the tables and the scorer share.
 
-`remediation_decisions` is written by three INSERT statements (section 4) and read by
-`uv run evaluate`, so the column list, the allowed actions, the output format and the
-routing rules exist in several places at once (two prompts, three INSERTs, one DDL, one
-scorer). These tests fail when they drift apart.
+Section 4 has one agent per use case (D-072): the release agent answers web-gateway's
+error-rate breaches, the health agent every anomaly the ARIMA detector flags on payments, each
+from one INSERT into `remediation_decisions`. `uv run evaluate` reads that table, so the column
+list, the allowed actions, the output format and the routing rules exist in several places at
+once (two prompts, two INSERTs, one DDL, one scorer). These tests fail when they drift apart.
 
 Section 5 (D-068) adds the ticket classifier (5.2). Its prompt answers a Severity and a
 Reason, with a HIGH, a plain LOW and a shouting LOW example filled in from the approved
 ticket templates. Its INSERT writes every P1 ticket's verdict to `ticket_triage`, parsed the
-way the 4.3 legs parse an action. The ticket responder (5.3) answers an Action and a Reason,
+way the 4.3 INSERTs parse an action. The ticket responder (5.3) answers an Action and a Reason,
 never a Target, with one example per action, also filled in from the templates. Its INSERT
 is a fourth writer of `remediation_decisions`: one decision per HIGH verdict, with the
 ticket's id, the trigger `HIGH_SEVERITY_TICKET` and a null target. The rules each INSERT
@@ -41,14 +42,17 @@ from scripts.evaluation.decisions import (
     ACTIONS,
     AGENT_FOR_TRIGGER,
     ALLOWED_ACTIONS,
-    CAPACITY_AGENT,
+    HEALTH_AGENT,
     HIGH_SEVERITY_TICKET,
     INVESTIGATE_UPSTREAM,
+    OBSERVE,
     RELEASE_AGENT,
     ROLLBACK,
     SCALE_OUT,
     TICKET_RESPONDER,
+    expected_triggers,
 )
+from scripts.evaluation.detection import HealthRow
 from scripts.evaluation.tickets import HIGH, LOW
 from scripts.patchagent.graph import DEFAULT_MAX_DELAY, DEFAULT_MIN_DELAY
 from scripts.patchagent.reply import REPLY_COMMIT, REPLY_FINISHED, REPLY_STARTED, REQUEST, commit_for, format_reply
@@ -60,28 +64,28 @@ TICKET_CLASSIFIER = "ticket_classifier"  # lab 5.2 (D-068)
 SECURITY_AGENT = "security_agent"  # lab 6.3 (D-070)
 AGENT_FILES = {
     RELEASE_AGENT: "4.2_release_agent.sql",
-    CAPACITY_AGENT: "4.2_capacity_agent.sql",
+    HEALTH_AGENT: "4.2_health_agent.sql",
     TICKET_CLASSIFIER: "5.2_ticket_classifier.sql",
     TICKET_RESPONDER: "5.3_ticket_responder.sql",
     SECURITY_AGENT: "6.3_security_agent.sql",
 }
 TOOL_FILE = "6.2_patch_agent_tool.sql"  # the connection and the tool the security agent calls
-# Each INSERT: the agent it calls and the table it reads. The release agent has two legs:
-# error-rate breaches (lab 2.2's table, D-067) and latency anomalies. The classifier reads
-# lab 5.1's P1 tickets, and the responder the classifier's verdicts (D-068). The security agent
-# reads lab 6.1's critical findings (D-070).
+# Each INSERT: the agent it calls and the table it reads. Lab 4.3 is one INSERT per use case
+# (D-072): web-gateway's error-rate breaches (lab 2.2's table, D-067) to the release agent, and
+# every payments anomaly (lab 2.5's) to the health agent. The classifier reads lab 5.1's P1
+# tickets, and the responder the classifier's verdicts (D-068). The security agent reads lab
+# 6.1's critical findings (D-070).
 INSERTS = {
-    "4.3_insert_release_agent_errors.sql": (RELEASE_AGENT, "service_error_rate"),
-    "4.3_insert_release_agent.sql": (RELEASE_AGENT, "service_health"),
-    "4.3_insert_capacity_agent.sql": (CAPACITY_AGENT, "service_health"),
+    "4.3_insert_release_agent.sql": (RELEASE_AGENT, "service_error_rate"),
+    "4.3_insert_health_agent.sql": (HEALTH_AGENT, "service_health"),
     "5.2_insert_ticket_classifier.sql": (TICKET_CLASSIFIER, "p1_tickets"),
     "5.3_insert_ticket_responder.sql": (TICKET_RESPONDER, "ticket_triage"),
     "6.4_insert_security_agent.sql": (SECURITY_AGENT, "critical_cves"),
 }
-ERRORS_INSERT, LATENCY_INSERT, CAPACITY_INSERT, CLASSIFIER_INSERT, RESPONDER_INSERT, SECURITY_INSERT = INSERTS
-# The 4.3 legs: one decision per flagged window, into remediation_decisions.
-METRIC_INSERTS = (ERRORS_INSERT, LATENCY_INSERT, CAPACITY_INSERT)
-# The INSERTs whose agent sees only some of the rows they read: the 4.3 legs, and the
+RELEASE_INSERT, HEALTH_INSERT, CLASSIFIER_INSERT, RESPONDER_INSERT, SECURITY_INSERT = INSERTS
+# The 4.3 INSERTs: one decision per flagged window, into remediation_decisions.
+METRIC_INSERTS = (RELEASE_INSERT, HEALTH_INSERT)
+# The INSERTs whose agent sees only some of the rows they read: the 4.3 INSERTs, and the
 # responder (HIGH verdicts only). The classifier and the security agent have no filter: labs
 # 5.1 and 6.1 kept only the P1s and the critical findings.
 FILTERED_INSERTS = (*METRIC_INSERTS, RESPONDER_INSERT)
@@ -93,14 +97,19 @@ TABLE_FILE = "sink_remediation_decisions.sql"
 # for the security agent, which lab 6.4 parses (D-070).
 OUTPUT_LINES = {
     RELEASE_AGENT: ("Action:", "Target:", "Reason:"),
-    CAPACITY_AGENT: ("Action:", "Target:", "Reason:"),
+    HEALTH_AGENT: ("Action:", "Target:", "Reason:"),
     TICKET_CLASSIFIER: ("Severity:", "Reason:"),
     TICKET_RESPONDER: ("Action:", "Reason:"),
     SECURITY_AGENT: ("Action:", "Reason:", "Patch:"),
 }
-# What the first line may say: a metric agent's action, the classifier's verdict, or the
-# security agent's action, which the CVE answer key also uses.
-ALLOWED_ANSWERS = {**ALLOWED_ACTIONS, TICKET_CLASSIFIER: (HIGH, LOW), SECURITY_AGENT: (PATCH, DISMISS)}
+# What the first line may say: a metric agent's action as the scorer accepts it (the release
+# agent's two, the health agent's three, D-072), the classifier's verdict, or the security
+# agent's action, which the CVE answer key also uses.
+ALLOWED_ANSWERS = {
+    **ALLOWED_ACTIONS,
+    TICKET_CLASSIFIER: (HIGH, LOW),
+    SECURITY_AGENT: (PATCH, DISMISS),
+}
 # D-034's eight, then the ticket a ticket_responder decision is about (D-068).
 DECISION_COLUMNS = (
     "window_end", "service_name", "agent_name", "trigger",
@@ -117,6 +126,10 @@ def _prompt(sql: str) -> str:
     the agent has tools, or before WITH."""
     start = sql.index("USING PROMPT '") + len("USING PROMPT '")
     return sql[start : start + re.search(r"'\n(?:USING TOOLS [^\n]+\n)?WITH \(\n", sql[start:]).start()]
+
+
+def _agent_prompt(agent: str) -> str:
+    return _prompt(read(AGENT_FILES[agent]))
 
 
 def _written_columns(sql: str) -> list[str]:
@@ -173,57 +186,121 @@ def test_prompt_has_an_example_answer_for_every_allowed_answer_and_no_other(agen
         assert f"{OUTPUT_LINES[agent][0]} {answer}\n" in text
 
 
-def test_the_release_prompt_rolls_back_on_either_trigger():
-    """D-067: the release agent answers latency anomalies and error-rate breaches by the same
-    rule. With a ROLLBACK example for only one of them, the model could learn the trigger
-    instead of the rule (errors roll back, latency is observed)."""
-    prompt = read(AGENT_FILES[RELEASE_AGENT])
-    rollbacks = [text for action, text in _examples(prompt) if action == "ROLLBACK"]
-    assert any("latency" in t for t in rollbacks) and any("error rate" in t for t in rollbacks)
-    assert "LATENCY_HIGH" in prompt and "ERROR_RATE_HIGH" in prompt
-    assert "25 percent" in prompt
-
-
 def _reason(text: str) -> str:
     return text.split("Reason: ", 1)[1]
 
 
+def test_the_release_agent_answers_web_gateway_error_rate_breaches_alone():
+    """D-072: one agent per use case. The release agent is web-gateway's, its one trigger is
+    ERROR_RATE_HIGH, its rule is the one it always had (a recent deploy with a previous version is
+    rolled back, anything else observed), and nothing in its prompt is about payments, latency or
+    the ARIMA detector, which are the health agent's."""
+    prompt = _agent_prompt(RELEASE_AGENT)
+    assert "The service you watch is web-gateway." in prompt
+    assert "(Trigger: ERROR_RATE_HIGH)" in prompt and "at least 25 percent of its requests" in prompt
+    rollback, observe = (prompt.index(s) for s in ("1. ROLLBACK — only when ALL THREE hold: ", "2. OBSERVE — "))
+    assert rollback < observe
+    for condition in ("Last Change is DEPLOY", "Seconds Since Deploy is less than 600", "Previous Version is not N/A"):
+        assert condition in prompt[rollback:observe], condition
+    for gone in ("payments", "latency", "ML_DETECT_ANOMALIES", "TRAFFIC_"):
+        assert gone.lower() not in prompt.lower(), gone
+
+
+def test_the_release_agent_rolls_back_a_fresh_deploy_and_observes_an_old_one():
+    """Spec decision 2: a ROLLBACK to 3.4.3 right after a deploy, and an OBSERVE on a breach whose
+    last deploy went live 41 minutes ago, so there is no recent release to blame. Each states a
+    breach as the input gives it: the failed requests out of the total, and that rate against the
+    threshold."""
+    examples = _examples(_agent_prompt(RELEASE_AGENT))
+    assert [action for action, _ in examples] == [ROLLBACK, OBSERVE]
+    for action, text in examples:
+        failed, total, rate = re.search(
+            r"^Web-gateway failed (\d+) of (\d+) requests in this window, an error rate of ([\d.]+) percent "
+            r"against a threshold of 25 percent",
+            _reason(text),
+        ).groups()
+        assert round(100 * int(failed) / int(total), 1) == float(rate) >= 25, action
+    (_, rollback), (_, observe) = examples
+    assert "Target: 3.4.3\n" in rollback and "went live 10 seconds ago" in rollback
+    assert "Target: N/A\n" in observe and "went live 41 minutes ago" in observe
+
+
 def test_examples_put_each_trigger_on_a_service_that_gets_it():
-    """D-067, D-068: web-gateway's only incident is an error-rate breach and payments is the
-    only ARIMA service, so an example must not pair web-gateway with latency or traffic, and
-    no example is about checkout (it produces tickets)."""
-    for action, text in _examples(read(AGENT_FILES[RELEASE_AGENT])):
-        if "Web-gateway" in text:
-            assert "error rate" in text and "latency" not in text, (action, text)
-        assert "checkout" not in text.lower(), (action, text)
-    capacity = read(AGENT_FILES[CAPACITY_AGENT])
-    assert "web-gateway" not in capacity.lower() and "checkout" not in capacity.lower()
+    """D-067, D-068, D-072: web-gateway's only incident is an error-rate breach and payments is
+    the only ARIMA service, so the release agent's examples are web-gateway's error rates and the
+    health agent's are payments', and no example is about checkout (it produces tickets)."""
+    for action, text in _examples(_agent_prompt(RELEASE_AGENT)):
+        assert "Web-gateway" in text and "error rate" in text, (action, text)
+    health = _agent_prompt(HEALTH_AGENT)
+    for action, text in _examples(health):
+        assert _reason(text).startswith("Payments "), (action, text)
+    for gone in ("web-gateway", "checkout", "error rate", "ERROR_RATE_HIGH"):
+        assert gone.lower() not in health.lower(), gone
 
 
-def test_the_release_agent_rolls_back_a_payments_latency_regression():
-    """D-068: the latency ROLLBACK example moves from checkout to payments: its version line
-    (2.9.x) and its latency (about 4 x 220 ms against about 220 ms)."""
-    rollbacks = [t for a, t in _examples(read(AGENT_FILES[RELEASE_AGENT])) if a == "ROLLBACK"]
-    [example] = [t for t in rollbacks if "latency" in t]
+def test_the_health_agent_rolls_back_a_payments_latency_regression():
+    """D-068, D-072: the latency ROLLBACK example, moved from the release agent: payments' version
+    line (2.9.x) and its latency (about 4 x 220 ms against about 220 ms), right after a deploy."""
+    [example] = [t for a, t in _examples(_agent_prompt(HEALTH_AGENT)) if a == ROLLBACK]
     assert _reason(example).startswith("Payments latency is ")
     measured, expected = (int(n) for n in re.findall(r"(\d+) ms", example)[:2])
     assert 3.5 * 220 <= measured <= 4.5 * 220 and 200 <= expected <= 240
     assert re.search(r"Target: 2\.9\.\d+\n", example)
+    assert "went live 10 seconds ago" in example
 
 
-def test_the_capacity_agent_investigates_drops_and_observes_more_traffic():
-    """D-068: surges are retired, so the capacity agent has no SCALE_OUT. Rule 1 answers a
-    drop, rule 2 observes more traffic than forecast (noise, or the echo after a drop). One
-    example each, both on payments, and the Target line is always N/A."""
-    capacity = read(AGENT_FILES[CAPACITY_AGENT])
-    examples = _examples(capacity)
-    assert [action for action, _ in examples] == ["INVESTIGATE_UPSTREAM", "OBSERVE"]
+def test_the_health_agent_has_an_example_for_each_path():
+    """Spec decision 8: four examples, one per path of its framework: the ROLLBACK on latency
+    right after a deploy, the INVESTIGATE_UPSTREAM on a drop, an OBSERVE on more traffic than
+    forecast and an OBSERVE on latency whose last deploy is old. Only the ROLLBACK has a target."""
+    examples = _examples(_agent_prompt(HEALTH_AGENT))
+    assert [action for action, _ in examples] == [ROLLBACK, INVESTIGATE_UPSTREAM, OBSERVE, OBSERVE]
     for action, text in examples:
-        assert _reason(text).startswith("Payments"), (action, text)
-        assert "Target: N/A\n" in text, (action, text)
-    assert "1. INVESTIGATE_UPSTREAM — the trigger is TRAFFIC_LOW." in capacity
-    assert "2. OBSERVE — the trigger is TRAFFIC_HIGH." in capacity
-    assert "SCALE" not in capacity and "Suggested" not in capacity
+        assert ("Target: N/A\n" in text) == (action != ROLLBACK), (action, text)
+    _, upstream, traffic, latency = (_reason(text) for _, text in examples)
+    assert upstream.startswith("Payments received ") and "a collapse rather than a surge" in upstream
+    assert "requests per window" in traffic and "No surge is expected" in traffic
+    assert latency.startswith("Payments latency is ") and "went live 41 minutes ago" in latency
+
+
+def test_the_health_agent_looks_upstream_then_rolls_back_then_observes():
+    """Spec decision 6: the rules in order, stop at the first match. A drop is investigated
+    upstream whatever the last change, so a TRAFFIC_LOW window right after a deploy is never
+    rolled back: only LATENCY_HIGH can be. TRAFFIC_HIGH is observed (no surge is ever injected,
+    D-068), and so is LATENCY_HIGH without a recent deploy and a previous version."""
+    prompt = _agent_prompt(HEALTH_AGENT)
+    rules = (
+        "1. INVESTIGATE_UPSTREAM — the trigger is TRAFFIC_LOW.",
+        "2. ROLLBACK — the trigger is LATENCY_HIGH and ALL THREE hold: ",
+        "3. OBSERVE — everything rules 1 and 2 do not cover: ",
+        "STRICT VALUES",
+    )
+    upstream, rollback, observe, strict = (prompt.index(s) for s in rules)
+    assert upstream < rollback < observe < strict
+    assert "stop at the first one that matches" in prompt
+    assert "even when a deploy went live minutes ago" in prompt[upstream:rollback]
+    for condition in ("Last Change is DEPLOY", "Seconds Since Deploy is less than 600",
+                      "Previous Version is not N/A", "Copy Previous Version into the Target line"):  # fmt: skip
+        assert condition in prompt[rollback:observe], condition
+    assert "the trigger is TRAFFIC_HIGH" in prompt[observe:strict]
+    assert "the trigger is LATENCY_HIGH and there was no deploy" in prompt[observe:strict]
+    assert "The Target line is N/A unless the action is ROLLBACK." in prompt[strict:]
+    assert "SCALE" not in prompt and "Suggested" not in prompt
+
+
+def test_the_health_agent_knows_payments_its_three_triggers_and_that_no_surge_comes():
+    """Spec decision 8: the role paragraph names the service and its normal load, says what each
+    trigger means and that no surge is expected."""
+    prompt = _agent_prompt(HEALTH_AGENT)
+    role = prompt[prompt.index("\n---\n") : prompt.index("DECISION FRAMEWORK")]
+    assert "payments, which normally takes about 300 requests per window on 2 replicas" in role
+    assert "ML_DETECT_ANOMALIES" in role
+    for meaning in ("TRAFFIC_LOW means fewer requests than expected.",
+                    "TRAFFIC_HIGH means more requests than expected.",
+                    "LATENCY_HIGH means the average latency is above its band while the request count is not "
+                    "flagged, so this is not a load problem."):  # fmt: skip
+        assert meaning in role, meaning
+    assert "No traffic surge is expected" in role
 
 
 # --- lab 5.2: the ticket classifier (D-068) ------------------------------------------------
@@ -345,13 +422,11 @@ def _severity_or_action(sql: str) -> str:
     return sql[sql.index("  CASE\n") : sql.index("  END,\n")]
 
 
-def test_the_classifier_parses_its_severity_as_the_metric_legs_parse_an_action():
+def test_the_classifier_parses_its_severity_as_the_metric_inserts_parse_an_action():
     """The same agent_status handling and the same regex, on the Severity line: HIGH and LOW
     are the only values, and anything else is INVALID."""
-    capacity = _severity_or_action(read(CAPACITY_INSERT))
-    expected = capacity.replace("Action:", "Severity:").replace(
-        "IN ('INVESTIGATE_UPSTREAM', 'OBSERVE')", "IN ('HIGH', 'LOW')"
-    )
+    release = _severity_or_action(read(RELEASE_INSERT))
+    expected = release.replace("Action:", "Severity:").replace("IN ('ROLLBACK', 'OBSERVE')", "IN ('HIGH', 'LOW')")
     assert "Severity:" in expected and "IN ('HIGH', 'LOW')" in expected
     assert _severity_or_action(read(CLASSIFIER_INSERT)) == expected
 
@@ -448,7 +523,7 @@ def test_each_responder_example_reason_names_its_cue():
 
 def test_the_responder_insert_turns_every_high_verdict_into_a_decision():
     """One statement, from ticket_triage into remediation_decisions. The HIGH filter is here,
-    as the error-rate leg's is: 5.2 writes every verdict, and there is no high-severity topic.
+    as the release INSERT's is: 5.2 writes every verdict, and there is no high-severity topic.
     The earliest offset and the filter below the join are checked with the other INSERTs."""
     sql = read(RESPONDER_INSERT)
     body = sql[sql.index("INSERT INTO") :]
@@ -476,14 +551,12 @@ def test_the_responder_insert_writes_a_ticket_decision():
     assert written["ticket_id"] == "tr.`ticket_id`"
 
 
-def test_the_responder_parses_its_action_as_the_metric_legs_do():
+def test_the_responder_parses_its_action_as_the_metric_inserts_do():
     """The same agent_status handling and the same regex: its three actions are the only
     values, and anything else is INVALID."""
-    capacity = _severity_or_action(read(CAPACITY_INSERT))
-    expected = capacity.replace(
-        "IN ('INVESTIGATE_UPSTREAM', 'OBSERVE')", "IN ('ROLLBACK', 'SCALE_OUT', 'INVESTIGATE_UPSTREAM')"
-    )
-    assert expected != capacity
+    release = _severity_or_action(read(RELEASE_INSERT))
+    expected = release.replace("IN ('ROLLBACK', 'OBSERVE')", "IN ('ROLLBACK', 'SCALE_OUT', 'INVESTIGATE_UPSTREAM')")
+    assert expected != release
     assert _severity_or_action(read(RESPONDER_INSERT)) == expected
 
 
@@ -717,16 +790,16 @@ def test_the_security_agent_sets_its_own_with_block():
 # --- lab 6.4: the security agent's INSERT (D-070) ------------------------------------------
 
 # A small evaluator of the SQL lab 6.4's select list and input are made of, so these tests run
-# the INSERT's own parsing on an answer rather than read its text. It knows only what the
-# INSERT uses, and follows Flink where that matters: a function of a null is null (CONCAT
-# included), a comparison with a null is null, a CASE takes only a true WHEN, REGEXP_EXTRACT
-# is Java's find (the first match, ASCII classes) and null without one, TRIM trims spaces, and
-# TO_TIMESTAMP reads a Java date-time pattern "under the UTC+0 time zone" (Confluent's
-# reference) into a naive datetime, null when the string does not parse. A string literal is
-# taken as written, doubled quotes aside: '\n' stays a backslash and an n, which a regex reads
-# as a newline.
+# the INSERT's own parsing on an answer rather than read its text (lab 4.3's health trigger uses
+# it too). It knows only what the INSERTs use, and follows Flink where that matters: a function
+# of a null is null (CONCAT included), a comparison with a null is null, a CASE takes only a true
+# WHEN, REGEXP_EXTRACT is Java's find (the first match, ASCII classes) and null without one, TRIM
+# trims spaces, and TO_TIMESTAMP reads a Java date-time pattern "under the UTC+0 time zone"
+# (Confluent's reference) into a naive datetime, null when the string does not parse. A string
+# literal is taken as written, doubled quotes aside: '\n' stays a backslash and an n, which a
+# regex reads as a newline.
 _SQL_TOKEN = re.compile(
-    r"\s*(?:(?P<string>'(?:[^']|'')*')|(?P<column>\w+\.`\w+`)|(?P<number>\d+)|(?P<word>\w+)|(?P<symbol>[=(),]))"
+    r"\s*(?:(?P<string>'(?:[^']|'')*')|(?P<column>(?:\w+\.)?`\w+`)|(?P<number>\d+)|(?P<word>\w+)|(?P<symbol>[=(),]))"
 )
 _JAVA_DATE_FIELDS = {"yyyy": "%Y", "MM": "%m", "dd": "%d", "HH": "%H", "mm": "%M", "ss": "%S", "SSS": "%f"}
 
@@ -759,7 +832,8 @@ _SQL_FUNCTIONS = {
 
 
 class _Evaluation:
-    """One SQL expression's value, with the columns it reads in `env` (f.`finding_id`, ...)."""
+    """One SQL expression's value, with the columns it reads in `env` (f.`finding_id`, ...,
+    or `traffic_status` where the expression names a column bare)."""
 
     def __init__(self, text: str, env: dict[str, object]):
         self.tokens, self.pos, self.env, text = [], 0, env, text.strip()
@@ -947,12 +1021,12 @@ def test_the_security_insert_writes_the_patch_decisions_columns_in_order():
     assert list(_FINDING) == _columns("critical_cves")
 
 
-def test_the_security_insert_parses_its_action_as_the_metric_legs_do():
+def test_the_security_insert_parses_its_action_as_the_metric_inserts_do():
     """The same agent_status handling and the same regex: PATCH and DISMISS are the only values,
     and anything else is INVALID."""
-    capacity = _severity_or_action(read(CAPACITY_INSERT))
-    expected = capacity.replace("IN ('INVESTIGATE_UPSTREAM', 'OBSERVE')", "IN ('PATCH', 'DISMISS')")
-    assert expected != capacity
+    release = _severity_or_action(read(RELEASE_INSERT))
+    expected = release.replace("IN ('ROLLBACK', 'OBSERVE')", "IN ('PATCH', 'DISMISS')")
+    assert expected != release
     assert _severity_or_action(read(SECURITY_INSERT)) == expected
 
 
@@ -1212,21 +1286,120 @@ def test_insert_maps_a_failed_or_out_of_set_answer_to_invalid(name):
     assert "a.`agent_response`" in sql, "the raw answer is always written"
 
 
-def test_routing_is_mutually_exclusive():
-    """No window may reach two legs: traffic anomalies go to capacity, the latency leg takes
-    latency only when traffic is normal, and the error-rate leg reads service_error_rate,
-    where only web-gateway has rows (web-gateway has none in service_health, D-067)."""
-    assert "WHERE `traffic_status` IN ('HIGH', 'LOW')" in read(CAPACITY_INSERT)
-    assert "WHERE `latency_status` = 'HIGH' AND `traffic_status` NOT IN ('HIGH', 'LOW')" in read(LATENCY_INSERT)
-    assert "WHERE `error_status` = 'HIGH'" in read(ERRORS_INSERT)
+def test_lab_4_is_one_agent_and_one_insert_per_use_case():
+    """D-072: lab 4.2 creates two agents and lab 4.3 starts two INSERTs, each reading its own
+    table: web-gateway's error-rate breaches go to the release agent, every payments anomaly to
+    the health agent. service_error_rate holds only web-gateway and service_health only payments
+    (D-067, D-068), so no window can reach two agents."""
+    agents = sorted(p.name for p in SQL.glob("4.2_*.sql"))
+    assert agents == sorted(AGENT_FILES[agent] for agent in (RELEASE_AGENT, HEALTH_AGENT))
+    reads = {p.name: re.search(r"FROM `(\w+)` /\*\+", p.read_text()).group(1) for p in SQL.glob("4.3_*.sql")}
+    assert reads == {name: INSERTS[name][1] for name in METRIC_INSERTS}
+    assert reads == {RELEASE_INSERT: "service_error_rate", HEALTH_INSERT: "service_health"}
 
 
-@pytest.mark.parametrize(("name", "trigger"), [(ERRORS_INSERT, "ERROR_RATE_HIGH"), (LATENCY_INSERT, "LATENCY_HIGH")])
-def test_each_release_leg_writes_and_tells_its_own_trigger(name, trigger):
-    sql = read(name)
+def test_the_release_insert_takes_every_error_rate_breach():
+    sql = read(RELEASE_INSERT)
+    body = sql[sql.index("INSERT INTO") :]
+    assert body.count("WHERE") == 1 and "  WHERE `error_status` = 'HIGH'\n) h,\n" in body
+    assert body.count(";") == 1 and body.rstrip().endswith(");")
+
+
+def test_the_release_insert_writes_and_tells_its_trigger():
+    sql = read(RELEASE_INSERT)
     head = sql[sql.index("INSERT INTO") : sql.index("CASE")]
-    assert f"'{trigger}'," in head, "the written trigger"
-    assert f"'Trigger: {trigger}\\n'" in sql, "the trigger line the agent reads"
+    assert "'ERROR_RATE_HIGH'," in head, "the written trigger"
+    assert "'Trigger: ERROR_RATE_HIGH\\n'" in sql, "the trigger line the agent reads"
+    assert AGENT_FOR_TRIGGER["ERROR_RATE_HIGH"] == RELEASE_AGENT, "the scorer routes it to this INSERT's agent"
+
+
+def test_the_release_insert_tells_the_agent_the_rate_against_the_threshold():
+    sql = read(RELEASE_INSERT)
+    for line in ("'Error Rate: '", "'  Threshold: 25 %\\n'", "'Errors: '", "' requests\\n'",
+                 "'Last Change: '", "'  Seconds Since Deploy: '", "'Previous Version: '"):  # fmt: skip
+        assert line in sql, line
+    assert "ROUND(h.`error_rate` * 100, 1)" in sql
+
+
+def test_the_health_insert_takes_every_payments_anomaly():
+    """Spec decision 4: a window whose latency or traffic is flagged, in one filter. That it sits
+    below the join and reads from the earliest offset is checked with the other INSERTs."""
+    sql = read(HEALTH_INSERT)
+    body = sql[sql.index("INSERT INTO") :]
+    assert body.count("WHERE") == 1
+    assert "  WHERE `latency_status` = 'HIGH' OR `traffic_status` IN ('HIGH', 'LOW')\n) h,\n" in body
+    assert body.count(";") == 1 and body.rstrip().endswith(");")
+
+
+def _health_trigger() -> str:
+    """The CASE the health INSERT's derived table names `trigger`."""
+    return re.search(r"\n    (CASE\n.*?\n    END) AS `trigger`\n", read(HEALTH_INSERT), re.DOTALL).group(1)
+
+
+def test_the_health_insert_works_out_the_trigger_once_and_uses_it_twice():
+    """Spec decision 5: one CASE, in the derived table, written to the trigger column and shown to
+    the agent on its Trigger line, so the two cannot disagree."""
+    sql = read(HEALTH_INSERT)
+    body = sql[sql.index("INSERT INTO") :]
+    written = dict(zip(_written_columns(sql), _select_items(sql), strict=True))
+    assert written["agent_name"] == f"'{HEALTH_AGENT}'"
+    assert written["trigger"] == "h.`trigger`"
+    assert "'Trigger: ', h.`trigger`, '\\n'," in _agent_input(sql)
+    for trigger in ("TRAFFIC_LOW", "TRAFFIC_HIGH", "LATENCY_HIGH"):
+        assert body.count(trigger) == 1 and f"'{trigger}'" in _health_trigger(), trigger
+
+
+@pytest.mark.parametrize(
+    ("latency_status", "traffic_status", "trigger"),
+    [
+        ("NORMAL", "LOW", "TRAFFIC_LOW"),
+        ("HIGH", "LOW", "TRAFFIC_LOW"),
+        ("NORMAL", "HIGH", "TRAFFIC_HIGH"),
+        ("HIGH", "HIGH", "TRAFFIC_HIGH"),
+        ("HIGH", "NORMAL", "LATENCY_HIGH"),
+        ("HIGH", "WARMING_UP", "LATENCY_HIGH"),
+    ],
+)
+def test_a_flagged_request_count_comes_before_latency(latency_status, traffic_status, trigger):
+    """Spec decision 5: a window whose traffic is flagged is a traffic problem, whatever latency
+    does, so every window keeps the trigger it had before D-072, which ops-sim, `evaluate` and the
+    wall resolve and score by. `evaluate` expects that same trigger of the window, from the health
+    agent."""
+    env = {"`latency_status`": latency_status, "`traffic_status`": traffic_status}
+    assert _flink(_health_trigger(), env) == trigger
+    row = HealthRow("payments", 0.0, 10.0, latency_status=latency_status, traffic_status=traffic_status)
+    assert expected_triggers(row) == (trigger,)
+    assert AGENT_FOR_TRIGGER[trigger] == HEALTH_AGENT
+
+
+def test_the_health_input_has_one_shape_for_every_trigger():
+    """Spec decision 7: every field, whatever the trigger: the service and its tier, the trigger,
+    the latency against its forecast and upper bound, the request count against its forecast and
+    band, the last change and the previous version, the nullable text falling back to N/A. Every
+    column it reads is one the derived table names, and every one of those is service_health's."""
+    sql = read(HEALTH_INSERT)
+    concat = _agent_input(sql)
+    lines = (
+        "'SERVICE ', h.`service_name`, ' (', h.`tier`, ')\\n',",
+        "'Trigger: ', h.`trigger`, '\\n',",
+        "'Average Latency: ', CAST(ROUND(h.`avg_latency_ms`, 1) AS STRING), ' ms',",
+        "'  Expected: ', CAST(ROUND(h.`expected_latency_ms`, 1) AS STRING), ' ms',",
+        "'  Expected Upper Bound: ', CAST(ROUND(h.`latency_upper_bound`, 1) AS STRING), ' ms\\n',",
+        "'Traffic Count: ', CAST(h.`traffic_count` AS STRING),",
+        "'  Expected Traffic Count: ', CAST(ROUND(h.`expected_traffic_count`, 0) AS STRING),",
+        "'  Expected Band: ', CAST(ROUND(h.`traffic_lower_bound`, 0) AS STRING),",
+        "' to ', CAST(ROUND(h.`traffic_upper_bound`, 0) AS STRING), '\\n',",
+        "'Last Change: ', COALESCE(h.`last_change`, 'N/A'),",
+        "'  Seconds Since Deploy: ', CAST(h.`seconds_since_deploy` AS STRING), '\\n',",
+        "'Previous Version: ', COALESCE(h.`previous_version`, 'N/A')\n",
+    )
+    positions = [concat.index(line) for line in lines]
+    assert positions == sorted(positions)
+    assert "CASE" not in concat and "IF(" not in concat, "the input does not change with the trigger"
+    derived = sql[sql.index("FROM (\n  SELECT\n") : sql.index("  FROM `service_health`")]
+    named = re.findall(r"^    `(\w+)`,$", derived, re.MULTILINE)
+    assert set(re.findall(r"h\.`(\w+)`", sql)) == {*named, "trigger"}
+    assert set(named) <= set(_columns("service_health"))
 
 
 def _parsing(sql: str) -> str:
@@ -1234,16 +1407,13 @@ def _parsing(sql: str) -> str:
     return sql[sql.index("  CASE") : sql.index("  a.`agent_response`,\n")]
 
 
-def test_both_release_legs_parse_the_answer_the_same_way():
-    assert _parsing(read(ERRORS_INSERT)) == _parsing(read(LATENCY_INSERT))
-
-
-def test_the_error_rate_leg_tells_the_agent_the_rate_against_the_threshold():
-    sql = read(ERRORS_INSERT)
-    for line in ("'Error Rate: '", "'  Threshold: 25 %\\n'", "'Errors: '", "' requests\\n'",
-                 "'Last Change: '", "'  Seconds Since Deploy: '", "'Previous Version: '"):  # fmt: skip
-        assert line in sql, line
-    assert "ROUND(h.`error_rate` * 100, 1)" in sql
+def test_both_metric_inserts_parse_the_answer_the_same_way():
+    """The same Action, Target and Reason expressions, each with its agent's actions. A Target of
+    N/A becomes a null target."""
+    release, health = _parsing(read(RELEASE_INSERT)), _parsing(read(HEALTH_INSERT))
+    expected = release.replace("IN ('ROLLBACK', 'OBSERVE')", "IN ('ROLLBACK', 'INVESTIGATE_UPSTREAM', 'OBSERVE')")
+    assert expected != release and health == expected
+    assert "NULLIF(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\\*{0,2}Target:" in health
 
 
 def test_table_declares_the_columns_in_order(table_sql):
@@ -1274,11 +1444,10 @@ def test_inserts_start_with_the_four_identity_columns(name):
     assert head.index("h.`window_end`") < head.index("h.`service_name`") < head.index(f"'{agent}'")
 
 
-def test_capacity_insert_has_no_replica_arithmetic():
-    """D-068: with SCALE_OUT gone there is no replica count to compute, so the Suggested
-    Replicas formula and the Ready Replicas input line go, and the header says nothing of
-    replicas."""
-    sql = read(CAPACITY_INSERT)
+def test_health_insert_has_no_replica_arithmetic():
+    """D-068: with SCALE_OUT gone there is no replica count to compute, so there is no Suggested
+    Replicas formula and no Ready Replicas input line, and the header says nothing of replicas."""
+    sql = read(HEALTH_INSERT)
     for gone in ("GREATEST(", "CEIL(", "ready_replicas", "Replicas", "replica"):
         assert gone not in sql, gone
 
@@ -1299,7 +1468,7 @@ def test_inserts_select_exactly_as_many_values_as_the_table_has_columns(name):
 @pytest.mark.parametrize("name", METRIC_INSERTS)
 def test_a_metric_decision_has_no_ticket(name):
     """D-068: ticket_id is the last column, and only the ticket responder (lab 5.3) sets it.
-    Each 4.3 leg writes a typed null there, after the raw answer."""
+    Each 4.3 INSERT writes a typed null there, after the raw answer."""
     sql = read(name)
     assert "  a.`agent_response`,\n  CAST(NULL AS STRING)\nFROM (" in sql
 
@@ -1311,21 +1480,29 @@ def test_ticket_id_is_a_nullable_string_after_the_raw_response(table_sql):
 
 
 def test_the_column_comments_name_every_agent_that_writes_and_the_ticket_trigger(table_sql):
-    """Three agents write the table: the two metric agents (4.3) and the ticket responder (5.3).
-    The classifier writes ticket_triage, never this table."""
+    """Three agents write the table: the two metric agents (4.3, D-072) and the ticket responder
+    (5.3). The classifier writes ticket_triage, never this table."""
 
     def comment(column):
         return re.search(rf"^\s+`{column}` .*COMMENT '([^']*)'", table_sql, re.MULTILINE).group(1)
 
-    for agent in ("release_agent", "capacity_agent", "ticket_responder"):
-        assert agent in comment("agent_name"), agent
-    assert "ticket_classifier" not in comment("agent_name")
+    assert comment("agent_name") == f"{RELEASE_AGENT}, {HEALTH_AGENT} or {TICKET_RESPONDER}"
     assert "HIGH_SEVERITY_TICKET" in comment("trigger")
     assert "event_time" in comment("window_end")  # a ticket decision carries the ticket's time there
 
 
 def test_no_select_star_with_extra_expressions():
-    """`SELECT *, expr` is not worth the parser risk; the capacity leg lists its
-    columns (D-033)."""
+    """`SELECT *, expr` is not worth the parser risk; the health INSERT names the columns it
+    passes on before its trigger."""
     for name in INSERTS:
         assert "*," not in read(name)
+
+
+def test_no_sql_file_names_the_retired_agent_or_the_old_lab_4_3_files():
+    """D-072 renamed the capacity agent the health agent and turned lab 4.3's three legs into two
+    INSERTs, the error-rate one taking the release agent's file name. Older DECISIONS entries keep
+    the old names; sql/ does not."""
+    gone = re.compile(r"capacity[_ ]agent|release_agent_errors|4\.3 legs|fan-out leg", re.IGNORECASE)
+    for path in sorted(SQL.rglob("*")):
+        if path.is_file():
+            assert gone.findall(path.read_text()) == [], path.relative_to(ROOT)

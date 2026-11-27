@@ -87,7 +87,7 @@ def test_a_live_decision_decodes_with_window_end_in_epoch_seconds(registry):
     assert decision == Decision(
         service_name="payments",
         window_end=_epoch("2026-11-12T09:46:00Z"),  # a naive window_end is UTC (D-048)
-        agent_name="release_agent",
+        agent_name="release_agent",  # recorded before D-072 gave payments to the health agent
         trigger="LATENCY_HIGH",
         action="ROLLBACK",
     )
@@ -343,7 +343,7 @@ def test_the_driver_ticks_with_the_drained_decisions_and_emits_the_end_on_that_t
     sim = Simulation(1, start=start, config=Config(quiet_period=0))
     picks = iter([(BAD_DEPLOY, "payments")])
     sim.engine._choose_incident = lambda now: next(picks, None)
-    answer = Decision("payments", start + 10, "release_agent", "LATENCY_HIGH", "ROLLBACK")
+    answer = Decision("payments", start + 10, "health_agent", "LATENCY_HIGH", "ROLLBACK")
     feed = _FakeFeed([[]] * 17 + [[answer]])  # read before tick 17
     sink = _RecordingSink()
     for k in range(18):
@@ -359,7 +359,7 @@ def test_the_driver_ticks_with_the_drained_decisions_and_emits_the_end_on_that_t
     [end] = [r for kind, r in sink.out if kind == "incident"]
     assert (end["incident_id"], end["ended_at"]) == ("INC0001", tick_ms)
     [event] = [ev for kind, ev in sink.out if kind == "event"]
-    assert event.incident.resolved_by == "release_agent ROLLBACK"
+    assert event.incident.resolved_by == "health_agent ROLLBACK"
 
 
 # --- ticket decisions (D-068) ----------------------------------------------------------
@@ -390,12 +390,12 @@ def _ticket_decision(window_end: datetime) -> dict:
     }
 
 
-def _capacity_decision(window_end: datetime) -> dict:
-    """The capacity agent's answer to a payments drop, with the null ticket_id 4.3 writes."""
+def _health_decision(window_end: datetime) -> dict:
+    """The health agent's answer to a payments drop, with the null ticket_id 4.3 writes (D-072)."""
     return {
         "window_end": window_end,
         "service_name": "payments",
-        "agent_name": "capacity_agent",
+        "agent_name": "health_agent",
         "trigger": "TRAFFIC_LOW",
         "action": "INVESTIGATE_UPSTREAM",
         "target": None,
@@ -457,7 +457,7 @@ def test_a_ticket_decision_resolves_nothing(registry):
 
 
 def test_a_metric_decision_with_a_null_ticket_id_resolves_as_before(registry):
-    drained = _through_the_feed(registry, [_capacity_decision(_utc_naive(START + 10))])
+    drained = _through_the_feed(registry, [_health_decision(_utc_naive(START + 10))])
     sim, incidents = _payments_drop_answered_by(drained)
     assert [r["ended_at"] for r in incidents] == [None, 1_800_000_017_000]  # ended on the tick that read it
     assert "payments" not in sim.engine.active
@@ -466,9 +466,9 @@ def test_a_metric_decision_with_a_null_ticket_id_resolves_as_before(registry):
 def test_a_ticket_decision_among_metric_ones_changes_nothing(registry):
     drained = _through_the_feed(
         registry,
-        [_ticket_decision(_utc_naive(START + 10)), _capacity_decision(_utc_naive(START + 10))],
+        [_ticket_decision(_utc_naive(START + 10)), _health_decision(_utc_naive(START + 10))],
     )
-    assert [d.agent_name for d in drained] == ["ticket_responder", "capacity_agent"]
+    assert [d.agent_name for d in drained] == ["ticket_responder", "health_agent"]
     _, incidents = _payments_drop_answered_by(drained)
     assert incidents[-1]["ended_at"] == 1_800_000_017_000
 

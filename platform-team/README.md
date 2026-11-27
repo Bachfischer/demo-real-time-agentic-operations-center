@@ -10,7 +10,7 @@ This Terraform module builds **each developer's workshop stack**:
 
 - **a new, empty environment**, named after their email (see [Environment names](#environment-names)), with the Stream Governance Essentials package, and a role binding that makes the developer **EnvironmentAdmin** on it through their own user account;
 - **a Standard, single-zone Kafka cluster**, `RIVER-OOPS-DEMO-CLUSTER`, on AWS in `region` (default `us-east-1`, the same for everyone). The environment's Schema Registry comes up with it;
-- **a Flink compute pool**, `RIVER-OOPS-DEMO-pool`, that scales on demand up to `flink_max_cfu` CFUs (default 10), sized for the ten long-running statements of the workshop (the `INSERT`s of labs 2.2 and 2.5, the three agent legs of 4.3, 5.1, 5.2 and 5.3, and 6.1 and 6.4) and ad-hoc queries (section 6's two are not yet checked against 10);
+- **a Flink compute pool**, `RIVER-OOPS-DEMO-pool`, that scales on demand up to `flink_max_cfu` CFUs (default 10), sized for the nine long-running statements of the workshop (the `INSERT`s of labs 2.2 and 2.5, the two agent `INSERT`s of 4.3, 5.1, 5.2 and 5.3, and 6.1 and 6.4) and ad-hoc queries (section 6's two are not yet checked against 10);
 - **the workshop's tables and AI model:** seven source tables, `service_metrics` (append-only, one metrics sample a second each for web-gateway and payments), `service_deployments` (upsert, keyed by `service_name`), `service_incidents` (the simulator's answer key), `support_tickets` (checkout's support tickets), `ticket_answer_key` (their answer key), `cve_scans` (CVE scan findings for River Shop's repositories) and `cve_answer_key` (their answer key), all empty until the developer runs `uv run ops-sim`; seven output tables, `service_error_rate`, `service_health`, `remediation_decisions`, `p1_tickets`, `ticket_triage`, `critical_cves` and `patch_decisions`, which the developer fills with `INSERT` statements in the labs (so the developer never writes a `CREATE TABLE`, and the ops wall can read all of its topics from the start); and `llm_textgen_model` on the Confluent-hosted `anthropic.claude-sonnet-4-6` (`csp_hosted_model`);
 - **the Real-Time Context Engine on `patch_decisions`**, the security agent's decisions (section 6), so a coding agent can ask about them over MCP. `remediation_decisions` stays a Console step for the developers.
 
@@ -214,7 +214,10 @@ Re-running the apply on an existing stack adds the tables it doesn't have yet, b
 never changes a table that is already there: every statement is `CREATE TABLE IF NOT
 EXISTS`. A table whose columns changed has to be dropped first, in every existing stack.
 Stacks applied before D-070 need nothing dropped: the apply adds section 6's four tables
-and `patch_decisions`' Real-Time Context Engine topic.
+and `patch_decisions`' Real-Time Context Engine topic. Stacks applied before D-072 need
+nothing dropped either: only `remediation_decisions`' column comments changed (`agent_name`
+names the health agent in place of the capacity agent), and an existing table keeps its old
+comments, which nothing reads.
 
 `remediation_decisions` gained a `ticket_id` column for the ticket responder (D-068). In
 each stack applied before that:
@@ -313,10 +316,10 @@ gone, but their Global key keeps any other roles they hold — have them delete 
 ## A demo environment
 
 To show the finished pipeline without typing the labs, build a demo environment where the
-labs' 17 statements are already running:
+labs' 16 statements are already running:
 - the `INSERT`s of labs 2.2 and 2.5;
 - the five agents of 4.2, 5.2, 5.3 and 6.3;
-- the three agent legs of 4.3;
+- the two agent `INSERT`s of 4.3, one per use case (D-072);
 - the `INSERT`s of 5.1, 5.2, 5.3, 6.1 and 6.4;
 - lab 6.2's connection to the presenter's patch agent, and its tool.
 
@@ -354,9 +357,9 @@ a `demo` workspace in this folder, with its own variables file.
     terraform workspace select default
     ```
 
-    The plan adds **39**: a developer's 22 resources (the list in
+    The plan adds **38**: a developer's 22 resources (the list in
     [step 7](#7-create-the-instructors-environments)), then one Flink statement for each of
-    the labs' 17 statements. In the `demo` workspace, always pass `-var-file=demo.tfvars`.
+    the labs' 16 statements. In the `demo` workspace, always pass `-var-file=demo.tfvars`.
     Without it, the plan reads the workshop's emails with `deploy_labs` off, so it would tear
     the demo down and build everyone's stacks in the demo's state. Run `terraform workspace
     show` before every plan.
@@ -366,7 +369,7 @@ a `demo` workspace in this folder, with its own variables file.
    theirs: pick the demo's, which `terraform output -raw handout` lists in the `demo`
    workspace.
 
-`confluent flink statement list` then shows the ten `INSERT`s `RUNNING` and the other 22
+`confluent flink statement list` then shows the nine `INSERT`s `RUNNING` and the other 22
 statements `COMPLETED`.
 
 **Only on empty output topics.** Turn `deploy_labs` on only in the apply that creates the
@@ -389,14 +392,14 @@ it patches, before they reach the live data and the wall catches up.
    changed, put the new one in `demo.tfvars` as `patch_agent_url`.
 3. Re-apply in the `demo` workspace, with the five agents, the connection and the tool
    replaced. Terraform still holds their completed `CREATE` statements, so it wouldn't run
-   them again otherwise. The ten `INSERT`s are gone, so the apply starts them again by
+   them again otherwise. The nine `INSERT`s are gone, so the apply starts them again by
    itself.
 
     ```bash
     terraform workspace select demo
     M='module.developer["presenter@example.com"].confluent_flink_statement'
     terraform plan -var-file=demo.tfvars -out=terraform.tfplan \
-      -replace="$M.create_release_agent[0]" -replace="$M.create_capacity_agent[0]" \
+      -replace="$M.create_release_agent[0]" -replace="$M.create_health_agent[0]" \
       -replace="$M.create_ticket_classifier[0]" -replace="$M.create_ticket_responder[0]" \
       -replace="$M.create_patch_agent_connection[0]" -replace="$M.create_patch_agent_tool[0]" \
       -replace="$M.create_security_agent[0]"
@@ -405,13 +408,13 @@ it patches, before they reach the live data and the wall catches up.
     terraform workspace select default
     ```
 
-    The plan says `17 to add, 0 to change, 7 to destroy`.
+    The plan says `16 to add, 0 to change, 7 to destroy`.
 4. Start `ops-sim` again.
 
 To keep the sources' history, and `ops-sim` running, use `uv run reset` in step 1 instead,
 and skip step 4. It drops the same agents, tool and connection and empties only the seven
 output topics, and it deletes the completed `CREATE` statements too, so a plain
-`terraform apply -var-file=demo.tfvars` in the `demo` workspace starts all seventeen again,
+`terraform apply -var-file=demo.tfvars` in the `demo` workspace starts all sixteen again,
 with no `-replace`. The agents then replay up to 24 hours of the sources through the model,
 and the patch agent, before the wall catches up.
 
@@ -439,7 +442,7 @@ environments, cluster or pool** — the deploy matches them by name.
 
 ### Cost
 
-- **Per developer, apply → destroy:** a Standard Kafka cluster and Flink compute (CFUs on demand, up to `flink_max_cfu`). Developers' own statements keep running — and can keep using compute — until you destroy their stack, even after they run `uv run destroy`. Plus the agents' AI model calls, while the developer's generator runs. The release and capacity agents fire only on anomalies, so their calls track incidents (about 45 an hour per developer). The ticket classifier fires on every P1 ticket and the responder on the ones the classifier calls high severity, so their calls track tickets (about 72 and 36, or 108 an hour per developer). The security agent decides on every critical CVE finding, about 72 an hour per developer, and about 36 of them, the ones it patches, make a second model call after the patch agent answers. The patch agent runs on the developer's laptop and calls no model.
+- **Per developer, apply → destroy:** a Standard Kafka cluster and Flink compute (CFUs on demand, up to `flink_max_cfu`). Developers' own statements keep running — and can keep using compute — until you destroy their stack, even after they run `uv run destroy`. Plus the agents' AI model calls, while the developer's generator runs. The release and health agents fire only on anomalies, so their calls track incidents (about 45 an hour per developer). The ticket classifier fires on every P1 ticket and the responder on the ones the classifier calls high severity, so their calls track tickets (about 72 and 36, or 108 an hour per developer). The security agent decides on every critical CVE finding, about 72 an hour per developer, and about 36 of them, the ones it patches, make a second model call after the patch agent answers. The patch agent runs on the developer's laptop and calls no model.
 
 ### Terraform state
 
@@ -456,7 +459,7 @@ or use an encrypted backend (add a `backend` block before the first `init`).
 | `variables.tf` | Key/secret, `developer_emails` + validations, `region`, `flink_max_cfu`, `csp_hosted_model`, `deploy_labs`, `patch_agent_url` |
 | `main.tf` | User + key-owner lookups, name suffixes, one `modules/developer` per email |
 | `outputs.tf` | The `handout` table and the `validation` links |
-| `modules/developer/` | One developer's stack: environment, binding, cluster, pool, the seven source tables, the seven output tables, `patch_decisions`' Real-Time Context Engine topic and the model (`statements.tf`), and with `deploy_labs` the labs' 17 statements |
+| `modules/developer/` | One developer's stack: environment, binding, cluster, pool, the seven source tables, the seven output tables, `patch_decisions`' Real-Time Context Engine topic and the model (`statements.tf`), and with `deploy_labs` the labs' 16 statements |
 | `tests/` | Offline `terraform test` checks (every provider mocked) |
 
 </details>

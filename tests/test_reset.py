@@ -3,6 +3,7 @@ they are gone, and that the source topics, ops-sim and its state are never touch
 through `main(argv)` against a fake Flink session and a fake Kafka admin (the `install_fakes`
 fixture in tests/conftest.py), so no network is involved."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -31,12 +32,12 @@ CRITICAL_FILTER = "INSERT INTO `critical_cves`\nSELECT `event_time` FROM `cve_sc
 SECURITY = "-- 6.4\nINSERT INTO `patch_decisions`\nSELECT 1;"
 # What uses a lab object without writing an output table.
 CREATE_RELEASE = "CREATE AGENT `release_agent`\nUSING MODEL `m`\nUSING PROMPT 'Answer -- briefly';"
-AGENT_PROBE = "SELECT * FROM `service_health`, LATERAL TABLE(AI_RUN_AGENT('capacity_agent', 'hi', 1));"
+AGENT_PROBE = "SELECT * FROM `service_health`, LATERAL TABLE(AI_RUN_AGENT('health_agent', 'hi', 1));"
 CREATE_TOOL = "CREATE TOOL `patch_agent_tool`\nUSING CONNECTION `patch_agent_connection`;"
 
 DROPS = [
     "DROP AGENT IF EXISTS `release_agent`;",
-    "DROP AGENT IF EXISTS `capacity_agent`;",
+    "DROP AGENT IF EXISTS `health_agent`;",
     "DROP AGENT IF EXISTS `ticket_classifier`;",
     "DROP AGENT IF EXISTS `ticket_responder`;",
     "DROP AGENT IF EXISTS `security_agent`;",
@@ -142,7 +143,7 @@ def test_matches_every_statement_that_names_a_lab_object(sql):
     [
         "SELECT * FROM `service_health`",
         "-- uses release_agent later\nSELECT 1",
-        "/* capacity_agent */ SELECT 1",
+        "/* health_agent */ SELECT 1",
         "SELECT 1 /* patch_agent_tool\n spans lines */",
         "SELECT 1 -- security_agent",
         "CREATE AGENT `my_release_agent` USING MODEL m",
@@ -152,7 +153,7 @@ def test_matches_every_statement_that_names_a_lab_object(sql):
         # The platform team's DDL names agents in COMMENT clauses (sink_remediation_decisions.sql):
         # deleting its CREATE TABLE statement would take a Terraform resource away (D-050).
         "CREATE TABLE IF NOT EXISTS `remediation_decisions` (\n"
-        "  `agent_name` STRING NOT NULL COMMENT 'release_agent, capacity_agent or ticket_responder',\n"
+        "  `agent_name` STRING NOT NULL COMMENT 'release_agent, health_agent or ticket_responder',\n"
         "  `ticket_id` STRING COMMENT 'The ticket a ticket_responder decision is about; it''s null'\n"
         ") COMMENT 'written by security_agent too';",
     ],
@@ -168,7 +169,7 @@ def test_the_platform_team_ddl_is_not_a_target():
 def test_a_comment_clause_does_not_hide_a_real_use():
     assert uses_lab_object(
         "CREATE TABLE t (a STRING COMMENT 'release_agent') AS SELECT * FROM s, "
-        "LATERAL TABLE(AI_RUN_AGENT('capacity_agent', 'x', 1))"
+        "LATERAL TABLE(AI_RUN_AGENT('health_agent', 'x', 1))"
     )
 
 
@@ -198,7 +199,7 @@ def test_deletes_the_output_inserts_and_whatever_uses_a_lab_object_but_not_other
             statement("errors", ERRORS),
             statement("health", HEALTH),
             statement("release", "-- release\n" + AGENT),
-            statement("capacity", AGENT.lower()),
+            statement("health-agent", AGENT.lower()),
             statement("create-release", CREATE_RELEASE, phase="COMPLETED"),
             statement("probe", AGENT_PROBE),
             statement("create-tool", CREATE_TOOL, phase="COMPLETED"),
@@ -207,7 +208,7 @@ def test_deletes_the_output_inserts_and_whatever_uses_a_lab_object_but_not_other
             statement("incidents-watch", "SELECT * FROM service_incidents"),
         ],
     )
-    assert deleted(h) == {"errors", "health", "release", "capacity", "create-release", "probe", "create-tool"}
+    assert deleted(h) == {"errors", "health", "release", "health-agent", "create-release", "probe", "create-tool"}
     assert set(h.session.statements) == {"my-exploration", "other-insert", "incidents-watch"}
 
 
@@ -363,10 +364,9 @@ def test_the_next_steps_name_every_create_and_insert_in_lab_order(run, capsys):
         "2.2_service_error_rate.sql",
         "2.5_service_health.sql",
         "4.2_release_agent.sql",
-        "4.2_capacity_agent.sql",
-        "4.3_insert_release_agent_errors.sql",
+        "4.2_health_agent.sql",
         "4.3_insert_release_agent.sql",
-        "4.3_insert_capacity_agent.sql",
+        "4.3_insert_health_agent.sql",
         "5.1_p1_tickets.sql",
         "5.2_ticket_classifier.sql",
         "5.2_insert_ticket_classifier.sql",
@@ -380,6 +380,10 @@ def test_the_next_steps_name_every_create_and_insert_in_lab_order(run, capsys):
     )
     steps = [tail.index(f) for f in files]
     assert steps == sorted(steps)
+    # The steps name no other file, and every one they name is in sql/: D-072 renamed two.
+    named = set(re.findall(r"\b\d\.\d_\w+\.sql\b", tail))
+    assert named == {f for f in files if f.endswith(".sql")}
+    assert all((ROOT / "sql" / name).is_file() for name in named)
     # D-071: every INSERT reads from the earliest offset, so only CREATE before INSERT matters.
     assert "earliest" in tail and "CREATE before INSERT" in tail
     assert "new\n     tunnel URL" in tail

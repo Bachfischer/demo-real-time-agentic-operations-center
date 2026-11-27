@@ -4,8 +4,8 @@
 -- Terraform (platform-team/modules/developer/statements.tf) creates this table
 -- together with the others, so it exists before lab 2.1. Attendees only write the
 -- INSERT in lab 2.2: web-gateway's error rate over each window against a fixed 25 %
--- threshold (D-067). The release agent's error-rate INSERT (lab 4.3), ops-wall and
--- `uv run evaluate` read it.
+-- threshold (D-067). The release agent's INSERT (lab 4.3, web-gateway's use case, D-072),
+-- ops-wall and `uv run evaluate` read it.
 --
 -- The 12 columns are the 12 columns of the 2.2 query, in the same order: the INSERT is
 -- positional. error_status is what the agent reads: HIGH when the window's errors are at

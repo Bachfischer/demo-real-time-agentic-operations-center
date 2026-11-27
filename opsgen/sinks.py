@@ -22,7 +22,8 @@ def _hms(epoch_seconds: float) -> str:
 
 
 def _how_it_ended(inc: Incident) -> str:
-    """`resolved by release_agent ROLLBACK after 17 s`, or `expired after 35 s` (D-065)."""
+    """`resolved by health_agent ROLLBACK after 17 s`, or `expired after 35 s` (D-065): the agent as
+    its decision names it, release_agent for web-gateway and health_agent for payments (D-072)."""
     lasted = f"after {inc.degradation_end - inc.degradation_start:.0f} s"
     return f"resolved by {inc.resolved_by} {lasted}" if inc.resolved_by else f"expired {lasted}"
 

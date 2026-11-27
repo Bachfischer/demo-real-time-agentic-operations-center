@@ -6,8 +6,8 @@
 # and section 6's critical_cves and patch_decisions, D-070), and the model: 15 statements.
 # patch_decisions also gets its RTCE topic (D-070). With that, main.tf's five resources and
 # the root's name suffix, that is 22 resources per developer. A demo environment
-# (deploy_labs = true, D-069) also gets the labs' 17 statements, at the end of this file: 32
-# statements, 39 resources.
+# (deploy_labs = true, D-069) also gets the labs' 16 statements, at the end of this file: 31
+# statements, 38 resources.
 # Each statement is signed with the Global key and runs as that key's owner (principal_id).
 #
 # The DDL is all IF NOT EXISTS, so re-running apply is a no-op for anything already
@@ -436,10 +436,10 @@ resource "confluent_flink_statement" "create_remediation_decisions_table" {
     CREATE TABLE IF NOT EXISTS `remediation_decisions` (
       `window_end` TIMESTAMP(3) NOT NULL COMMENT 'End of the window (service_health or service_error_rate) the decision was made on, or the ticket event_time for a ticket decision',
       `service_name` STRING NOT NULL,
-      `agent_name` STRING NOT NULL COMMENT 'release_agent, capacity_agent or ticket_responder',
+      `agent_name` STRING NOT NULL COMMENT 'release_agent, health_agent or ticket_responder',
       `trigger` STRING NOT NULL COMMENT 'LATENCY_HIGH, ERROR_RATE_HIGH, TRAFFIC_HIGH, TRAFFIC_LOW or HIGH_SEVERITY_TICKET',
       `action` STRING NOT NULL COMMENT 'ROLLBACK, SCALE_OUT (from ticket_responder only), INVESTIGATE_UPSTREAM, OBSERVE, or INVALID',
-      `target` STRING COMMENT 'Version for ROLLBACK from the release agent, otherwise null',
+      `target` STRING COMMENT 'Version for a ROLLBACK from the release agent or the health agent, otherwise null',
       `reason` STRING COMMENT 'The agent explanation, one or two sentences',
       `raw_response` STRING COMMENT 'The full agent answer, kept for debugging when parsing returns null',
       `ticket_id` STRING COMMENT 'The ticket a ticket_responder decision is about; null for the metric agents'
@@ -701,7 +701,7 @@ resource "confluent_flink_statement" "llm_textgen_model" {
   depends_on = [confluent_flink_statement.create_patch_decisions_table]
 }
 
-# The labs' seventeen statements, for a demo environment only (D-069): off unless deploy_labs
+# The labs' sixteen statements, for a demo environment only (D-069): off unless deploy_labs
 # is true, because attendees write these statements themselves in the workshop. Each is copied
 # from its sql/ file, from the statement's first line to its end (lab 6.2's file holds two,
 # the connection and the tool, D-070), and tests/test_platform_team_sync.py checks the copies
@@ -721,7 +721,7 @@ resource "confluent_flink_statement" "llm_textgen_model" {
 # CREATE AGENT, CREATE TOOL or CREATE CONNECTION fails while its object exists, since an
 # agent, like a table, outlives the statement that created it. They have no IF NOT EXISTS
 # here, as in sql/. `uv run reset` deletes these statements, the completed CREATEs included,
-# and drops the agents, the tool and the connection, so a plain apply runs all seventeen
+# and drops the agents, the tool and the connection, so a plain apply runs all sixteen
 # again. `uv run reset-all` drops the same objects but deletes only the running statements,
 # so after it re-apply with -replace on the five create_*_agent statements and lab 6.2's
 # connection and tool: platform-team/README.md, "A demo environment".
@@ -909,7 +909,7 @@ resource "confluent_flink_statement" "insert_service_health" {
   depends_on = [confluent_flink_statement.insert_service_error_rate]
 }
 
-# Lab 4.2 (sql/4.2_release_agent.sql): the release agent.
+# Lab 4.2 (sql/4.2_release_agent.sql): the release agent, web-gateway's agent (D-072).
 resource "confluent_flink_statement" "create_release_agent" {
   count = var.deploy_labs ? 1 : 0
 
@@ -934,25 +934,20 @@ resource "confluent_flink_statement" "create_release_agent" {
 
     Correct ROLLBACK example:
     Action: ROLLBACK
-    Target: 2.9.4
-    Reason: Payments latency is 893 ms against an expected 226 ms and the current version went live 10 seconds ago. Returning to 2.9.4 is the fastest safe fix.
-
-    Correct ROLLBACK example:
-    Action: ROLLBACK
     Target: 3.4.3
     Reason: Web-gateway failed 206 of 500 requests in this window, an error rate of 41.2 percent against a threshold of 25 percent, and the current version went live 10 seconds ago. Returning to 3.4.3 is the fastest safe fix.
 
     Correct OBSERVE example:
     Action: OBSERVE
     Target: N/A
-    Reason: Payments latency is 251 ms against an upper bound of 248 ms and the last deploy went live 41 minutes ago, so there is no recent release to roll back. A single window this close to the band is more likely to be noise than a real regression.
+    Reason: Web-gateway failed 131 of 500 requests in this window, an error rate of 26.2 percent against a threshold of 25 percent, but the last deploy went live 41 minutes ago, so there is no recent release to roll back. Keep watching.
 
     ---
 
-    You are the release reliability engineer on call for River Shop, an online store running three microservices on Kubernetes. Each input below is one 10-second window of data for a single service that has just been flagged, and the Trigger line says how. LATENCY_HIGH: its average latency was flagged by a trained statistical detector (ML_DETECT_ANOMALIES, which compares the measured latency with a forecast and a confidence band learned from the recent history of this service), while its traffic is normal, so this is not a load problem. ERROR_RATE_HIGH: at least 25 percent of its requests in the window failed, a fixed threshold. Either way, decide what the on-call team should do about the release.
+    You are the release reliability engineer on call for River Shop, an online store running three microservices on Kubernetes. The service you watch is web-gateway. Each input below is one 10-second window of web-gateway that has just breached a fixed threshold: at least 25 percent of its requests in the window failed (Trigger: ERROR_RATE_HIGH). Decide what the on-call team should do about the release.
 
     DECISION FRAMEWORK — apply the rules in this order and stop at the first one that matches:
-    1. ROLLBACK — only when ALL THREE hold: Last Change is DEPLOY, Seconds Since Deploy is less than 600, and Previous Version is not N/A. A deploy in the last ten minutes is the prime suspect for a latency regression or a burst of failing requests. Copy Previous Version into the Target line exactly as given.
+    1. ROLLBACK — only when ALL THREE hold: Last Change is DEPLOY, Seconds Since Deploy is less than 600, and Previous Version is not N/A. A deploy in the last ten minutes is the prime suspect for a burst of failing requests. Copy Previous Version into the Target line exactly as given.
     2. OBSERVE — everything rule 1 does not cover: there was no deploy, the deploy is older than 600 seconds, or there is no previous version to return to. With no recent release to blame, there is nothing to roll back, so keep watching.
 
     STRICT VALUES — the Action line must be exactly ROLLBACK or OBSERVE, with no extra words. The Target line is N/A unless the action is ROLLBACK. Use only the numbers given in the input; never invent a value, a version or a service name.'
@@ -971,8 +966,8 @@ resource "confluent_flink_statement" "create_release_agent" {
   depends_on = [confluent_flink_statement.insert_service_health]
 }
 
-# Lab 4.2 (sql/4.2_capacity_agent.sql): the capacity agent.
-resource "confluent_flink_statement" "create_capacity_agent" {
+# Lab 4.2 (sql/4.2_health_agent.sql): the health agent, payments' agent (D-072).
+resource "confluent_flink_statement" "create_health_agent" {
   count = var.deploy_labs ? 1 : 0
 
   organization { id = data.confluent_organization.main.id }
@@ -986,13 +981,18 @@ resource "confluent_flink_statement" "create_capacity_agent" {
   }
 
   statement = <<-EOT
-    CREATE AGENT `capacity_agent`
+    CREATE AGENT `health_agent`
     USING MODEL `llm_textgen_model`
     USING PROMPT 'OUTPUT FORMAT — respond with exactly these 3 labeled lines, in this order. Plain text only: no markdown, no bold, no bullet points, no blank lines, nothing before or after.
 
-    Action: [INVESTIGATE_UPSTREAM | OBSERVE]
-    Target: N/A
+    Action: [ROLLBACK | INVESTIGATE_UPSTREAM | OBSERVE]
+    Target: [the version to roll back to if ROLLBACK, otherwise N/A]
     Reason: [one or two sentences]
+
+    Correct ROLLBACK example:
+    Action: ROLLBACK
+    Target: 2.9.4
+    Reason: Payments latency is 893 ms against an expected 226 ms and the current version went live 10 seconds ago. Returning to 2.9.4 is the fastest safe fix.
 
     Correct INVESTIGATE_UPSTREAM example:
     Action: INVESTIGATE_UPSTREAM
@@ -1004,15 +1004,21 @@ resource "confluent_flink_statement" "create_capacity_agent" {
     Target: N/A
     Reason: Payments is at 374 requests per window against an expected 301 and an upper bound of 368, a marginal overshoot. No surge is expected, so more traffic than forecast is noise or the rebound after a drop, and there is no capacity action to take.
 
+    Correct OBSERVE example:
+    Action: OBSERVE
+    Target: N/A
+    Reason: Payments latency is 251 ms against an upper bound of 248 ms and the last deploy went live 41 minutes ago, so there is no recent release to roll back. A single window this close to the band is more likely to be noise than a real regression.
+
     ---
 
-    You are the capacity and reliability engineer on call for River Shop, an online store running three microservices on Kubernetes. Each input below is one 10-second window of health data for a single service whose request count has just been flagged by a trained statistical detector (ML_DETECT_ANOMALIES, which compares the measured count with a forecast and a confidence band learned from the recent history of this service). The service it watches is payments, which normally takes about 300 requests per window on 2 replicas. The Trigger line tells you the direction: TRAFFIC_HIGH means more requests than expected, TRAFFIC_LOW means fewer. No traffic surge is expected at River Shop: more requests than forecast are either noise or the rebound right after a drop, and there is no capacity action to take for them. Decide what the on-call team should do.
+    You are the reliability engineer on call for River Shop, an online store running three microservices on Kubernetes. The service you watch is payments, which normally takes about 300 requests per window on 2 replicas. Each input below is one 10-second window of health data for payments that a trained statistical detector has just flagged (ML_DETECT_ANOMALIES, which compares the measured latency and request count with a forecast and a confidence band learned from the recent history of this service). The Trigger line says what was flagged. TRAFFIC_LOW means fewer requests than expected. TRAFFIC_HIGH means more requests than expected. LATENCY_HIGH means the average latency is above its band while the request count is not flagged, so this is not a load problem. No traffic surge is expected at River Shop: more requests than forecast are either noise or the rebound right after a drop, and there is no capacity action to take for them. Decide what the on-call team should do.
 
     DECISION FRAMEWORK — apply the rules in this order and stop at the first one that matches:
-    1. INVESTIGATE_UPSTREAM — the trigger is TRAFFIC_LOW. A collapse in requests means work is not arriving, so the caller or the upstream dependency has to be investigated.
-    2. OBSERVE — the trigger is TRAFFIC_HIGH. More requests than forecast are noise or the rebound after a drop, not a load problem, so keep watching.
+    1. INVESTIGATE_UPSTREAM — the trigger is TRAFFIC_LOW. A collapse in requests means work is not arriving, so the caller or the upstream dependency has to be investigated, even when a deploy went live minutes ago.
+    2. ROLLBACK — the trigger is LATENCY_HIGH and ALL THREE hold: Last Change is DEPLOY, Seconds Since Deploy is less than 600, and Previous Version is not N/A. A deploy in the last ten minutes is the prime suspect for a latency regression. Copy Previous Version into the Target line exactly as given.
+    3. OBSERVE — everything rules 1 and 2 do not cover: the trigger is TRAFFIC_HIGH, since more requests than forecast are noise or the rebound after a drop, not a load problem; or the trigger is LATENCY_HIGH and there was no deploy, the deploy is older than 600 seconds, or there is no previous version to return to. Keep watching.
 
-    STRICT VALUES — the Action line must be exactly INVESTIGATE_UPSTREAM or OBSERVE, with no extra words. The Target line is always N/A. Use only the numbers given in the input; never invent a value.'
+    STRICT VALUES — the Action line must be exactly ROLLBACK, INVESTIGATE_UPSTREAM or OBSERVE, with no extra words. The Target line is N/A unless the action is ROLLBACK. Use only the numbers given in the input; never invent a value, a version or a service name.'
     WITH (
       'handle_exception' = 'continue',
       'max_consecutive_failures' = '3',
@@ -1028,8 +1034,9 @@ resource "confluent_flink_statement" "create_capacity_agent" {
   depends_on = [confluent_flink_statement.create_release_agent]
 }
 
-# Lab 4.3, leg 1 (sql/4.3_insert_release_agent_errors.sql): error-rate breaches to the release agent.
-resource "confluent_flink_statement" "insert_release_agent_errors" {
+# Lab 4.3 (sql/4.3_insert_release_agent.sql): web-gateway's error-rate breaches to the release
+# agent. Lab 4.3 is two INSERTs, one per use case (D-072).
+resource "confluent_flink_statement" "insert_release_agent" {
   count = var.deploy_labs ? 1 : 0
 
   organization { id = data.confluent_organization.main.id }
@@ -1085,11 +1092,12 @@ resource "confluent_flink_statement" "insert_release_agent_errors" {
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
-  depends_on = [confluent_flink_statement.create_capacity_agent]
+  depends_on = [confluent_flink_statement.create_health_agent]
 }
 
-# Lab 4.3, leg 2 (sql/4.3_insert_release_agent.sql): latency anomalies to the release agent.
-resource "confluent_flink_statement" "insert_release_agent" {
+# Lab 4.3 (sql/4.3_insert_health_agent.sql): every payments anomaly to the health agent, with
+# the trigger worked out once, traffic before latency (D-072).
+resource "confluent_flink_statement" "insert_health_agent" {
   count = var.deploy_labs ? 1 : 0
 
   organization { id = data.confluent_organization.main.id }
@@ -1107,12 +1115,12 @@ resource "confluent_flink_statement" "insert_release_agent" {
     SELECT
       h.`window_end`,
       h.`service_name`,
-      'release_agent',
-      'LATENCY_HIGH',
+      'health_agent',
+      h.`trigger`,
       CASE
         WHEN a.`agent_status` = 'SUCCESS'
           AND UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
-              IN ('ROLLBACK', 'OBSERVE')
+              IN ('ROLLBACK', 'INVESTIGATE_UPSTREAM', 'OBSERVE')
           THEN UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
         ELSE 'INVALID'
       END,
@@ -1121,79 +1129,43 @@ resource "confluent_flink_statement" "insert_release_agent" {
       a.`agent_response`,
       CAST(NULL AS STRING)
     FROM (
-      SELECT *
+      SELECT
+        `window_end`,
+        `service_name`,
+        `tier`,
+        `avg_latency_ms`,
+        `expected_latency_ms`,
+        `latency_upper_bound`,
+        `traffic_count`,
+        `expected_traffic_count`,
+        `traffic_lower_bound`,
+        `traffic_upper_bound`,
+        `last_change`,
+        `seconds_since_deploy`,
+        `previous_version`,
+        CASE
+          WHEN `traffic_status` = 'LOW' THEN 'TRAFFIC_LOW'
+          WHEN `traffic_status` = 'HIGH' THEN 'TRAFFIC_HIGH'
+          ELSE 'LATENCY_HIGH'
+        END AS `trigger`
       FROM `service_health` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
-      WHERE `latency_status` = 'HIGH' AND `traffic_status` NOT IN ('HIGH', 'LOW')
+      WHERE `latency_status` = 'HIGH' OR `traffic_status` IN ('HIGH', 'LOW')
     ) h,
     LATERAL TABLE(AI_RUN_AGENT(
-      'release_agent',
+      'health_agent',
       CONCAT(
         'SERVICE ', h.`service_name`, ' (', h.`tier`, ')\n',
-        'Trigger: LATENCY_HIGH\n',
+        'Trigger: ', h.`trigger`, '\n',
         'Average Latency: ', CAST(ROUND(h.`avg_latency_ms`, 1) AS STRING), ' ms',
         '  Expected: ', CAST(ROUND(h.`expected_latency_ms`, 1) AS STRING), ' ms',
         '  Expected Upper Bound: ', CAST(ROUND(h.`latency_upper_bound`, 1) AS STRING), ' ms\n',
-        'Last Change: ', COALESCE(h.`last_change`, 'N/A'),
-        '  Seconds Since Deploy: ', CAST(h.`seconds_since_deploy` AS STRING), '\n',
-        'Previous Version: ', COALESCE(h.`previous_version`, 'N/A')
-      )
-    )) AS a(`agent_status`, `agent_response`);
-  EOT
-
-  properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
-    "sql.current-database" = confluent_kafka_cluster.main.display_name
-  }
-
-  depends_on = [confluent_flink_statement.insert_release_agent_errors]
-}
-
-# Lab 4.3, leg 3 (sql/4.3_insert_capacity_agent.sql): traffic anomalies to the capacity agent.
-resource "confluent_flink_statement" "insert_capacity_agent" {
-  count = var.deploy_labs ? 1 : 0
-
-  organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
-  compute_pool { id = confluent_flink_compute_pool.main.id }
-  principal { id = var.principal_id }
-  rest_endpoint = data.confluent_flink_region.main.rest_endpoint
-  credentials {
-    key    = var.confluent_cloud_api_key
-    secret = var.confluent_cloud_api_secret
-  }
-
-  statement = <<-EOT
-    INSERT INTO `remediation_decisions`
-    SELECT
-      h.`window_end`,
-      h.`service_name`,
-      'capacity_agent',
-      CASE WHEN h.`traffic_status` = 'HIGH' THEN 'TRAFFIC_HIGH' ELSE 'TRAFFIC_LOW' END,
-      CASE
-        WHEN a.`agent_status` = 'SUCCESS'
-          AND UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
-              IN ('INVESTIGATE_UPSTREAM', 'OBSERVE')
-          THEN UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
-        ELSE 'INVALID'
-      END,
-      NULLIF(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Target:\*{0,2}\s*([^\n]+)', 1)), 'N/A'),
-      TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Reason:\*{0,2}\s*([\s\S]+?)$', 1)),
-      a.`agent_response`,
-      CAST(NULL AS STRING)
-    FROM (
-      SELECT *
-      FROM `service_health` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
-      WHERE `traffic_status` IN ('HIGH', 'LOW')
-    ) h,
-    LATERAL TABLE(AI_RUN_AGENT(
-      'capacity_agent',
-      CONCAT(
-        'SERVICE ', h.`service_name`, ' (', h.`tier`, ')\n',
-        'Trigger: ', CASE WHEN h.`traffic_status` = 'HIGH' THEN 'TRAFFIC_HIGH' ELSE 'TRAFFIC_LOW' END, '\n',
         'Traffic Count: ', CAST(h.`traffic_count` AS STRING),
         '  Expected Traffic Count: ', CAST(ROUND(h.`expected_traffic_count`, 0) AS STRING),
         '  Expected Band: ', CAST(ROUND(h.`traffic_lower_bound`, 0) AS STRING),
-        ' to ', CAST(ROUND(h.`traffic_upper_bound`, 0) AS STRING)
+        ' to ', CAST(ROUND(h.`traffic_upper_bound`, 0) AS STRING), '\n',
+        'Last Change: ', COALESCE(h.`last_change`, 'N/A'),
+        '  Seconds Since Deploy: ', CAST(h.`seconds_since_deploy` AS STRING), '\n',
+        'Previous Version: ', COALESCE(h.`previous_version`, 'N/A')
       )
     )) AS a(`agent_status`, `agent_response`);
   EOT
@@ -1232,7 +1204,7 @@ resource "confluent_flink_statement" "insert_p1_tickets" {
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
-  depends_on = [confluent_flink_statement.insert_capacity_agent]
+  depends_on = [confluent_flink_statement.insert_health_agent]
 }
 
 # Lab 5.2 (sql/5.2_ticket_classifier.sql): the ticket classifier.

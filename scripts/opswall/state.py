@@ -234,7 +234,7 @@ class DecisionMark:
     trigger: str
     target: str | None
     reason: str | None
-    agent: str           # release_agent or capacity_agent
+    agent: str           # release_agent (web-gateway) or health_agent (payments), D-072
 
 
 @dataclass
