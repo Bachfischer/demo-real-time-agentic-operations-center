@@ -673,7 +673,7 @@ def test_checkouts_row_carries_what_a_ticket_row_draws_and_nothing_of_a_metric_r
     _health(st, "payments", NOW - 10, lat="HIGH")
     s = _svc(st, "checkout")
     assert set(s) == {"name", "row", "status", "statusText", "issues", "sources", "tickets",
-                      "marks", "runs", "lanes", "agentsText", "agentsWorking", "openP1"}
+                      "marks", "runs", "lanes", "openP1"}
     assert (s["status"], s["statusText"]) == ("healthy", "Healthy")
 
 
@@ -963,11 +963,16 @@ def test_every_ticket_of_the_last_2_minutes_is_a_mark_on_the_timeline():
     _ticket(st, "ZD-48203", NOW - 5)
     row = _row(st)
     assert st.snapshot(now=NOW)["chartSeconds"] == 120  # the timeline is the charts' 2 minutes
-    # t is the position on the timeline: 0 at its left edge, 120 at now
+    # t is the position on the timeline: 0 at its left edge, 120 at now. Each mark has the
+    # ticket's subject and its source's name, for a tooltip, a P1 with no run yet included
+    # (issue 13).
     assert row["marks"] == [
-        {"id": "ZD-48202", "priority": "P2", "t": pytest.approx(0.0)},
-        {"id": "INC0041872", "priority": "P3", "t": pytest.approx(90.0)},
-        {"id": "ZD-48203", "priority": "P1", "t": pytest.approx(115.0)},
+        {"id": "ZD-48202", "priority": "P2", "subject": "Subject of ZD-48202", "sourceName": "Zendesk",
+         "t": pytest.approx(0.0)},
+        {"id": "INC0041872", "priority": "P3", "subject": "Subject of INC0041872", "sourceName": "ServiceNow",
+         "t": pytest.approx(90.0)},
+        {"id": "ZD-48203", "priority": "P1", "subject": "Subject of ZD-48203", "sourceName": "Zendesk",
+         "t": pytest.approx(115.0)},
     ]
 
 
@@ -1022,12 +1027,13 @@ def test_a_p1_gets_a_classifier_run_and_a_high_verdict_a_responder_run():
         "key": "classifier@ZD-48215", "lane": "classifier", "ticketId": "ZD-48215", "priority": "P1",
         "subject": "Subject of ZD-48215", "start": pytest.approx(_tpos(TK + 1)), "end": pytest.approx(_tpos(TK + 5)),
         "open": False, "label": "High in 4s", "outcome": "High", "reason": "Many customers cannot pay.",
+        "tone": "good", "track": 0, "split": False,  # issue 13
     }
     assert responder == {
         "key": "responder@ZD-48215", "lane": "responder", "ticketId": "ZD-48215", "priority": "P1",
         "subject": "Subject of ZD-48215", "start": pytest.approx(_tpos(TK + 5)), "end": pytest.approx(_tpos(TK + 11)),
         "open": False, "label": "Scale out in 6s", "outcome": "Scale out",
-        "reason": "Checkout times out under the sale.",
+        "reason": "Checkout times out under the sale.", "tone": "good", "track": 0, "split": False,
     }
 
 
@@ -1113,48 +1119,48 @@ def test_a_run_that_ended_before_the_timeline_is_left_out():
 def test_the_status_and_the_counters_follow_the_open_runs():
     st = OpsWallState()
     row = _row(st)
-    assert (row["status"], row["statusText"], row["openP1"], row["agentsWorking"]) == ("healthy", "Healthy", 0, 0)
+    assert (row["status"], row["statusText"], row["openP1"]) == ("healthy", "Healthy", 0)
 
     _p1(st, "ZD-48215", at=NOW - 20)                 # the classifier works on it
     _p1(st, "INC0041872", at=NOW - 10, t=NOW - 11)   # and on this one
     row = _row(st)
     assert (row["status"], row["statusText"]) == ("working", "Agent resolving P1")
-    assert (row["openP1"], row["agentsWorking"]) == (2, 1)
+    assert row["openP1"] == 2
 
     _triage(st, "ZD-48215", at=NOW - 5)              # HIGH: the responder takes it over
     row = _row(st)
-    assert (row["openP1"], row["agentsWorking"]) == (2, 2)
+    assert row["openP1"] == 2
 
     _triage(st, "INC0041872", at=NOW - 4, severity="LOW", t=NOW - 11)
     _respond(st, "ZD-48215", at=NOW - 1)
     row = _row(st)
-    assert (row["status"], row["statusText"], row["openP1"], row["agentsWorking"]) == ("healthy", "Healthy", 0, 0)
+    assert (row["status"], row["statusText"], row["openP1"]) == ("healthy", "Healthy", 0)
 
 
-def test_each_lane_says_whether_its_agent_works_and_the_words_above_the_chart_count_them():
+def test_each_lane_says_whether_its_agent_works_and_nothing_sums_them_up():
+    # The chips under the lane names say each lane's state, so the words above the chart that
+    # counted them ("Both agents idle", "1 of 2 agents working") are gone (issue 13).
     st = OpsWallState()
     row = _row(st)
     assert row["lanes"] == [{"key": "classifier", "name": "Classifier", "working": False, "state": "Idle"},
                             {"key": "responder", "name": "Responder", "working": False, "state": "Idle"}]
-    assert row["agentsText"] == "Both agents idle"
 
     _p1(st, "ZD-48215", at=NOW - 20)                 # the classifier works on it
     row = _row(st)
     assert [(lane["working"], lane["state"]) for lane in row["lanes"]] == [(True, "Working"), (False, "Idle")]
-    assert row["agentsText"] == "1 of 2 agents working"
 
     _triage(st, "ZD-48215", at=NOW - 5)              # HIGH: the responder takes it over
     _p1(st, "INC0041872", at=NOW - 3, t=NOW - 4)     # and the classifier has a new one
     row = _row(st)
     assert [(lane["working"], lane["state"]) for lane in row["lanes"]] == [(True, "Working"), (True, "Working")]
-    assert row["agentsText"] == "2 of 2 agents working"
+    assert not {"agentsText", "agentsWorking"} & set(row)
 
 
 def test_a_run_that_got_no_answer_no_longer_counts_as_open():
     st = OpsWallState()
     _p1(st, "ZD-48215", at=NOW - 31)
     row = _row(st)
-    assert (row["status"], row["openP1"], row["agentsWorking"]) == ("healthy", 0, 0)
+    assert (row["status"], row["openP1"]) == ("healthy", 0)
 
 
 def _story(st, tid, t, truth="HIGH", priority="P1", verdict=None, verdict_after=None, answer_after=None):
@@ -1267,6 +1273,162 @@ def test_time_to_remediate_counts_any_action():
     _story(st, "A", NOW - 100, verdict="HIGH", verdict_after=4)
     _respond(st, "A", at=NOW - 100 + 9, action="INVALID", t=NOW - 100)
     assert _row(st)["issues"]["medianTimeToRemediate"] == pytest.approx(9.0)
+
+
+# --- checkout's timeline on the security row's design (checkout's issue 13): each run says the
+# tone of its words, and the track it is drawn on in its lane.
+
+
+@pytest.mark.parametrize(("severity", "label", "tone"), [
+    ("HIGH", "High in 3s", "good"),
+    ("LOW", "Low in 3s", "muted"),
+    ("INVALID", "Invalid in 3s", "bad"),
+])
+def test_a_classifier_runs_tone_is_its_verdicts(severity, label, tone):
+    st = OpsWallState()
+    _p1(st, "ZD-48215", at=TK + 1)
+    _triage(st, "ZD-48215", at=TK + 4, severity=severity)
+    classifier = _row(st)["runs"][0]
+    assert (classifier["lane"], classifier["label"], classifier["tone"]) == ("classifier", label, tone)
+
+
+@pytest.mark.parametrize(("action", "label", "tone"), [
+    ("ROLLBACK", "Roll back in 5s", "good"),
+    ("SCALE_OUT", "Scale out in 5s", "good"),
+    ("INVESTIGATE_UPSTREAM", "Investigate upstream in 5s", "good"),
+    ("OBSERVE", "Observe in 5s", "good"),
+    ("INVALID", "Invalid in 5s", "bad"),
+])
+def test_a_responder_runs_tone_is_good_for_any_action_but_invalid(action, label, tone):
+    st = OpsWallState()
+    _p1(st, "ZD-48215", at=TK + 1)
+    _triage(st, "ZD-48215", at=TK + 4)
+    _respond(st, "ZD-48215", at=TK + 9.4, action=action)
+    responder = _row(st)["runs"][1]
+    assert (responder["lane"], responder["label"], responder["tone"]) == ("responder", label, tone)
+
+
+def test_an_open_run_has_no_tone_and_one_that_got_no_answer_is_bad():
+    st = OpsWallState()
+    _p1(st, "ZD-48215", at=TK + 1)
+    [run] = _row(st, now=TK + 4.2)["runs"]
+    assert (run["label"], run["tone"]) == ("Working 3s", None)
+    [run] = _row(st, now=TK + 31.5)["runs"]
+    assert (run["label"], run["tone"]) == ("No answer", "bad")
+
+    _triage(st, "ZD-48215", at=TK + 40)  # HIGH, late: the classifier's run reads it anyway
+    classifier, responder = _row(st, now=TK + 45)["runs"]
+    assert (classifier["label"], classifier["tone"]) == ("High in 39s", "good")
+    assert (responder["label"], responder["tone"]) == ("Working 5s", None)
+    responder = _row(st, now=TK + 71)["runs"][1]
+    assert (responder["label"], responder["tone"]) == ("No answer", "bad")
+
+
+def test_the_tone_says_the_outcome_not_whether_it_was_right():
+    # A really-LOW ticket the classifier called HIGH, and a wrong action: both still read green.
+    # Right and wrong are the Issues panel's and evaluate's (spec decision 36).
+    st = OpsWallState()
+    _story(st, "ZD-48215", TK, truth="LOW", verdict="HIGH", verdict_after=4)
+    _respond(st, "ZD-48215", at=TK + 9, action="ROLLBACK")
+    assert [(r["label"], r["tone"]) for r in _row(st)["runs"]] == [("High in 3s", "good"), ("Roll back in 5s", "good")]
+
+
+CLASSIFIER, RESPONDER = "classifier", "responder"
+
+
+def _ticket_tracks(row, lane):
+    """Each of one lane's bars' track and split, by ticket."""
+    return {r["ticketId"]: (r["track"], r["split"]) for r in row["runs"] if r["lane"] == lane}
+
+
+def _working_in(st, lane, tid, start):
+    """A run in `lane` on ticket tid, open from `start`: the classifier's from lab 5.1's record, or
+    the responder's from a HIGH verdict, after a classifier's run of a second."""
+    if lane == CLASSIFIER:
+        _p1(st, tid, at=start, t=start - 1)
+    else:
+        _p1(st, tid, at=start - 1, t=start - 2)
+        _triage(st, tid, at=start, t=start - 2)
+
+
+def _answered_in(st, lane, tid, end):
+    """The answer that ends tid's run in `lane` at `end`: a LOW verdict, or the responder's action."""
+    if lane == CLASSIFIER:
+        _triage(st, tid, at=end, severity="LOW")
+    else:
+        _respond(st, tid, at=end)
+
+
+def _ran_in(st, lane, tid, start, end):
+    _working_in(st, lane, tid, start)
+    _answered_in(st, lane, tid, end)
+
+
+@pytest.mark.parametrize("lane", [CLASSIFIER, RESPONDER])
+def test_ticket_runs_that_overlap_nothing_are_full_height_on_track_0(lane):
+    st = OpsWallState()
+    _ran_in(st, lane, "A", NOW - 100, NOW - 90)
+    _ran_in(st, lane, "B", NOW - 90, NOW - 80)  # it starts as A ends: touching is no overlap
+    _working_in(st, lane, "C", NOW - 20)  # open
+    assert _ticket_tracks(_row(st), lane) == {"A": (0, False), "B": (0, False), "C": (0, False)}
+
+
+@pytest.mark.parametrize("lane", [CLASSIFIER, RESPONDER])
+def test_two_ticket_runs_that_overlap_are_split_the_first_on_track_0_and_the_second_on_track_1(lane):
+    st = OpsWallState()
+    _ran_in(st, lane, "A", NOW - 60, NOW - 40)
+    _ran_in(st, lane, "B", NOW - 50, NOW - 45)
+    _ran_in(st, lane, "C", NOW - 30, NOW - 25)  # after both: full height again
+    assert _ticket_tracks(_row(st), lane) == {"A": (0, True), "B": (1, True), "C": (0, False)}
+
+
+@pytest.mark.parametrize("lane", [CLASSIFIER, RESPONDER])
+def test_three_ticket_runs_that_overlap_take_track_0_then_1_then_the_track_whose_run_ends_first(lane):
+    st = OpsWallState()
+    _ran_in(st, lane, "A", NOW - 90, NOW - 60)
+    _ran_in(st, lane, "B", NOW - 85, NOW - 70)  # A has track 0
+    _ran_in(st, lane, "C", NOW - 80, NOW - 50)  # A and B have both tracks; B ends first, so track 1
+    _ran_in(st, lane, "D", NOW - 68, NOW - 62)  # B has ended; A (track 0) ends before C (track 1), so track 0
+    assert _ticket_tracks(_row(st), lane) == {"A": (0, True), "B": (1, True), "C": (1, True), "D": (0, True)}
+
+
+@pytest.mark.parametrize("lane", [CLASSIFIER, RESPONDER])
+def test_a_live_ticket_run_is_split_the_moment_a_second_run_starts_during_it(lane):
+    st = OpsWallState()
+    _working_in(st, lane, "A", NOW - 20)
+    assert _ticket_tracks(_row(st, now=NOW - 10), lane) == {"A": (0, False)}
+    _working_in(st, lane, "B", NOW - 5)
+    assert _ticket_tracks(_row(st, now=NOW - 4.5), lane) == {"A": (0, True), "B": (1, True)}
+    # B ends: the two still overlapped, so both stay split for their whole length.
+    _answered_in(st, lane, "B", NOW - 3)
+    assert _ticket_tracks(_row(st), lane) == {"A": (0, True), "B": (1, True)}
+
+
+def test_a_ticket_runs_track_stays_as_an_earlier_run_leaves_the_timeline():
+    st = OpsWallState()
+    _ran_in(st, CLASSIFIER, "A", NOW - 170, NOW - 125)  # a late verdict: the run lasts 45 s
+    _ran_in(st, CLASSIFIER, "B", NOW - 130, NOW - 110)
+    assert _ticket_tracks(_row(st, now=NOW - 20), CLASSIFIER) == {"A": (0, True), "B": (1, True)}
+    # A ended before the timeline's left edge, but the tracks are assigned over every run the
+    # state holds, so B keeps its track and its half height.
+    assert _ticket_tracks(_row(st), CLASSIFIER) == {"B": (1, True)}
+
+
+def test_the_responders_tracks_are_assigned_apart_from_the_classifiers():
+    st = OpsWallState()
+    # Two classifier runs that overlap; only the second, on track 1, goes on to the responder,
+    # which has its lane to itself, so its run is full height on track 0, not its classifier
+    # run's track (the security row's external runs copy their caller's; these don't nest).
+    _ran_in(st, CLASSIFIER, "A", NOW - 100, NOW - 95)
+    _working_in(st, CLASSIFIER, "B", NOW - 98)
+    _triage(st, "B", at=NOW - 90)  # HIGH
+    _respond(st, "B", at=NOW - 80)
+    # Two responder runs that overlap, after classifier runs that don't.
+    _ran_in(st, RESPONDER, "C", NOW - 60, NOW - 40)
+    _ran_in(st, RESPONDER, "D", NOW - 50, NOW - 45)
+    row = _row(st)
+    assert _ticket_tracks(row, CLASSIFIER) == {"A": (0, True), "B": (1, True), "C": (0, False), "D": (0, False)}
+    assert _ticket_tracks(row, RESPONDER) == {"B": (0, False), "C": (0, True), "D": (1, True)}
 
 
 # --- the "Code security incidents" row: findings and agent runs (D-070) -------------------
@@ -1676,13 +1838,14 @@ def test_an_external_run_takes_the_track_and_the_split_of_the_run_that_called_it
     }
 
 
-def test_the_tracks_and_the_lane_detail_are_the_security_rows_alone():
-    # The other rows' snapshots do not change: checkout's lanes and runs gain no field.
+def test_the_lane_detail_is_the_security_rows_alone_and_checkouts_runs_gain_tone_and_tracks():
+    # checkout's lanes gain no field. Its runs gain tone, track and split, since checkout's
+    # timeline is drawn on the security row's design (checkout's issue 13).
     st = OpsWallState()
     _story(st, "ZD-48215", NOW - 100, verdict="HIGH", verdict_after=4, answer_after=10)
     row = _row(st)
     assert [set(lane) for lane in row["lanes"]] == [{"key", "name", "working", "state"}] * 2
-    assert row["runs"] and all(not {"track", "split"} & set(r) for r in row["runs"])
+    assert row["runs"] and all({"tone", "track", "split"} <= set(r) for r in row["runs"])
     # Our agent's lane keeps its fields too: only the external lane has a detail.
     assert set(_sec(st)["lanes"][0]) == {"key", "name", "working", "state"}
 
@@ -1855,3 +2018,26 @@ def test_the_security_row_leaves_the_three_service_rows_as_they_were():
     after = st.snapshot(now=NOW)
     assert after["services"][:3] == before["services"][:3]
     assert {k: v for k, v in after.items() if k != "services"} == {k: v for k, v in before.items() if k != "services"}
+
+
+def test_checkouts_new_fields_leave_the_security_row_and_the_service_rows_as_they_were():
+    # checkout's issue 13: the ticket runs' tones and tracks, and the shared track rule, change
+    # nothing in the other three rows.
+    def others(st):
+        return [s for s in st.snapshot(now=NOW)["services"] if s["row"] != "tickets"]
+
+    def rows(st):
+        _phase4_payments(st)
+        _deployment(st, "web-gateway", T0, "DEPLOY", "3.4.3", "3.4.2")
+        _cve_story(st, "SCAN-000200", NOW - 90, action="PATCH", decided_after=12, finished_after=9)
+        _closed(st, "A", NOW - 60, NOW - 40)
+        _closed(st, "B", NOW - 50, NOW - 45)  # split on track 1
+        return st
+
+    before = others(rows(OpsWallState()))
+    st = rows(OpsWallState())
+    _ran_in(st, CLASSIFIER, "ZD-48215", NOW - 60, NOW - 40)
+    _ran_in(st, CLASSIFIER, "ZD-48216", NOW - 50, NOW - 45)
+    _ran_in(st, RESPONDER, "ZD-48217", NOW - 30, NOW - 20)
+    assert _ticket_tracks(_row(st), CLASSIFIER)["ZD-48216"] == (1, True)
+    assert others(st) == before

@@ -78,14 +78,17 @@ transaction wrote comes again when the statement replays, D-063).
 - A ticket row's **runs** (the chart's last 2 minutes): the classifier's, from the ``p1_tickets``
   record to the verdict ("High in 4s"), and for a HIGH verdict the responder's, from the
   verdict to the decision ("Scale out in 6s"). A run with no answer is open ("Working 3s")
-  until 30 s after it started, then ends there ("No answer"). The row is "Agent resolving
-  P1" while a run is open; ``openP1`` counts the open runs' tickets, ``agentsWorking`` their
-  lanes, each lane says whether it is Working or Idle, and ``agentsText`` sums them up ("Both
-  agents idle", "1 of 2 agents working"). Its **Issues panel** counts the really-HIGH P1
+  until 30 s after it started, then ends there ("No answer"). Each run also carries the
+  ``tone`` of its words ("good" for a HIGH verdict or any action but INVALID, "muted" for LOW,
+  "bad" for INVALID and "No answer", null while open: the outcome, not whether it was right),
+  and its ``track`` and ``split`` in its lane, by the security row's rule, each lane on its own
+  and over every run the state holds (checkout's issue 13). The row is "Agent resolving P1"
+  while a run is open; ``openP1`` counts the open runs' tickets, and each lane says whether it
+  is Working or Idle. Its **Issues panel** counts the really-HIGH P1
   tickets created in the last 10 minutes: detected (a HIGH verdict), missed (LOW, INVALID, or
   no verdict 30 s after the ticket), ticket -> verdict, ticket -> action. Its list is the
   newest 5 tickets, each with its source's name, and the count of the last 10 minutes; its
-  marks are the tickets of the last 2 minutes.
+  marks are the tickets of the last 2 minutes, each with its subject and its source's name.
 - The **"Code security incidents" row** (``row: "security"``, D-070) comes after the services'
   rows. It is no service, so it is built by its own function, not from ``opsgen.services``. A
   **finding** is one record per ``finding_id``, filled in from four topics in any order, as a
@@ -943,12 +946,17 @@ TICKET_FIELDS = ("source", "service_name", "priority", "subject")  # what p1_tic
 
 def _ticket_row(name: str, tickets: list[Ticket], now: float) -> dict:
     """A ticket service's row: its status and Issues numbers, its two sources, the list, and the
-    timeline with each lane's state. Timeline positions are seconds from its left edge,
-    ``now - CHART_SECONDS``."""
+    timeline with each lane's state and each run's tone and track. Timeline positions are
+    seconds from its left edge, ``now - CHART_SECONDS``."""
     left = now - CHART_SECONDS
     listed = sorted((t for t in tickets if t.event_time is not None and t.priority is not None),
                     key=lambda t: t.event_time, reverse=True)
-    runs = sorted((r for t in tickets for r in _agent_runs(t, now) if r.end >= left), key=lambda r: r.start)
+    every_run = sorted((r for t in tickets for r in _agent_runs(t, now)), key=lambda r: r.start)
+    # Each lane on its own, over every run the state holds, so a run's track never changes as an
+    # earlier one scrolls out (issue 13).
+    tracks = {lane: _tracks([r for r in every_run if r.lane is lane], lambda r: r.item.ticket_id)
+              for lane in TICKET_LANES}
+    runs = [r for r in every_run if r.end >= left]
     working = [r for r in runs if r.open]
     busy = {r.lane for r in working}
     return {
@@ -964,12 +972,11 @@ def _ticket_row(name: str, tickets: list[Ticket], now: float) -> dict:
                         "priority": t.priority, "subject": t.subject, "eventTime": t.event_time}
                        for t in listed[:LIST_LENGTH]],
         },
-        "marks": [{"id": t.ticket_id, "priority": t.priority, "t": t.event_time - left}
+        "marks": [{"id": t.ticket_id, "priority": t.priority, "subject": t.subject,
+                   "sourceName": _source_name(t.source), "t": t.event_time - left}
                   for t in reversed(listed) if left <= t.event_time <= now],
-        "runs": [_ticket_run_json(r, left) for r in runs],
+        "runs": [_ticket_run_json(r, left, tracks[r.lane]) for r in runs],
         "lanes": _lanes_json(TICKET_LANES, busy),
-        "agentsText": f"{len(busy)} of {len(TICKET_LANES)} agents working" if busy else "Both agents idle",
-        "agentsWorking": len(busy),
         "openP1": len({r.item.ticket_id for r in working}),
     }
 
@@ -1018,7 +1025,23 @@ def _ticket_run(lane: Lane, ticket: Ticket, start: float, answered: float | None
                 lambda took: f"{outcome} in {_dur_words(took)}", outcome, reason)
 
 
+def _ticket_tone(run: _Run) -> str | None:
+    """The colour of what a ticket run reads, by name, for the page (issue 13), as
+    ``_security_tone`` names our security agent's: the classifier's "good" for a HIGH verdict,
+    "muted" for LOW, "bad" for INVALID and "No answer"; the responder's "good" for any action
+    but INVALID, "bad" for INVALID and "No answer"; None while the run is open, which the page
+    draws in the text colour. It says the outcome, not whether it was right: that is the Issues
+    panel's and evaluate's (spec decision 36)."""
+    if run.open:
+        return None
+    t = run.item
+    if run.lane is CLASSIFIER_LANE:
+        return VERDICT_TONES.get(t.verdict, "bad")
+    return "bad" if t.action in (None, INVALID) else "good"
+
+
 VERDICT_WORDS = {HIGH: "High", LOW: "Low", INVALID: "Invalid"}
+VERDICT_TONES = {HIGH: "good", LOW: "muted"}  # and the colour the page draws those words in
 # Every action in words: the responder's bars, and the snapshot's actionWords for the page's
 # tooltips, so an action reads the same everywhere.
 ACTION_WORDS = {"ROLLBACK": "Roll back", "SCALE_OUT": "Scale out", "INVESTIGATE_UPSTREAM": "Investigate upstream",
@@ -1031,10 +1054,12 @@ def _words(code: str | None, words: dict[str, str]) -> str | None:
     return words.get(code) or code.replace("_", " ").capitalize()
 
 
-def _ticket_run_json(run: _Run, left: float) -> dict:
+def _ticket_run_json(run: _Run, left: float, tracks: dict[str, tuple[int, bool]]) -> dict:
     t = run.item
+    track, split = tracks.get(t.ticket_id, (0, False))
     return _run_json(run, left, t.ticket_id, {"ticketId": t.ticket_id, "priority": t.priority, "subject": t.subject},
-                     {"outcome": run.outcome, "reason": run.reason})
+                     {"outcome": run.outcome, "reason": run.reason, "tone": _ticket_tone(run),
+                      "track": track, "split": split})
 
 
 def _dur_words(sec: float) -> str:
@@ -1107,7 +1132,9 @@ def _security_row(findings: list[Finding], now: float) -> dict:
     listed = sorted((f for f in findings if f.event_time is not None and f.cvss_score is not None),
                     key=lambda f: f.event_time, reverse=True)
     every_run = sorted((r for f in findings for r in _finding_runs(f, now)), key=lambda r: r.start)
-    tracks = _tracks(every_run)  # over every run, so a run's track never changes as an earlier one scrolls out
+    # Our agent's runs, over every run, so a run's track never changes as an earlier one scrolls
+    # out; the patch agent's take their caller's (_finding_run_json).
+    tracks = _tracks([r for r in every_run if r.lane is SECURITY_AGENT_LANE], lambda r: r.item.finding_id)
     runs = [r for r in every_run if r.end >= left]
     working = [r for r in runs if r.open]
     busy = {r.lane for r in working}
@@ -1155,20 +1182,22 @@ def _overlap(a: _Run, b: _Run) -> bool:
     return a.start < b.end and b.start < a.end
 
 
-def _tracks(runs: list[_Run]) -> dict[str, tuple[int, bool]]:
-    """Where each of our agent's runs is drawn in its lane, by finding id (issue 13): its track, 0
-    (the top half) or 1 (the bottom half), and whether it is split, drawn half height on that
-    track for its whole length because it overlaps another run. In start order, a run takes track
-    0 unless a run it overlaps has it, else track 1; with both taken, the track whose run ends
-    first, though those two bars may then overlap. The patch agent's runs take their caller's."""
-    ours = sorted((r for r in runs if r.lane is SECURITY_AGENT_LANE), key=lambda r: (r.start, r.item.finding_id))
+def _tracks(runs: list[_Run], id_of: Callable[[_Run], str]) -> dict[str, tuple[int, bool]]:
+    """Where each run of one lane is drawn in it, by the id of its finding or ticket (``id_of``):
+    its track, 0 (the top half) or 1 (the bottom half), and whether it is split, drawn half
+    height on that track for its whole length because it overlaps another run of the lane. In
+    start order, a run takes track 0 unless a run it overlaps has it, else track 1; with both
+    taken, the track whose run ends first, though those two bars may then overlap. The security
+    row's issue 13 drew our security agent's lane this way, and checkout's issue 13 draws each of
+    its two lanes so, each on its own."""
+    lane = sorted(runs, key=lambda r: (r.start, id_of(r)))
     placed: list[tuple[_Run, int]] = []
-    for run in ours:
+    for run in lane:
         taken = [(other, track) for other, track in placed if _overlap(run, other)]
         held = {track for _, track in taken}
         track = 0 if 0 not in held else 1 if 1 not in held else min(taken, key=lambda p: p[0].end)[1]
         placed.append((run, track))
-    return {run.item.finding_id: (track, any(_overlap(run, other) for other in ours if other is not run))
+    return {id_of(run): (track, any(_overlap(run, other) for other in lane if other is not run))
             for run, track in placed}
 
 

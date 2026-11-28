@@ -18,8 +18,10 @@
  *  - "tickets" (checkout) draws the ticket sources, the list and the timeline of tickets
  *    and agent runs instead (see "Ticket row" below);
  *  - "security" ("Code security incidents", D-070, last: no service) draws the laptop with
- *    "git" under it, the line and the Scan findings list on the left, and a timeline of its own,
- *    findings and agent runs with an external lane, in one SVG (see "Security row" below).
+ *    "git" under it, the line and the Scan findings list on the left, and the timeline of
+ *    findings and agent runs with an external lane (see "Security row" below).
+ *  The two timelines are one SVG renderer that each of those rows configures (see "Timeline"
+ *  below, issue 13 of each).
  *  Every row's time axis is the last 2 minutes (D.chartSeconds), the design's "−2m … now".
  *  A chart is the design's: a title with the current value (the latest complete second),
  *  then the plot, back to front (D-066):
@@ -484,7 +486,7 @@ function drawChart(host) {
 
 // ---------- Rows ----------
 // Every row's time axis, the design's: the last 2 minutes (AXIS seconds) in five steps, i from 0
-// (the left edge) to 4 ("now"). The security row's timeline draws the same labels in its SVG.
+// (the left edge) to 4 ("now"). The timelines (see "Timeline") draw the same labels in their SVG.
 function axisLabel(i) {
   const sec = AXIS * (4 - i) / 4;
   return i === 4 ? "now" : sec >= 120 && sec % 60 === 0 ? `−${sec / 60}m` : `−${sec}s`;
@@ -835,12 +837,13 @@ function updateWindowsRow(row, svc) {
 // ---------- Ticket row ----------
 // A row whose snapshot says row: "tickets" (checkout, D-068). Three columns, as in the target
 // design: the two sources, whose curved paths merge and run on to the list; the list of the
-// newest tickets; and "Tickets and agent runs", the last 2 minutes (D.chartSeconds) with
-// a mark per ticket and one lane per agent. The state did the matching and the counting: the
-// runs come with their positions, labels and words, the sources and the lanes with their names,
-// and each lane with its state. A ticket id the page hasn't seen before lights its source, sends
-// a dot down the path and into the list, and fades its row in; the ones on the first snapshot
-// don't. Under prefers-reduced-motion nothing moves (CSS).
+// newest tickets; and "Tickets and agent runs", the last 2 minutes (D.chartSeconds), drawn by the
+// shared timeline (see "Timeline" below, TICKET_TIMELINE) on the security row's design (issue 13).
+// The state did the matching and the counting: the runs come with their positions, labels, tones
+// and tracks, the sources and the lanes with their names, and each lane with its state. A ticket
+// id the page hasn't seen before lights its source, sends a dot down the path and into the list,
+// and fades its row in; the ones on the first snapshot don't. Under prefers-reduced-motion nothing
+// moves (CSS).
 // Where the snapshot's two sources (svc.sources) are drawn, in its order: the design's ticket
 // icon and upper path for the first, its bell and lower path for the second.
 const SOURCE_LAYOUT = [
@@ -855,93 +858,6 @@ const ticketTime = sec => {  // "24.11.2026 09:26", local time
   return `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.${d.getFullYear()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 };
 const prioClass = p => (p === "P1" || p === "P2" ? p.toLowerCase() : "p3");
-// The ticket row's timeline (see updateTimeline): where each lane of the snapshot (svc.lanes, by
-// key) is drawn, its band's top in the plot; a mark per ticket, a P1 a full-height line with its
-// id, a P2 or P3 a short tick at the bottom; and a bar's tooltip.
-const TICKET_TIMELINE = {
-  lanes: [{ key: "classifier", top: 30 }, { key: "responder", top: 86 }],
-  mark: m => [prioClass(m.priority), m.priority === "P1" ? `P1 ${m.id}` : ""],
-  tip: runTip,
-};
-
-// A timeline of marks and agent runs over the last 2 minutes (the ticket row's; the security
-// row draws its own, see "Security row"): its title, the plot with a band and a chip per lane
-// (lanes: where each is drawn), and the axis. The right of its title line (.tk-agents) is the
-// row's to fill.
-function timelineHTML(title, label, lanes) {
-  return `
-    <div class="tk-timeline">
-      <div class="tk-tl-head"><span class="tk-tl-title">${title}</span><span class="tk-agents"></span></div>
-      <div class="tk-plot" role="group" aria-label="${label}">
-        <div class="tk-floor"></div>
-        ${lanes.map(l => `<div class="tk-band" style="top: ${l.top}px"></div>`).join("")}
-        <div class="tk-marks"></div>
-        <div class="tk-runs"></div>
-        ${lanes.map(l => `
-          <div class="tk-chip ${l.key}" style="top: ${l.top + 9}px">
-            <span class="tk-square"></span><span class="tk-lane-name"></span><span class="tk-lane-state"></span>
-          </div>`).join("")}
-      </div>
-      ${axisHTML()}
-    </div>`;
-}
-
-// A timeline's parts, for its row to update: what draws it (timeline: TICKET_TIMELINE) and its
-// lanes, the plot, the marks, the bars, the chips by lane.
-function timelineParts(body, timeline) {
-  const q = sel => body.querySelector(sel), lanes = timeline.lanes;
-  return { timeline, lanes, plot: q(".tk-plot"), marks: q(".tk-marks"), runs: q(".tk-runs"), agents: q(".tk-agents"),
-           chips: Object.fromEntries(lanes.map(l => [l.key, q(`.tk-chip.${l.key}`)])) };
-}
-
-// A position on a timeline's axis (seconds from its left edge) as a share of its width.
-const pct = t => `${(Math.max(0, Math.min(t, AXIS)) / AXIS * 100).toFixed(3)}%`;
-
-// A timeline from the snapshot (the ticket row's): a mark per item (svc.marks, by id), a bar per
-// run in its agent's lane (svc.runs, by key: D-062), the lanes' chips, then the labels placed.
-// What differs is the row's (tl.timeline): where each lane is drawn, a mark's class and label,
-// and a bar's tooltip, given its lane's name; and, if it has them, what a bar holds before its
-// cap and label (bar), adds to its class (barClass) and draws in it (drawBar).
-function updateTimeline(tl, svc) {
-  const { lanes, mark, bar = "", barClass, drawBar, tip } = tl.timeline;
-  sync(tl.marks, svc.marks || [], m => m.id, () => {
-    const n = document.createElement("div");
-    n.appendChild(document.createElement("span"));
-    return n;
-  }, (n, m) => {
-    const [cls, label] = mark(m);
-    setClass(n, `tk-mark ${cls}`);
-    setAttr(n, "style", `left: ${pct(m.t)}`);
-    setText(n.firstChild, label);
-  });
-  const top = Object.fromEntries(lanes.map(l => [l.key, l.top + 9]));
-  const laneName = Object.fromEntries((svc.lanes || []).map(l => [l.key, l.name]));
-  sync(tl.runs, svc.runs || [], r => r.key, () => {
-    const n = document.createElement("div");
-    n.tabIndex = 0;
-    n.innerHTML = `${bar}<span class="tk-cap"></span><span class="tk-run-label"></span>`;
-    return n;
-  }, (n, r) => {
-    setClass(n, `tk-run ${r.lane}${r.open ? " open" : ""}${barClass ? barClass(r) : ""}`);
-    setAttr(n, "style", `left: ${pct(r.start)}; width: ${pct(r.end - r.start)}; top: ${top[r.lane] ?? top[lanes[0].key]}px`);
-    if (drawBar) drawBar(n, r);
-    setText(n.lastChild, r.label || "");
-    n.setAttribute("data-tip", tip(r, laneName[r.lane] || r.lane));
-  });
-  updateChips(tl, svc.lanes);
-  placeLabels(tl);
-}
-
-// The lanes' chips: each lane's name and state, as the snapshot says them (svc.lanes).
-function updateChips(tl, lanes) {
-  for (const lane of lanes || []) {
-    const chip = tl.chips[lane.key];
-    if (!chip) continue;
-    setClass(chip, `tk-chip ${lane.key}${lane.working ? " working" : ""}`);
-    setText(chip.querySelector(".tk-lane-name"), lane.name || "");
-    setText(chip.lastElementChild, lane.state || "");
-  }
-}
 
 function createTicketBody(row, svcSources) {
   const SOURCES = SOURCE_LAYOUT.map((at, k) => ({ ...at, key: svcSources[k]?.key ?? "", name: esc(svcSources[k]?.name ?? "") }));
@@ -973,12 +889,11 @@ function createTicketBody(row, svcSources) {
         <div class="list-view tk-view" aria-live="polite"><div class="tk-rows"></div></div>
       </div>
     </div>
-    ${timelineHTML("Tickets and agent runs", "Tickets over the last 2 minutes, with the runs of the two agents P1 tickets start",
-      TICKET_TIMELINE.lanes)}`;
+    ${timelineHTML(TICKET_TIMELINE)}`;
   row.querySelector(".row-main").appendChild(body);
   const q = sel => body.querySelector(sel);
   row._tk = {
-    ...timelineParts(body, TICKET_TIMELINE), body, rows: q(".tk-rows"), received: q(".list-count"),
+    body, chart: timelineHost(q(".tl-chart"), TICKET_TIMELINE), rows: q(".tk-rows"), received: q(".list-count"),
     sources: Object.fromEntries(SOURCES.map(x => [x.key, q(`.tk-src[data-src="${x.key}"]`)])),
     packets: Object.fromEntries(SOURCES.map(x => [x.key, q(`.tk-packet[data-src="${x.key}"]`)])),
     merge: q(".tk-merge"), seen: null,  // the ids on the previous snapshot; null before the first
@@ -1026,57 +941,53 @@ function updateTicketRow(row, svc) {
     replay(tk.merge, "merge");
   }
 
-  // The words above the timeline (the state said which lane works), then the timeline.
-  setText(tk.agents, svc.agentsText || "");
-  setClass(tk.agents, svc.agentsWorking ? "tk-agents working" : "tk-agents");
-  updateTimeline(tk, svc);
+  tk.chart._svc = svc;
+  drawTimeline(tk.chart);
 }
 
-// Two tickets a second apart put their labels on top of each other, and a lane's chip covers
-// a label near the left edge. The newest label wins: an older one that would cover it, the
-// chip or the plot's edge moves to the right of its bar if there is room, or else hides (its
-// tooltip still says it). A P1 mark's label hides the same way.
-const overlaps = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-function placeLabels(tk) {
-  const plot = tk.plot.getBoundingClientRect();
-  const fits = (r, taken) => r.left >= plot.left && r.right <= plot.right && !taken.some(t => overlaps(r, t));
-  for (const l of tk.lanes) {
-    const bars = [...tk.runs.children].filter(b => b.classList.contains(l.key));
-    const barBoxes = bars.map(b => b.getBoundingClientRect());
-    const taken = [tk.chips[l.key].getBoundingClientRect()];
-    for (let i = bars.length - 1; i >= 0; i--) {  // newest first
-      const bar = bars[i], label = bar.lastChild;
-      if (!label.textContent) continue;
-      let box = label.getBoundingClientRect();
-      if (!fits(box, taken)) {
-        bar.classList.add("label-right");
-        box = label.getBoundingClientRect();
-        if (!fits(box, [...taken, ...barBoxes.filter((_, j) => j !== i)])) {
-          bar.classList.replace("label-right", "label-hidden");
-          continue;
-        }
-      }
-      taken.push(box);
-    }
-  }
-  const taken = [];
-  for (const mark of [...tk.marks.children].reverse()) {
-    const label = mark.firstChild;
-    if (!label.textContent) continue;
-    const box = label.getBoundingClientRect();
-    if (fits(box, taken)) taken.push(box);
-    else mark.classList.add("label-hidden");
-  }
+// A ticket's one tooltip, as HTML for #tip and as text for its diamond's aria-label: its subject,
+// its priority, id and source; then each agent's run, as its lane names it (svc.lanes), with its
+// label and its verdict or action, or that it is still waiting or gave no answer, and its reason.
+function ticketTip(it, lanes) {
+  const [c, r] = it.runs, mark = it.mark || {}, listed = it.listed || {}, run = c || r || {};
+  const priority = mark.priority || run.priority || listed.priority, source = mark.sourceName || listed.sourceName;
+  const parts = [["strong", mark.subject || run.subject || listed.subject || it.id],
+                 ["", `${priority ? `${priority} ` : ""}${it.id}${source ? ` from ${source}` : ""}`]];
+  [[c, lanes[0]?.name || "Classifier", "Verdict"], [r, lanes[1]?.name || "Responder", "Action"]].forEach(([x, agent, what]) => {
+    if (!x) return;
+    const answer = x.outcome != null ? `${what}: ${x.outcome}.`
+      : x.open ? `Waiting for the ${agent.toLowerCase()}.` : `The ${agent.toLowerCase()} gave no answer.`;
+    parts.push(["em", `${agent} · ${x.label}. ${answer}`]);
+    if (x.reason) parts.push(["reason", clip(String(x.reason), 180)]);
+  });
+  return tipWords(parts);
 }
 
-// A run's tooltip: the ticket, the agent's verdict or action, and its reason.
-function runTip(r, agent) {
-  const what = r.lane === "classifier" ? "Verdict" : "Action";
-  const answer = r.outcome != null ? `${what}: ${esc(r.outcome)}.`
-    : r.open ? `Waiting for the ${agent.toLowerCase()}.` : `The ${agent.toLowerCase()} gave no answer.`;
-  return `<strong>${esc(r.subject || r.ticketId)}</strong>${esc(r.priority || "")} ${esc(r.ticketId)} · ${agent} · ${esc(r.label)}` +
-    `<em>${answer}</em>` +
-    (r.reason ? `<span class="reason">${esc(clip(String(r.reason), 180))}</span>` : "");
+// A P1 ticket's group: the dotted link from its diamond, the classifier's bar and the responder's,
+// each with its cap, the arrow down between them and its hit strip, then its diamond.
+function createTicket() {
+  const g = s("g", { class: "tl-f" });
+  const part = (tag, cls) => s(tag, { class: cls }, g);
+  g._p = {
+    link: part("line", "tl-link"),
+    bars: [0, 1].map(() => ({ run: part("rect", "tl-run"), cap: part("rect", "tl-cap") })),
+    call: part("path", "tl-call"), callHit: part("rect", "tl-hit call"), ...createMark(g),
+  };
+  return g;
+}
+
+// The classifier's bar and the responder's, each solid accent on its own track (both agents are
+// Streaming Agents, and neither waits on the other, so neither is hatched), and, for a ticket the
+// responder took over (a HIGH verdict), one arrow down at the moment it did, from the classifier's
+// bar's bottom edge to the responder's bar's top edge. An arrow before the window is left out.
+function updateTicket(g, it, X) {
+  const P = g._p, Y = TL_Y, [c, r] = it.runs;
+  setAttr(g, "data-fid", it.id);
+  setAttr(g, "data-tip", it.tip.html);
+  const mx = updateMark(P, it, X);
+  const a = drawBar(P.bars[0], c, Y.aTop, X), b = drawBar(P.bars[1], r, Y.bTop, X);
+  updateLink(P, mx, c, a.x0, a.y);
+  arrow(P.call, P.callHit, !!(r && r.start > 0), b.x0, a.y + a.h, b.y);
 }
 
 // ---------- Security row ----------
@@ -1089,43 +1000,15 @@ function runTip(r, agent) {
 // in. The Issues panel takes spec decision 26's words (ROW_KINDS): critical findings, right
 // decisions with the missed line, the median times to decide and to patch.
 // On the right, "Findings and agent runs", the design in `inspiration/Findings timeline
-// redesign.html` (issue 13), drawn by drawSecurityTimeline as one SVG. A gutter on the left holds
-// the lane names and our agent's chip, so no text sits in the plot. Top to bottom: a pill per
-// critical finding, two lines (its CVE id, and our agent's label word for word under it, in the
-// colour the state names, r.tone), a diamond for it on the finding track, our agent's lane, a gap for the call down and the reply up, the patch agent's
-// lane, a tick per other finding, and the axis. Our bar is solid accent, with the wall's blinking
-// cap while open; the part where our agent waited on the patch agent is hatched, and under it the
-// external bar, with an accent arrow down at the call, a lavender one up at the reply and a soft
-// band between them. The patch's times come with the decision (spec decision 24), so all of that
-// appears when our agent answers, not while the patch runs. A run that overlaps another in its lane
-// is half height on its track for its whole length, and its external run takes the same track
-// (r.track, r.split: the state's). Hovering any part of a finding, or focusing its diamond, shows
-// its one tooltip and dims every other finding. The diamond is its one tab stop, so a finding whose
-// pill has dropped can still be reached. Under prefers-reduced-motion nothing moves (CSS).
-
-// The timeline's bands, top to bottom, in px: the pills (two lines each), the finding track, our
-// agent's lane, the gap, the external lane, the strip of other findings, the axis line and its
-// labels. The design's, tightened from its 294 px to 260.
-const SC_Y = { pill: 4, pillH: 38, event: 62, aTop: 80, aBot: 116, bTop: 168, bBot: 204,
-               otherTop: 216, otherBot: 226, axis: 234, label: 252, H: 260 };
-const SC_GUTTER = 118;  // the lane names' column, left of the plot
-const SC_RIGHT = 8;     // between the plot and the panel's edge
-const SC_BAR = { pad: 8, h: 20, half: 9 };  // a bar's inset in its lane, its height, and a split bar's
-const PILL_GAP = 6;     // between two pills
-const SC_FONT = { id: '500 12px "Geist Mono", ui-monospace, monospace', status: '400 12px "Geist", system-ui, sans-serif',
-                  chip: '500 11px "Geist Mono", ui-monospace, monospace' };
-const textWidth = (() => {
-  const ctx = document.createElement("canvas").getContext("2d");
-  return (text, font) => { ctx.font = font; return ctx.measureText(text).width; };
-})();
-const r1 = v => Math.round(v * 10) / 10;
-// setAttr for several attributes at once, numbers to 0.1 px.
-function put(el, a) {
-  for (const k in a) setAttr(el, k, typeof a[k] === "number" ? String(r1(a[k])) : a[k]);
-  return el;
-}
-const show = (el, on) => setAttr(el, "visibility", on ? "visible" : "hidden");
-const fidOf = el => (el && el.closest ? el.closest("[data-fid]")?.getAttribute("data-fid") ?? null : null);
+// redesign.html` (issue 13), drawn by the shared timeline (see "Timeline" below, SECURITY_TIMELINE).
+// A pill per critical finding, two lines (its CVE id, and our agent's label word for word under it,
+// in the colour the state names, r.tone), a diamond for it on the finding track, our agent's lane,
+// a gap for the call down and the reply up, the patch agent's lane, a tick per other finding, and
+// the axis. Our bar is solid accent, with the wall's blinking cap while open; the part where our
+// agent waited on the patch agent is hatched, and under it the external bar, with an accent arrow
+// down at the call, a lavender one up at the reply and a soft band between them. The patch's times
+// come with the decision (spec decision 24), so all of that appears when our agent answers, not
+// while the patch runs. An external run takes the track of the run that called it (the state's).
 
 function createSecurityBody(row) {
   const body = document.createElement("div");
@@ -1149,28 +1032,11 @@ function createSecurityBody(row) {
         <div class="list-view sc-view" aria-live="polite"><div class="sc-rows"></div></div>
       </div>
     </div>
-    <div class="sc-timeline">
-      <div class="sc-head">
-        <span class="sc-title">Findings and agent runs</span>
-        <span class="sc-legend" aria-hidden="true">
-          <span class="sc-key"><svg width="18" height="10" viewBox="0 0 18 10"><rect width="18" height="10" rx="2"
-            class="sc-key-run"></rect></svg>Working</span>
-          <span class="sc-key"><svg width="18" height="10" viewBox="0 0 18 10"><defs><pattern id="sc-key-hatch" width="5"
-            height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5"
-            class="sc-hatch-ground"></rect><line x1="0" y1="0" x2="0" y2="5" class="sc-hatch-line"></line></pattern></defs><rect
-            x=".5" y=".5" width="17" height="9" rx="2" class="sc-key-wait" fill="url(#sc-key-hatch)"></rect></svg>Waiting on patch agent</span>
-        </span>
-      </div>
-      <div class="sc-chart" role="group" aria-label="${"Findings over the last 2 minutes, with the runs of the security "
-        + "agent on the critical ones and of the external patch agent it calls"}"></div>
-    </div>`;
+    ${timelineHTML(SECURITY_TIMELINE)}`;
   row.querySelector(".row-main").appendChild(body);
   const q = sel => body.querySelector(sel);
-  const chart = q(".sc-chart");
-  chart._draw = () => drawSecurityTimeline(chart);
-  ro.observe(chart);
   row._sc = {
-    body, chart, rows: q(".sc-rows"), scanned: q(".list-count"),
+    body, chart: timelineHost(q(".tl-chart"), SECURITY_TIMELINE), rows: q(".sc-rows"), scanned: q(".list-count"),
     laptop: q(".sc-laptop"), packet: q(".sc-packet"), seen: null,  // the ids on the previous snapshot; null before the first
   };
   const detail = row.querySelector(".detail");
@@ -1214,91 +1080,16 @@ function updateSecurityRow(row, svc) {
   }
 
   sc.chart._svc = svc;
-  drawSecurityTimeline(sc.chart);
+  drawTimeline(sc.chart);
 }
 
-// The timeline's <svg>, made on its first draw and kept: the defs (the clip to the plot, the hatch),
-// the plot's ground, the gutter, then the layers kept by key, the ticks and the findings clipped to
-// the plot and the pills over them. The pointer and the focus say which finding is hot.
-function securityChart(host) {
-  if (host._p) return host._p;
-  const svg = s("svg", { class: "sc-svg" }, host);
-  const defs = s("defs", {}, svg);
-  const clip = s("rect", {}, s("clipPath", { id: "sc-clip" }, defs));
+// The hatch's pattern, in the timeline's <defs>: our bar's part where our agent waited on the patch
+// agent.
+function hatchPattern(defs) {
   const hatch = s("pattern", { id: "sc-hatch", width: 5, height: 5, patternUnits: "userSpaceOnUse",
                                patternTransform: "rotate(45)" }, defs);
-  s("rect", { width: 5, height: 5, class: "sc-hatch-ground" }, hatch);
-  s("line", { x1: 0, y1: 0, x2: 0, y2: 5, class: "sc-hatch-line" }, hatch);
-  const ground = s("g", {}, svg);
-  const p = {
-    svg, clip,
-    lanes: [s("rect", { class: "sc-lane", rx: 6 }, ground), s("rect", { class: "sc-lane", rx: 6 }, ground)],
-    track: s("line", { class: "sc-track" }, ground),
-    grid: [1, 2, 3].map(() => s("line", { class: "sc-grid" }, ground)),
-    axis: s("line", { class: "sc-track" }, ground),
-    labels: [0, 1, 2, 3, 4].map(i => s("text", { class: i === 4 ? "sc-ax now" : i % 2 ? "sc-ax minor" : "sc-ax",
-                                                 "text-anchor": i === 0 ? "start" : i === 4 ? "end" : "middle" }, ground)),
-  };
-  // The gutter: fixed text, never inside the plot.
-  const Y = SC_Y, aMid = (Y.aTop + Y.aBot) / 2, bMid = (Y.bTop + Y.bBot) / 2, gap = (Y.aBot + Y.bTop) / 2;
-  const gutter = s("g", { class: "sc-gutter" }, svg);
-  s("text", { class: "sc-gl", x: 0, y: Y.event + 4 }, gutter).textContent = "Findings";
-  s("rect", { class: "sc-sq ours", x: 0, y: aMid - 13, width: 9, height: 9, rx: 2 }, gutter);
-  p.nameA = s("text", { class: "sc-gn", x: 15, y: aMid - 4 }, gutter);
-  p.chip = s("g", { class: "sc-chip" }, gutter);
-  p.chipBox = s("rect", { class: "sc-chip-box", x: 15, y: aMid + 1, height: 16, rx: 8 }, p.chip);
-  p.chipDot = s("circle", { class: "sc-chip-dot", cx: 24, cy: aMid + 9, r: 3 }, p.chip);
-  p.chipText = s("text", { class: "sc-chip-text", y: aMid + 13 }, p.chip);
-  s("text", { class: "sc-gs", x: 0, y: gap + 4 }, gutter).textContent = "↓ call · ↑ reply";
-  s("rect", { class: "sc-sq ext", x: 0.5, y: bMid - 12.5, width: 8, height: 8, rx: 2 }, gutter);
-  p.nameB = s("text", { class: "sc-gn", x: 15, y: bMid - 4 }, gutter);
-  p.detailB = s("text", { class: "sc-gs", x: 15, y: bMid + 12 }, gutter);
-  s("text", { class: "sc-gs", x: 0, y: Y.otherBot - 1 }, gutter).textContent = "Other findings";
-  p.ticks = s("g", { "clip-path": "url(#sc-clip)" }, svg);
-  p.findings = s("g", { "clip-path": "url(#sc-clip)" }, svg);
-  p.pills = s("g", {}, svg);
-  // Which finding is hot: the one under the pointer, else the one whose pill has the focus. The
-  // listeners are on the host: Chrome makes an SVG element with focus listeners a tab stop.
-  p.pointer = p.focus = null;
-  host.addEventListener("pointerover", e => { p.pointer = fidOf(e.target); applyHot(p); });
-  host.addEventListener("pointerleave", () => { p.pointer = null; applyHot(p); });
-  host.addEventListener("focusin", e => { p.focus = fidOf(e.target); applyHot(p); });
-  host.addEventListener("focusout", () => { p.focus = null; applyHot(p); });
-  host._p = p;
-  return p;
-}
-
-// While one finding is hot, every other finding's marks dim (CSS).
-function applyHot(p) {
-  const hot = p.pointer ?? p.focus;
-  const marks = [...p.findings.children, ...p.pills.children];
-  const live = hot != null && marks.some(n => n.getAttribute("data-fid") === hot);
-  setClass(p.svg, live ? "sc-svg has-hot" : "sc-svg");
-  for (const n of marks) n.classList.toggle("hot", live && n.getAttribute("data-fid") === hot);
-}
-
-// A finding as the timeline draws it, from the snapshot: its critical mark (svc.marks), our agent's
-// run and the patch agent's (svc.runs, by findingId, the lanes top to bottom in svc.lanes), and its
-// list row, if it is among the newest, for a tooltip without a run. In the order they happened.
-function securityItems(svc) {
-  const external = (svc.lanes || [])[1]?.key;
-  const listed = new Map(((svc.findings || {}).newest || []).map(f => [f.id, f]));
-  const items = new Map();
-  const item = id => {
-    if (!items.has(id)) items.set(id, { id, mark: null, ours: null, ext: null, listed: listed.get(id) });
-    return items.get(id);
-  };
-  for (const m of svc.marks || []) if (m.critical) item(m.id).mark = m;
-  for (const r of svc.runs || []) item(r.findingId)[r.lane === external ? "ext" : "ours"] = r;
-  const at = it => (it.mark ? it.mark.t : (it.ours || it.ext).start);
-  return [...items.values()].sort((a, b) => at(a) - at(b) || (a.id < b.id ? -1 : 1));
-}
-
-// A bar's top and height in a lane whose bars start at `top`: the full height, or, split, the top
-// or the bottom half on its track (r.split and r.track, issue 13).
-function barY(top, r) {
-  if (!r || !r.split) return [top, SC_BAR.h];
-  return [r.track ? top + SC_BAR.h - SC_BAR.half : top, SC_BAR.half];
+  s("rect", { width: 5, height: 5, class: "tl-hatch-ground" }, hatch);
+  s("line", { x1: 0, y1: 0, x2: 0, y2: 5, class: "tl-hatch-line" }, hatch);
 }
 
 // A finding's one tooltip, as HTML for #tip and as text for its diamond's aria-label: the CVE in its
@@ -1306,7 +1097,7 @@ function barY(top, r) {
 // (r.outcomeText), how long it waited on the patch agent and its reason; after a patch call, how
 // long the patch agent took, when, and its reply, which carries the commit.
 function findingTip(it) {
-  const r = it.ours, e = it.ext, listed = it.listed || {};
+  const [r, e] = it.runs, listed = it.listed || {};
   const cve = r?.cveId || it.mark?.cveId || listed.cveId || it.id;
   const repo = r?.repository || listed.repository, score = r?.cvssScore ?? listed.cvssScore;
   const parts = [["strong", repo ? `${cve} in ${repo}` : cve],
@@ -1322,22 +1113,238 @@ function findingTip(it) {
     parts.push(["em", `The patch agent answered in ${e.durationText || dur(e.duration || 0)}${when}.`]);
     if (e.reply) parts.push(["reason", clip(String(e.reply), 240)]);
   }
+  return tipWords(parts);
+}
+
+// A finding's group: its marks back to front, the arrows' hit strips, then its diamond.
+function createFinding() {
+  const g = s("g", { class: "tl-f" });
+  const part = (tag, cls) => s(tag, { class: cls }, g);
+  g._p = {
+    band: part("rect", "tl-band"), link: part("line", "tl-link"), ext: part("rect", "tl-ext"),
+    run: part("rect", "tl-run"), hatch: part("rect", "tl-hatch"), after: part("rect", "tl-run"),
+    cap: part("rect", "tl-cap"), call: part("path", "tl-call"), reply: part("path", "tl-reply"),
+    callHit: part("rect", "tl-hit call"), replyHit: part("rect", "tl-hit reply"), ...createMark(g),
+  };
+  g._p.hatch.setAttribute("fill", "url(#sc-hatch)");
+  return g;
+}
+
+// Our bar, hatched between waitFrom and waitTo; the external bar on its caller's track (the state
+// gave it our run's), the band over the gap, the call down at its start and the reply up at its
+// end, from our bar's bottom to its top (an arrow on the plot's edge is a call or a reply before
+// the window, and is left out).
+function updateFinding(g, it, X) {
+  const P = g._p, Y = TL_Y, [r, e] = it.runs;
+  setAttr(g, "data-fid", it.id);
+  setAttr(g, "data-tip", it.tip.html);
+  const mx = updateMark(P, it, X);
+  const ours = drawBar(P, r, Y.aTop, X);
+  updateLink(P, mx, r, ours.x0, ours.y);
+  const ext = drawBar({ run: P.ext }, e, Y.bTop, X), top = ours.y + ours.h;
+  segment(P.band, ext.x0, ext.x1, top, ext.y - top);
+  arrow(P.call, P.callHit, !!(e && e.start > 0), ext.x0, top, ext.y);
+  arrow(P.reply, P.replyHit, !!(e && e.end < AXIS), ext.x1, ext.y, top);
+}
+
+// ---------- Timeline ----------
+// The two rows' "… and agent runs" (checkout's and the security row's, issue 13 of each): one SVG
+// timeline of the last 2 minutes that each row configures (TICKET_TIMELINE, SECURITY_TIMELINE). It
+// is drawn on every snapshot, its positions in px from the plot's width the ResizeObserver
+// measures, and its elements updated in place, kept by the id of their ticket or finding, so the
+// focus survives the snapshots and the pills can glide. A gutter on the left holds the band's
+// words, the lane names and their chips, so no text sits in the plot. Top to bottom: a pill per
+// important item (a P1 ticket, a critical finding), two lines (its id, and the label of the run
+// the row names, word for word, in the colour of the state's r.tone), a diamond for it on the event
+// track, the first lane, a gap for the handoff, the second lane, a tick per other item, and the
+// axis. A run that overlaps another in its lane is half height on its track for its whole length
+// (r.track, r.split: the state's). Hovering any part of an item, or focusing its diamond, shows its
+// one tooltip and dims every other item. The diamond is its one tab stop, so an item whose pill has
+// dropped can still be reached. Under prefers-reduced-motion nothing moves (CSS).
+// A row's config says: its title, the chart's label and the legend at the right of the title line,
+// if any; the gutter's words for the event track, the gap and the strip of other items; its two
+// lanes, top to bottom, each with its square, ours (a Streaming Agent, accent) or ext (an external
+// agent, lavender), and whether it has a chip, else the lane's detail under its name; the id its
+// <defs> are named by, and any more defs (the hatch); how an item is built from the snapshot (which
+// marks are important, which run belongs to which item, the list for a tooltip without a run), its
+// tooltip, what its pill says; and how an item's group is made and drawn (the bars and the handoff).
+const TICKET_TIMELINE = {
+  id: "tk", title: "Tickets and agent runs", legend: "",
+  label: "Tickets over the last 2 minutes, with the runs of the two agents P1 tickets start",
+  gutter: { event: "P1 tickets", gap: "↓ High verdict", other: "Other tickets" },
+  lanes: [{ square: "ours", chip: true }, { square: "ours", chip: true }],  // both Streaming Agents
+  major: m => m.priority === "P1", idOf: r => r.ticketId, listed: svc => (svc.tickets || {}).newest,
+  tip: ticketTip,
+  pill: it => ({ head: it.id, run: it.runs[1] || it.runs[0] }),  // the latest run: the responder's, if it took over
+  createItem: createTicket, updateItem: updateTicket,
+};
+const SECURITY_TIMELINE = {
+  id: "sc", title: "Findings and agent runs",
+  label: "Findings over the last 2 minutes, with the runs of the security agent on the critical ones and of the "
+    + "external patch agent it calls",
+  legend: `
+        <span class="tl-legend" aria-hidden="true">
+          <span class="tl-key"><svg width="18" height="10" viewBox="0 0 18 10"><rect width="18" height="10" rx="2"
+            class="tl-key-run"></rect></svg>Working</span>
+          <span class="tl-key"><svg width="18" height="10" viewBox="0 0 18 10"><defs><pattern id="sc-key-hatch" width="5"
+            height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5"
+            class="tl-hatch-ground"></rect><line x1="0" y1="0" x2="0" y2="5" class="tl-hatch-line"></line></pattern></defs><rect
+            x=".5" y=".5" width="17" height="9" rx="2" class="tl-key-wait" fill="url(#sc-key-hatch)"></rect></svg>Waiting on patch agent</span>
+        </span>`,
+  gutter: { event: "Findings", gap: "↓ call · ↑ reply", other: "Other findings" },
+  lanes: [{ square: "ours", chip: true }, { square: "ext", chip: false }],
+  defs: hatchPattern,
+  major: m => m.critical, idOf: r => r.findingId, listed: svc => (svc.findings || {}).newest,
+  tip: findingTip,
+  pill: it => ({ head: it.mark.cveId || it.id, run: it.runs[0] }),  // our agent's run
+  createItem: createFinding, updateItem: updateFinding,
+};
+
+// The timeline's bands, top to bottom, in px: the pills (two lines each), the event track, the
+// first lane, the gap, the second lane, the strip of other items, the axis line and its labels.
+// The security row's design, tightened from its 294 px to 260.
+const TL_Y = { pill: 4, pillH: 38, event: 62, aTop: 80, aBot: 116, bTop: 168, bBot: 204,
+               otherTop: 216, otherBot: 226, axis: 234, label: 252, H: 260 };
+const TL_GUTTER = 118;  // the lane names' column, left of the plot
+const TL_RIGHT = 8;     // between the plot and the panel's edge
+const TL_BAR = { pad: 8, h: 20, half: 9 };  // a bar's inset in its lane, its height, and a split bar's
+const PILL_GAP = 6;     // between two pills
+const TL_FONT = { id: '500 12px "Geist Mono", ui-monospace, monospace', status: '400 12px "Geist", system-ui, sans-serif',
+                  chip: '500 11px "Geist Mono", ui-monospace, monospace' };
+const textWidth = (() => {
+  const ctx = document.createElement("canvas").getContext("2d");
+  return (text, font) => { ctx.font = font; return ctx.measureText(text).width; };
+})();
+const r1 = v => Math.round(v * 10) / 10;
+// setAttr for several attributes at once, numbers to 0.1 px.
+function put(el, a) {
+  for (const k in a) setAttr(el, k, typeof a[k] === "number" ? String(r1(a[k])) : a[k]);
+  return el;
+}
+const show = (el, on) => setAttr(el, "visibility", on ? "visible" : "hidden");
+// The id of the item a node belongs to: its group's and its pill's data-fid (the security row's
+// "finding id", kept as it was; on checkout's timeline it holds a ticket id).
+const itemOf = el => (el && el.closest ? el.closest("[data-fid]")?.getAttribute("data-fid") ?? null : null);
+
+// The timeline's title line and its chart's host, which the SVG is drawn into.
+function timelineHTML(cfg) {
+  return `<div class="tl-timeline">
+      <div class="tl-head">
+        <span class="tl-title">${cfg.title}</span>${cfg.legend}
+      </div>
+      <div class="tl-chart" role="group" aria-label="${cfg.label}"></div>
+    </div>`;
+}
+
+// The chart's host, set up to draw with cfg and redraw when its width changes.
+function timelineHost(host, cfg) {
+  host._cfg = cfg;
+  host._draw = () => drawTimeline(host);
+  ro.observe(host);
+  return host;
+}
+
+// The timeline's <svg>, made on its first draw and kept: the defs (the clip to the plot, the row's
+// own), the plot's ground, the gutter, then the layers kept by key, the ticks and the items clipped
+// to the plot and the pills over them. The pointer and the focus say which item is hot.
+function timelineChart(host, cfg) {
+  if (host._p) return host._p;
+  const svg = s("svg", { class: "tl-svg" }, host);
+  const defs = s("defs", {}, svg);
+  const clip = s("rect", {}, s("clipPath", { id: `${cfg.id}-clip` }, defs));
+  if (cfg.defs) cfg.defs(defs);
+  const ground = s("g", {}, svg);
+  const p = {
+    svg, clip,
+    lanes: [s("rect", { class: "tl-lane", rx: 6 }, ground), s("rect", { class: "tl-lane", rx: 6 }, ground)],
+    track: s("line", { class: "tl-track" }, ground),
+    grid: [1, 2, 3].map(() => s("line", { class: "tl-grid" }, ground)),
+    axis: s("line", { class: "tl-track" }, ground),
+    labels: [0, 1, 2, 3, 4].map(i => s("text", { class: i === 4 ? "tl-ax now" : i % 2 ? "tl-ax minor" : "tl-ax",
+                                                 "text-anchor": i === 0 ? "start" : i === 4 ? "end" : "middle" }, ground)),
+    names: [], chips: [], details: [],
+  };
+  // The gutter: fixed text, never inside the plot. Each lane's square and name, and under the name
+  // its chip or its detail; the gap's words between the lanes.
+  const Y = TL_Y, mids = [(Y.aTop + Y.aBot) / 2, (Y.bTop + Y.bBot) / 2], gap = (Y.aBot + Y.bTop) / 2;
+  const gutter = s("g", { class: "tl-gutter" }, svg);
+  s("text", { class: "tl-gl", x: 0, y: Y.event + 4 }, gutter).textContent = cfg.gutter.event;
+  cfg.lanes.forEach((lane, k) => {
+    const mid = mids[k];
+    if (k) s("text", { class: "tl-gs", x: 0, y: gap + 4 }, gutter).textContent = cfg.gutter.gap;
+    if (lane.square === "ext") s("rect", { class: "tl-sq ext", x: 0.5, y: mid - 12.5, width: 8, height: 8, rx: 2 }, gutter);
+    else s("rect", { class: "tl-sq ours", x: 0, y: mid - 13, width: 9, height: 9, rx: 2 }, gutter);
+    p.names[k] = s("text", { class: "tl-gn", x: 15, y: mid - 4 }, gutter);
+    if (!lane.chip) {
+      p.details[k] = s("text", { class: "tl-gs", x: 15, y: mid + 12 }, gutter);
+      return;
+    }
+    const chip = s("g", { class: "tl-chip" }, gutter);
+    p.chips[k] = { g: chip, box: s("rect", { class: "tl-chip-box", x: 15, y: mid + 1, height: 16, rx: 8 }, chip),
+                   dot: s("circle", { class: "tl-chip-dot", cx: 24, cy: mid + 9, r: 3 }, chip),
+                   text: s("text", { class: "tl-chip-text", y: mid + 13 }, chip) };
+  });
+  s("text", { class: "tl-gs", x: 0, y: Y.otherBot - 1 }, gutter).textContent = cfg.gutter.other;
+  p.ticks = s("g", { "clip-path": `url(#${cfg.id}-clip)` }, svg);
+  p.items = s("g", { "clip-path": `url(#${cfg.id}-clip)` }, svg);
+  p.pills = s("g", {}, svg);
+  // Which item is hot: the one under the pointer, else the one whose diamond has the focus. The
+  // listeners are on the host: Chrome makes an SVG element with focus listeners a tab stop.
+  p.pointer = p.focus = null;
+  host.addEventListener("pointerover", e => { p.pointer = itemOf(e.target); applyHot(p); });
+  host.addEventListener("pointerleave", () => { p.pointer = null; applyHot(p); });
+  host.addEventListener("focusin", e => { p.focus = itemOf(e.target); applyHot(p); });
+  host.addEventListener("focusout", () => { p.focus = null; applyHot(p); });
+  host._p = p;
+  return p;
+}
+
+// While one item is hot, every other item's marks dim (CSS).
+function applyHot(p) {
+  const hot = p.pointer ?? p.focus;
+  const marks = [...p.items.children, ...p.pills.children];
+  const live = hot != null && marks.some(n => n.getAttribute("data-fid") === hot);
+  setClass(p.svg, live ? "tl-svg has-hot" : "tl-svg");
+  for (const n of marks) n.classList.toggle("hot", live && n.getAttribute("data-fid") === hot);
+}
+
+// The items as the timeline draws them, from the snapshot: each important mark (svc.marks), the
+// runs in the two lanes (svc.runs, by the item they belong to; the lanes top to bottom in
+// svc.lanes), and its list row, if it is among the newest, for a tooltip without a run. In the
+// order they happened.
+function timelineItems(svc, cfg) {
+  const second = (svc.lanes || [])[1]?.key;
+  const listed = new Map((cfg.listed(svc) || []).map(x => [x.id, x]));
+  const items = new Map();
+  const item = id => {
+    if (!items.has(id)) items.set(id, { id, mark: null, runs: [null, null], listed: listed.get(id) });
+    return items.get(id);
+  };
+  for (const m of svc.marks || []) if (cfg.major(m)) item(m.id).mark = m;
+  for (const r of svc.runs || []) item(cfg.idOf(r)).runs[r.lane === second ? 1 : 0] = r;
+  const at = it => (it.mark ? it.mark.t : (it.runs[0] || it.runs[1]).start);
+  return [...items.values()].sort((a, b) => at(a) - at(b) || (a.id < b.id ? -1 : 1));
+}
+
+// A tooltip's parts ([tag, text], tag "strong", "em", "reason" or "" for a plain line) as HTML for
+// #tip and as text for a diamond's aria-label.
+function tipWords(parts) {
   const html = parts.map(([tag, text]) => tag === "strong" ? `<strong>${esc(text)}</strong>`
     : tag === "em" ? `<em>${esc(text)}</em>` : tag === "reason" ? `<span class="reason">${esc(text)}</span>` : esc(text));
   const text = parts.map(([, t]) => t.replace(/ · /g, ", ")).map(t => (/[.!?…]$/.test(t) ? t : `${t}.`));
   return { html: html.join(""), text: text.join(" ") };
 }
 
-function drawSecurityTimeline(host) {
-  const svc = host._svc;
+function drawTimeline(host) {
+  const svc = host._svc, cfg = host._cfg;
   if (!svc) return;
-  const p = securityChart(host), Y = SC_Y;
-  const W = hostWidth(host), pl = SC_GUTTER, pr = Math.max(pl + 40, W - SC_RIGHT), pw = pr - pl;
+  const p = timelineChart(host, cfg), Y = TL_Y;
+  const W = hostWidth(host), pl = TL_GUTTER, pr = Math.max(pl + 40, W - TL_RIGHT), pw = pr - pl;
   const X = t => pl + (Math.max(0, Math.min(t, AXIS)) / AXIS) * pw;
   put(p.svg, { width: W, height: Y.H, viewBox: `0 0 ${W} ${Y.H}` });
   put(p.clip, { x: pl, y: 0, width: pw, height: Y.H });
 
-  // The plot's ground: the two lanes, the finding track, the dashed grid, the axis and its labels.
+  // The plot's ground: the two lanes, the event track, the dashed grid, the axis and its labels.
   put(p.lanes[0], { x: pl, y: Y.aTop, width: pw, height: Y.aBot - Y.aTop });
   put(p.lanes[1], { x: pl, y: Y.bTop, width: pw, height: Y.bBot - Y.bTop });
   put(p.track, { x1: pl, x2: pr, y1: Y.event, y2: Y.event });
@@ -1345,50 +1352,73 @@ function drawSecurityTimeline(host) {
   put(p.axis, { x1: pl, x2: pr, y1: Y.axis, y2: Y.axis });
   p.labels.forEach((n, i) => { put(n, { x: X(AXIS * i / 4), y: Y.label }); setText(n, axisLabel(i)); });
 
-  // The gutter's names, and our agent's chip under its name, as the snapshot says them (svc.lanes).
-  const [ours = {}, external = {}] = svc.lanes || [];
-  setText(p.nameA, ours.name || "");
-  setText(p.nameB, external.name || "");
-  setText(p.detailB, external.detail || "");
-  const state = ours.state || "", working = !!ours.working;
-  setClass(p.chip, working ? "sc-chip working" : "sc-chip");
-  put(p.chipBox, { width: Math.ceil(textWidth(state, SC_FONT.chip)) + (working ? 24 : 14) });
-  show(p.chipDot, working);
-  put(p.chipText, { x: working ? 32 : 22 });
-  setText(p.chipText, state);
+  // The gutter's names, each lane's detail or chip under it, as the snapshot says them (svc.lanes).
+  const lanes = svc.lanes || [];
+  cfg.lanes.forEach((_, k) => {
+    const lane = lanes[k] || {}, chip = p.chips[k];
+    setText(p.names[k], lane.name || "");
+    if (p.details[k]) setText(p.details[k], lane.detail || "");
+    if (!chip) return;
+    const state = lane.state || "", working = !!lane.working;
+    setClass(chip.g, working ? "tl-chip working" : "tl-chip");
+    put(chip.box, { width: Math.ceil(textWidth(state, TL_FONT.chip)) + (working ? 24 : 14) });
+    show(chip.dot, working);
+    put(chip.text, { x: working ? 32 : 22 });
+    setText(chip.text, state);
+  });
 
-  // A tick per other finding, in the strip under the external lane.
-  sync(p.ticks, (svc.marks || []).filter(m => !m.critical), m => m.id, () => s("line", { class: "sc-tick" }), (n, m) => {
+  // A tick per other item, in the strip under the second lane.
+  sync(p.ticks, (svc.marks || []).filter(m => !cfg.major(m)), m => m.id, () => s("line", { class: "tl-tick" }), (n, m) => {
     const x = X(m.t);
     put(n, { x1: x, x2: x, y1: Y.otherTop, y2: Y.otherBot });
   });
 
-  // A group per finding, by id, with every mark of it in the plot; then a pill per critical
-  // finding in the window that fits, the newest kept.
-  const items = securityItems(svc);
-  for (const it of items) it.tip = findingTip(it);
-  sync(p.findings, items, it => it.id, createFinding, (g, it) => updateFinding(g, it, X));
-  sync(p.pills, placePills(items.filter(it => it.mark), X, pl, pr), q => q.it.id, createPill, updatePill);
+  // A group per item, by id, with every mark of it in the plot; then a pill per important item in
+  // the window that fits, the newest kept.
+  const items = timelineItems(svc, cfg);
+  for (const it of items) it.tip = cfg.tip(it, lanes);
+  sync(p.items, items, it => it.id, cfg.createItem, (g, it) => cfg.updateItem(g, it, X));
+  sync(p.pills, placePills(items.filter(it => it.mark), cfg, X, pl, pr), q => q.it.id, createPill, updatePill);
   applyHot(p);
 }
 
-// A finding's group: its marks back to front, the arrows' hit strips, then its diamond, the
-// finding's one tab stop, with its focus ring and a hit area round it.
-function createFinding() {
-  const g = s("g", { class: "sc-f" });
-  const part = (tag, cls, parent = g) => s(tag, { class: cls }, parent);
-  const mark = s("g", { class: "sc-dmark", role: "img" }, g);
-  g._p = {
-    band: part("rect", "sc-band"), link: part("line", "sc-link"), ext: part("rect", "sc-ext"),
-    run: part("rect", "sc-run"), hatch: part("rect", "sc-hatch"), after: part("rect", "sc-run"),
-    cap: part("rect", "sc-cap"), call: part("path", "sc-call"), reply: part("path", "sc-reply"),
-    callHit: part("rect", "sc-hit call"), replyHit: part("rect", "sc-hit reply"),
-    mark, markHit: part("rect", "sc-hit dia", mark), ring: part("path", "sc-dring", mark),
-    diamond: part("path", "sc-diamond", mark),
-  };
-  g.appendChild(mark);  // last, over the arrows' strips
-  g._p.hatch.setAttribute("fill", "url(#sc-hatch)");
-  return g;
+// An item's diamond on the event track, made last in its group, over the arrows' strips: the item's
+// one tab stop, with its focus ring and a hit area round it.
+function createMark(g) {
+  const mark = s("g", { class: "tl-dmark", role: "img" }, g);
+  return { mark, markHit: s("rect", { class: "tl-hit dia" }, mark), ring: s("path", { class: "tl-dring" }, mark),
+           diamond: s("path", { class: "tl-diamond" }, mark) };
+}
+
+// The diamond, saying what the item's tooltip says, at its mark's time; none, and no tab stop, for
+// an item whose mark has left the window. Returns its x, or null.
+function updateMark(P, it, X) {
+  const mx = it.mark ? X(it.mark.t) : null;
+  show(P.mark, mx != null);
+  if (mx != null) {
+    setAttr(P.mark, "tabindex", "0");
+    setAttr(P.mark, "data-tip", it.tip.html);
+    setAttr(P.mark, "aria-label", it.tip.text);
+    put(P.diamond, { d: diamond(mx, TL_Y.event, 5) });
+    put(P.ring, { d: diamond(mx, TL_Y.event, 10) });
+    put(P.markHit, { x: mx - 8, y: TL_Y.event - 8, width: 16, height: 16 });
+  } else if (P.mark.hasAttribute("tabindex")) {
+    P.mark.removeAttribute("tabindex");
+  }
+  return mx;
+}
+
+// The dotted link from the diamond (at mx) down to the start of the item's first run, at (x0, y).
+function updateLink(P, mx, r, x0, y) {
+  show(P.link, !!(r && mx != null));
+  if (r && mx != null) put(P.link, { x1: mx, y1: TL_Y.event + 5, x2: x0, y2: y });
+}
+
+// A bar's top and height in a lane whose bars start at `top`: the full height, or, split, the top
+// or the bottom half on its track (r.split and r.track, issue 13).
+function barY(top, r) {
+  if (!r || !r.split) return [top, TL_BAR.h];
+  return [r.track ? top + TL_BAR.h - TL_BAR.half : top, TL_BAR.half];
 }
 
 // A bar from x0 to x1, inset all round by `inset`, or hidden when that leaves it no width.
@@ -1398,68 +1428,49 @@ function segment(el, x0, x1, y, h, inset = 0) {
   if (width > 0.5) put(el, { x: x0 + inset, y: y + inset, width, height: h - 2 * inset, rx: 2 });
 }
 
-function updateFinding(g, it, X) {
-  const P = g._p, Y = SC_Y, r = it.ours, e = it.ext;
-  setAttr(g, "data-fid", it.id);
-  setAttr(g, "data-tip", it.tip.html);
-
-  // The diamond on the finding track: the finding's tab stop, saying what its tooltip says.
-  const mx = it.mark ? X(it.mark.t) : null;
-  show(P.mark, mx != null);
-  if (mx != null) {
-    setAttr(P.mark, "tabindex", "0");
-    setAttr(P.mark, "data-tip", it.tip.html);
-    setAttr(P.mark, "aria-label", it.tip.text);
-    put(P.diamond, { d: diamond(mx, Y.event, 5) });
-    put(P.ring, { d: diamond(mx, Y.event, 10) });
-    put(P.markHit, { x: mx - 8, y: Y.event - 8, width: 16, height: 16 });
-  } else if (P.mark.hasAttribute("tabindex")) {
-    P.mark.removeAttribute("tabindex");
-  }
-
-  // Our bar: solid, hatched between waitFrom and waitTo, the blinking cap at its open end.
-  const [oy, oh] = barY(Y.aTop + SC_BAR.pad, r);
+// Run r's bar in the lane whose top is laneTop, in its parts P: solid (P.run) from its start to its
+// end, at least 2 px; with a hatch (P.hatch and P.after, the security row's our bar), solid, then
+// hatched between r.waitFrom and r.waitTo, then solid again; and, with a cap (P.cap), the blinking
+// cap at its end while it is open. Returns where the bar is: its ends, its top and its height.
+function drawBar(P, r, laneTop, X) {
+  const [y, h] = barY(laneTop + TL_BAR.pad, r);
   const x0 = r ? X(r.start) : 0, x1 = r ? Math.max(X(r.end), x0 + 2) : 0;
-  const waited = r && r.waitFrom != null && r.waitTo != null && r.waitTo > r.waitFrom;
-  const w0 = waited ? X(r.waitFrom) : x1, w1 = waited ? Math.max(X(r.waitTo), w0 + 1) : x1;
-  segment(P.run, x0, r ? w0 : 0, oy, oh);
-  segment(P.hatch, w0, waited ? w1 : w0, oy, oh, 0.5);
-  segment(P.after, w1, waited ? x1 : w1, oy, oh);
-  show(P.cap, !!(r && r.open));
-  if (r && r.open) put(P.cap, { x: x1 - 3, y: oy, width: 3, height: oh });
-  show(P.link, !!(r && mx != null));
-  if (r && mx != null) put(P.link, { x1: mx, y1: Y.event + 5, x2: x0, y2: oy });
+  if (P.hatch) {
+    const waited = r && r.waitFrom != null && r.waitTo != null && r.waitTo > r.waitFrom;
+    const w0 = waited ? X(r.waitFrom) : x1, w1 = waited ? Math.max(X(r.waitTo), w0 + 1) : x1;
+    segment(P.run, x0, r ? w0 : 0, y, h);
+    segment(P.hatch, w0, waited ? w1 : w0, y, h, 0.5);
+    segment(P.after, w1, waited ? x1 : w1, y, h);
+  } else {
+    segment(P.run, x0, r ? x1 : 0, y, h);
+  }
+  if (P.cap) {
+    show(P.cap, !!(r && r.open));
+    if (r && r.open) put(P.cap, { x: x1 - 3, y, width: 3, height: h });
+  }
+  return { x0, x1, y, h };
+}
 
-  // The external bar, the band over the gap, the call down at its start and the reply up at its
-  // end, from our bar's bottom to its top (an arrow on the plot's edge is a call or a reply before
-  // the window, and is left out).
-  const [ey, eh] = barY(Y.bTop + SC_BAR.pad, e);  // the state gave it our run's track
-  const ex0 = e ? X(e.start) : 0, ex1 = e ? Math.max(X(e.end), ex0 + 2) : 0, top = oy + oh;
-  segment(P.ext, ex0, ex1, ey, eh);
-  segment(P.band, ex0, ex1, top, ey - top);
-  const call = !!(e && e.start > 0), reply = !!(e && e.end < AXIS);
-  show(P.call, call);
-  show(P.callHit, call);
-  if (call) {
-    put(P.call, { d: `M ${r1(ex0)} ${top} V ${ey - 6} M ${r1(ex0 - 4.5)} ${ey - 7} L ${r1(ex0)} ${ey} L ${r1(ex0 + 4.5)} ${ey - 7} Z` });
-    put(P.callHit, { x: ex0 - 6, y: top, width: 12, height: ey - top });
-  }
-  show(P.reply, reply);
-  show(P.replyHit, reply);
-  if (reply) {
-    put(P.reply, { d: `M ${r1(ex1)} ${ey} V ${top + 6} M ${r1(ex1 - 4.5)} ${top + 7} L ${r1(ex1)} ${top} L ${r1(ex1 + 4.5)} ${top + 7} Z` });
-    put(P.replyHit, { x: ex1 - 6, y: top, width: 12, height: ey - top });
-  }
+// An arrow at x from y `from` to y `to`, its head at `to`, one path, line and head, and its 12 px
+// hit strip; both hidden unless `on`.
+function arrow(path, hit, on, x, from, to) {
+  show(path, on);
+  show(hit, on);
+  if (!on) return;
+  const d = to > from ? 1 : -1;
+  put(path, { d: `M ${r1(x)} ${from} V ${to - 6 * d} M ${r1(x - 4.5)} ${to - 7 * d} L ${r1(x)} ${to} L ${r1(x + 4.5)} ${to - 7 * d} Z` });
+  put(hit, { x: x - 6, y: Math.min(from, to), width: 12, height: Math.abs(to - from) });
 }
 
 // The design's sticky callouts: a pill centres on its diamond, stops at the plot's edges and is
 // pushed by its neighbours, 6 px apart. One that no longer fits at the left drops out, so the
-// oldest goes first. A pill is as wide as its wider line, the CVE id or the label under it.
-function placePills(items, X, pl, pr) {
+// oldest goes first. A pill is as wide as its wider line, the item's id (cfg.pill's head) or the
+// label of the run the row names under it.
+function placePills(items, cfg, X, pl, pr) {
   const pills = items.map(it => {
-    const cve = it.mark.cveId || it.id, status = it.ours ? it.ours.label || "" : "";
-    const w = Math.ceil(10 + Math.max(textWidth(cve, SC_FONT.id), status ? textWidth(status, SC_FONT.status) : 0) + 10);
-    return { it, cve, status, w, mx: X(it.mark.t), left: 0 };
+    const { head, run } = cfg.pill(it), status = run ? run.label || "" : "";
+    const w = Math.ceil(10 + Math.max(textWidth(head, TL_FONT.id), status ? textWidth(status, TL_FONT.status) : 0) + 10);
+    return { it, head, status, tone: run ? run.tone : null, w, mx: X(it.mark.t), left: 0 };
   }).sort((a, b) => a.mx - b.mx);
   for (const q of pills) q.left = Math.max(pl, Math.min(q.mx - q.w / 2, pr - q.w));
   for (let i = 1; i < pills.length; i++) pills[i].left = Math.max(pills[i].left, pills[i - 1].left + pills[i - 1].w + PILL_GAP);
@@ -1471,31 +1482,31 @@ function placePills(items, X, pl, pr) {
 }
 
 function createPill() {
-  const g = s("g", { class: "sc-pill" });
+  const g = s("g", { class: "tl-pill" });
   g._p = {
-    box: s("rect", { class: "sc-pill-box", rx: 7 }, g),
-    id: s("text", { class: "sc-pid" }, g), status: s("text", { class: "sc-pst" }, g),
-    caret: s("path", { class: "sc-caret" }, g), edge: s("path", { class: "sc-caret-edge" }, g),
-    tether: s("line", { class: "sc-tether" }, g),
+    box: s("rect", { class: "tl-pill-box", rx: 7 }, g),
+    id: s("text", { class: "tl-pid" }, g), status: s("text", { class: "tl-pst" }, g),
+    caret: s("path", { class: "tl-caret" }, g), edge: s("path", { class: "tl-caret-edge" }, g),
+    tether: s("line", { class: "tl-tether" }, g),
   };
   return g;
 }
 
-// A pill sits at its left edge by a transform, which glides (CSS): the CVE id on top, the label
-// under it in its tone's colour (the state's r.tone, none while open), or the id alone, centred.
-// Its caret slides along its bottom edge over the diamond, and a short line runs from the caret to
-// the diamond. The pill takes the pointer, not the focus: the diamond is the tab stop.
+// A pill sits at its left edge by a transform, which glides (CSS): the id on top, the label under
+// it in its tone's colour (the state's r.tone, none while open), or the id alone, centred. Its
+// caret slides along its bottom edge over the diamond, and a short line runs from the caret to the
+// diamond. The pill takes the pointer, not the focus: the diamond is the tab stop.
 function updatePill(g, q) {
-  const P = g._p, Y = SC_Y, top = Y.pill, bottom = top + Y.pillH, L = r1(q.left), tone = q.it.ours?.tone;
+  const P = g._p, Y = TL_Y, top = Y.pill, bottom = top + Y.pillH, L = r1(q.left);
   setAttr(g, "data-fid", q.it.id);
   setAttr(g, "data-tip", q.it.tip.html);
   if (g.style.transform !== `translate(${L}px, 0px)`) g.style.transform = `translate(${L}px, 0px)`;
   put(P.box, { x: 0, y: top, width: q.w, height: Y.pillH });
   put(P.id, { x: 10, y: top + (q.status ? 16 : 23) });
-  setText(P.id, q.cve);
+  setText(P.id, q.head);
   put(P.status, { x: 10, y: top + 31 });
   setText(P.status, q.status);
-  setClass(P.status, tone ? `sc-pst ${tone}` : "sc-pst");
+  setClass(P.status, q.tone ? `tl-pst ${q.tone}` : "tl-pst");
   const cx = r1(Math.max(L + 12, Math.min(q.mx, L + q.w - 12)) - L);
   put(P.caret, { d: `M ${cx - 5} ${bottom - 1} L ${cx} ${bottom + 6} L ${cx + 5} ${bottom - 1} Z` });
   put(P.edge, { d: `M ${cx - 5} ${bottom} L ${cx} ${bottom + 6} L ${cx + 5} ${bottom}` });

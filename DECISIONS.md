@@ -3341,6 +3341,11 @@ INSERTs, one per use case, rather than three legs.
 `ticket_decisions`, and `remediation_decisions` is back to its eight columns, without
 `ticket_id`.
 
+**Amended by D-074.** checkout's "Tickets and agent runs" (spec decision 34) is redrawn on the
+security row's timeline, one SVG renderer for both rows: the lane names and their chips in a
+gutter, a diamond and a two-line pill per P1 ticket, a tick per P2 or P3, both lanes accent, one
+arrow down for the handoff, and no labels in the bars or words above the chart.
+
 ### D-069 · DECISION · A demo environment: the platform team's Terraform starts the labs' statements behind `deploy_labs`
 **What.** Showing the finished pipeline meant starting the labs' twelve statements by hand,
 as in the live checks (`.scratch/checkout-tickets/issues/12-live-check.md`, "Start the
@@ -4076,6 +4081,9 @@ critical findings, the oldest pill dropped at 1440 px and all three shown at 820
 hover and focus with the tooltip and the dimming, focus on a diamond whose pill has dropped, the axis
 at 600 px, and the three service rows. Those rows, checkout's ticket timeline included, are the same PNG byte for byte
 and the same DOM as HEAD's page draws them from HEAD's state, at 1440 and 820 px in twelve scenes.
+Since D-074 this timeline's renderer is shared with checkout's row: `drawSecurityTimeline` and its
+helpers became `drawTimeline`, which each row configures, and the `sc-` classes of the timeline
+became `tl-`, with the security row drawn as before.
 
 ### D-071 · DECISION · `uv run reset` empties the output topics for another try; every INSERT reads from the earliest offset
 **What.** Participants should be able to reset again and again while they improve their
@@ -4589,3 +4597,106 @@ D-069 (23 resources per developer; 32 statements and 39 resources with `deploy_l
 (eight output topics; the DDL's comments name two agents) and D-072 (no null `ticket_id`, the
 `agent_name` comment, the routing check's ticket leg). Partly supersedes D-068 (where the ticket
 responder writes, `remediation_decisions.ticket_id`, and what was built on the shared table).
+
+### D-074 · DECISION · checkout's timeline redrawn on the security row's design, one renderer for both rows
+**What.** checkout's "Tickets and agent runs" (spec decision 34) was still the div timeline of
+D-068. Its lane chips sat inside the plot and covered its left edge; a P1 was a full-height line
+with a label; the bar labels fought each other and the chips, so they hid; two bars in one lane
+drew over each other; every bar was a tab stop of its own; and the Responder lane was blue. The
+security row's issue 13 (D-070) had fixed the same problems on its own timeline. Spec:
+`.scratch/checkout-tickets/issues/13-timeline-redesign.md`.
+**Options.** Settled with the user in a grilling session on 2026-11-28. The branches that mattered:
+- A copy of the security row's renderer for checkout, or one renderer both rows configure. → One
+  renderer. A copy would drift, and the div timeline it replaces had checkout as its last user.
+- The pill's label: the words of the ticket's latest run (the responder's if it took the ticket
+  over, else the classifier's), or a ticket-level label the state would compose. → The latest
+  run's words, as the security row's pill reads its run's. The responder starts the moment a HIGH
+  verdict lands, so "High in 4s" never shows on a pill: it goes from "Working 3s" to the
+  responder's "Working 0s". Accepted; the tooltip carries the verdict.
+- The tone of those words: by the outcome, or by whether the outcome was right. → By the outcome:
+  the answer key stays the Issues panel's and `evaluate`'s (spec decision 36), and the wall's
+  timeline shows what the agents said, not a score.
+**Choice.**
+- **One SVG timeline, configured per row.** `drawSecurityTimeline` and its helpers became
+  `drawTimeline` and neutral helpers (`timelineChart`, `timelineItems`, `drawBar`, `arrow`,
+  `updateMark`, `placePills`, `TL_Y`, `TL_GUTTER`, `TL_BAR`, …), and the timeline's classes went
+  from `sc-*` to `tl-*`. A row's config (`TICKET_TIMELINE`, `SECURITY_TIMELINE`) says the title,
+  the legend if any, the gutter's words, its two lanes (each with an accent square for a Streaming
+  Agent or a dashed lavender one for an external agent, and a chip or a detail line), how an item
+  is built from the snapshot, its tooltip, what its pill says, and how an item's bars and handoff
+  are drawn. The security row looks exactly as before. The old div timeline is gone: `updateTimeline`,
+  `timelineParts`, `updateChips`, `placeLabels`, `overlaps`, `runTip`, `pct`, the old
+  `TICKET_TIMELINE` and `timelineHTML` (the two names now hold checkout's config and the shared
+  title line), and its `.tk-*` CSS; the left side's `.tk-*` classes stay.
+- **checkout's layout** is the security row's, band for band and px for px (260 px tall, a 118 px
+  gutter, a 340 px plot at 1440 px): the pills; "P1 tickets" and a diamond per P1 ticket; the
+  "Classifier" lane with its chip; "↓ High verdict" in the gap; the "Responder" lane with its chip;
+  "Other tickets" and a faint tick per P2 or P3, one style for both; the axis. The title line has
+  "Tickets and agent runs" alone: no legend, since nothing is hatched, and no "Both agents idle" /
+  "1 of 2 agents working", since the chips say each lane's state.
+- **Both agents are Streaming Agents**, so both lanes' squares, bars and "Working" chips are the
+  accent; the Responder's blue goes, and `--blue` stays the wall's focus colour. Their handoff is
+  one-way, through `ticket_triage`, so it is one accent arrow down, from the classifier's bar's
+  bottom edge to the responder's bar's top edge at the moment the responder starts: no reply
+  arrow, no band, no hatch, and no text on the bars. Each lane splits on its own tracks.
+- **A P1 ticket's marks**: its diamond, the one tab stop, with a dotted link to its classifier
+  run; its pill, the ticket id over the latest run's label in its tone's colour (the id alone
+  before lab 5.1 routes it); and one tooltip for every part of it, with the subject, priority, id
+  and source, and each agent's label, verdict or action and reason (or that it is still waiting,
+  or gave no answer). While one ticket is hovered or focused, the others' marks and the ticks dim.
+- **The state says the words and their tone.** Each ticket run gets `tone` (`_ticket_tone`, beside
+  `_ticket_run`): the classifier's "good" for HIGH, "muted" for LOW, "bad" for INVALID and "No
+  answer"; the responder's "good" for any action but INVALID, "bad" for INVALID and "No answer";
+  null while open. Each gets `track` and `split` from `_tracks`, now one rule for any lane, keyed by
+  the run's ticket or finding: checkout's two lanes each on their own, over every run the state
+  holds. Each mark gets `subject` and `sourceName`. `agentsText` and `agentsWorking` go. The lanes
+  JSON and the other rows' snapshots don't change.
+**Why.**
+- **The security row's principles hold for checkout's chart**: a gutter for the lane names, so no
+  text sits in the plot; a track for the important items, each with a diamond and a two-line
+  sticky pill; faint ticks for the rest; a gap between the lanes for the handoff; split tracks for
+  overlapping runs; one tooltip, one chain highlight and one tab stop per item; and the state, not
+  the page, saying the words and their tone.
+- **The difference is the Streaming Agents.** The security row's second lane is an external agent
+  that our agent calls over A2A and waits on, so it has its own colour, a hatch, a call down, a
+  reply up and a band. checkout's responder is another Streaming Agent that picks the ticket up
+  from a topic once the classifier is done: nothing waits, nothing comes back, so one colour and
+  one arrow say it.
+- **One renderer** keeps the two rows lined up on the wall, the same bands at the same heights, and
+  a fix to one row's timeline reaches the other.
+**Impact.** `scripts/opswall/state.py` (`_ticket_tone` and `VERDICT_TONES`; `_tracks(runs,
+id_of)` for one lane of either row; `_ticket_row` assigns each lane's tracks over every run and
+drops `agentsText` and `agentsWorking`; `_ticket_run_json` writes `tone`, `track` and `split`; the
+marks' `subject` and `sourceName`; the module docstring), `scripts/opswall/static/opswall.js` (the
+"Ticket row" and "Security row" sections configure the new "Timeline" section; the old div
+timeline gone), `scripts/opswall/static/opswall.css` (the timeline's rules renamed `tl-*`, the
+old timeline's `.tk-*` rules gone, the left side's kept). Tests, written first:
+`tests/test_opswall_state.py` (21 new tests: `tone` for each verdict and each action, null while
+open, "bad" for "No answer", and by the outcome, not whether it was right; `track` and `split` on
+lone runs, two and three that overlap, and a live run split the moment a second starts, in each
+lane; a track holding as an earlier run leaves the window; the responder's tracks apart from the
+classifier's; the security row and the service rows unchanged. Existing tests changed with the
+fields: checkout's keys, the marks with `subject` and `sourceName`, the full run dicts, the lanes
+without `agentsText`, and the security row's issue 13 test, which now expects checkout's runs to
+carry `tone`, `track` and `split`; two counter tests lost their `agentsWorking`) and
+`tests/test_opswall_server.py` (no `agentsText` or `agentsWorking`). 27 failed before the change:
+the 21 new tests, those five and the server test. `uv run pytest`: 961 passed before, 982 after.
+The page has no tests. The throwaway harness
+`.scratch/checkout-tickets/research/issue13_wall_render.py`, a copy of the security row's issue 13
+harness with the same held clock and seeded records, passes 1083 of 1083 checks in headless Chrome.
+They cover eight checkout frames at 1440 and 820 px (High then Roll back, with the arrow and the
+green pill; Low; the classifier's Invalid and No answer; the responder's Invalid and No answer;
+both agents live, with a P1 lab 5.1 hasn't routed yet; two overlapping classifier runs on tracks 0
+and 1; three P1 tickets, the oldest pill dropped at 1440 px; the P2 and P3 ticks), hover and the
+dimming from every part of a ticket, the focus walk across the diamonds, the axis at 600 px and
+reduced motion. The other rows are checked against HEAD's page drawn from HEAD's state in the
+security harness's twelve scenes at 1440 and 820 px: web-gateway's, payments' and the security
+row's crops are the same PNG byte for byte, web-gateway's and payments' DOM is HEAD's, and the
+security row's is HEAD's once `sc-` reads `tl-`. The security row hovered and focused is the same
+image, DOM and tooltip as well. checkout's taller chart moves the rows below it down 63 px at 820
+px, so HEAD's page holds its checkout row at the height of ours for the crops; in place, the page's
+dot grid round the rows and the anti-aliasing of payments' traffic line differ, as a control on
+HEAD's own rows shows. Docs: this entry, D-068's "Amended by D-074", a line in D-070's issue 13
+paragraph, and `.scratch/checkout-tickets/spec.md` (decision 34's "Redrawn by issue 13", and item 13
+in its Issues list). `docs/data-flow.md` doesn't change: no data moves differently. Amends D-068
+(spec decision 34's timeline) and D-070 (its issue 13 renderer is now shared).

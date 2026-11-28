@@ -71,9 +71,9 @@ def test_websocket_sends_a_snapshot_on_connect(client):
         checkout = next(s for s in snap["services"] if s["row"] == "tickets")
         assert [src["name"] for src in checkout["sources"]] == ["Zendesk", "ServiceNow"]
         assert checkout["tickets"] == {"received": 0, "newest": []}
-        assert (checkout["marks"], checkout["runs"], checkout["openP1"], checkout["agentsWorking"]) == ([], [], 0, 0)
+        assert (checkout["marks"], checkout["runs"], checkout["openP1"]) == ([], [], 0)
         assert [lane["state"] for lane in checkout["lanes"]] == ["Idle", "Idle"]
-        assert checkout["agentsText"] == "Both agents idle"
+        assert not {"agentsText", "agentsWorking"} & set(checkout)  # the chips say each lane's state (issue 13)
         # the "Code security incidents" row (D-070), last, with its list and timeline
         security = snap["services"][-1]
         assert (security["name"], security["row"]) == ("Code security incidents", "security")
