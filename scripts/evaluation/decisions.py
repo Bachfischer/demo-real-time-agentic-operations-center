@@ -1,5 +1,8 @@
 """Score `remediation_decisions` against the generator's ground truth (`service_incidents`)
 and against the `service_health` and `service_error_rate` rows the agents were supposed to see.
+The table holds the two lab 4.3 agents' decisions and nothing else: since D-073 each use case
+has its own decisions table, so the ticket responder (lab 5.3) writes `ticket_decisions`, which
+`tickets.py` scores.
 
 Pure functions over plain data, so they're unit-tested offline. The definitions (D-032)
 are:
@@ -9,19 +12,15 @@ are:
   anything but `INVALID` is valid. Brief section 11 wants at least 95% valid.
 - **Routing.** One agent per use case (D-072): `ERROR_RATE_HIGH` (D-067), web-gateway's
   error-rate breach, belongs to the release agent; `LATENCY_HIGH`, `TRAFFIC_HIGH` and
-  `TRAFFIC_LOW`, the anomalies the ARIMA detector flags on payments, to the health agent; and
-  `HIGH_SEVERITY_TICKET` to the ticket responder (D-068), whose actions are `ROLLBACK`,
-  `SCALE_OUT` and `INVESTIGATE_UPSTREAM`. A decision whose agent doesn't match its trigger is a
-  routing error, and so is every decision from an agent that no longer exists, such as one
-  written by a statement left running from an older lab 4.3.
+  `TRAFFIC_LOW`, the anomalies the ARIMA detector flags on payments, to the health agent. A
+  decision whose agent doesn't match its trigger is a routing error, and so is every decision
+  from an agent that no longer exists, such as one written by a statement left running from an
+  older lab 4.3.
   **One agent per window**: each metric agent reads its own table, the release agent
   `service_error_rate` and the health agent `service_health`, and the two tables hold
   different services (web-gateway, payments), so no (service, window) may appear under two
   metric agents. One that does means the two 4.3 INSERTs have drifted apart, or an older one
   still runs beside them.
-- **Ticket decisions** (D-068) are the rows with a `ticket_id`: the responder's answer about a
-  ticket, not a window. `score_decisions` leaves them out, here and nowhere else, since they
-  have no health row and would count as unexpected; `tickets.py` scores them.
 - **Coverage.** Every anomalous row should produce exactly one decision, from its table's
   agent and with the trigger its 4.3 INSERT works out for it, and no other row should produce
   any: agent calls track anomalies, not windows. A `service_health` row flagged in latency or
@@ -46,8 +45,8 @@ are:
 - **Target.** One free-text column (D-034). Only a `ROLLBACK` carries one, checked against
   the joined `service_health` (or `service_error_rate`) row, the input the agent answered
   (D-045): it should name that row's `previous_version`. Any other action should carry none:
-  both metric agents answer N/A on the Target line unless they roll back, since D-068 took
-  `SCALE_OUT` and its replica count away.
+  both metric agents answer N/A on the Target line unless they roll back, since D-068 retired
+  the surges, and with them the scale-out and the replica count it carried.
 - **Context.** The decision rows hold no metrics, so the numbers the agent was given are read
   from the `service_health` (or `service_error_rate`) row with the same (service_name,
   window_end): the error rate for the release agent, the latency and the request count for the
@@ -74,25 +73,21 @@ from scripts.evaluation.detection import (
 
 RELEASE_AGENT = "release_agent"  # web-gateway's error-rate breaches (D-067, D-072)
 HEALTH_AGENT = "health_agent"  # every payments anomaly (D-072)
-TICKET_RESPONDER = "ticket_responder"  # D-068
-HIGH_SEVERITY_TICKET = "HIGH_SEVERITY_TICKET"
 
 ROLLBACK = "ROLLBACK"
-SCALE_OUT = "SCALE_OUT"
 INVESTIGATE_UPSTREAM = "INVESTIGATE_UPSTREAM"
 OBSERVE = "OBSERVE"
 INVALID = "INVALID"
 
-# One shared vocabulary (D-034, D-043); each agent is offered its own subset in its
+# The section 4 vocabulary (D-034, D-043); each agent is offered its own subset in its
 # prompt. Every incident type has exactly one correct action; OBSERVE answers a false alarm.
-# No metric agent offers SCALE_OUT since D-068 (surges are retired); it stays in the
-# vocabulary for the ticket responder. The health agent rolls back a latency anomaly right
-# after a deploy and sends a traffic drop upstream (D-072).
-ACTIONS = (ROLLBACK, SCALE_OUT, INVESTIGATE_UPSTREAM, OBSERVE)
+# The health agent rolls back a latency anomaly right after a deploy and sends a traffic drop
+# upstream (D-072). No metric agent scales out since D-068 retired the surges: only the ticket
+# responder does, and its actions live in `tickets.py`, next to its table (D-073).
+ACTIONS = (ROLLBACK, INVESTIGATE_UPSTREAM, OBSERVE)
 ALLOWED_ACTIONS = {
     RELEASE_AGENT: (ROLLBACK, OBSERVE),
     HEALTH_AGENT: (ROLLBACK, INVESTIGATE_UPSTREAM, OBSERVE),
-    TICKET_RESPONDER: (ROLLBACK, SCALE_OUT, INVESTIGATE_UPSTREAM),  # D-068
 }
 # One agent per use case (D-072): web-gateway's trigger to the release agent, the three payments
 # triggers to the health agent.
@@ -101,7 +96,6 @@ AGENT_FOR_TRIGGER = {
     LATENCY_HIGH: HEALTH_AGENT,
     TRAFFIC_HIGH: HEALTH_AGENT,
     TRAFFIC_LOW: HEALTH_AGENT,
-    HIGH_SEVERITY_TICKET: TICKET_RESPONDER,  # D-068
 }
 
 VALID_ACTION_TARGET = 0.95
@@ -129,7 +123,6 @@ class DecisionRow:
     target: str | None = None
     reason: str | None = None
     raw_response: str | None = None
-    ticket_id: str | None = None  # a ticket_responder decision's ticket (D-068); null for the metric agents
     written_at: float | None = None  # the record's Kafka timestamp, when it was read with one
 
     @classmethod
@@ -144,14 +137,8 @@ class DecisionRow:
             target=target.strip() if isinstance(target, str) else target,
             reason=rec.get("reason"),
             raw_response=rec.get("raw_response"),
-            ticket_id=rec.get("ticket_id"),
             written_at=epoch_seconds(rec.get(KAFKA_TIMESTAMP)),
         )
-
-    @property
-    def is_ticket(self) -> bool:
-        """A ticket_responder decision (D-068): scored by `tickets.py`, never here."""
-        return self.ticket_id is not None
 
     @property
     def key(self) -> Key:
@@ -275,14 +262,14 @@ class Coverage:
 class DecisionReport:
     range_from: float
     range_to: float
-    read: int  # the metric decisions given, in any range: no ticket decision (D-068)
+    read: int  # the decisions given, in any range
     total_decisions: int  # those in range
     agents: dict[str, AgentSummary]
     incidents: list[IncidentDecisions]
     outside: list[DecisionRow]
     coverage: Coverage
     two_agents: list[Key]  # (service, window_end) answered by more than one metric agent
-    bad_targets: list[DecisionRow]  # wrong version, wrong count, or a target that shouldn't be there
+    bad_targets: list[DecisionRow]  # wrong version, or a target that shouldn't be there
     health: dict[Key, HealthRow] = field(default_factory=dict)
 
     @property
@@ -301,12 +288,10 @@ def score_decisions(
     range_from: float,
     range_to: float,
 ) -> DecisionReport:
-    """Score the metric decisions in `[range_from, range_to)` against the incidents and the
-    health rows that should have triggered them. The ticket decisions among `decisions` are
-    left out (D-068)."""
-    metric = [d for d in decisions if not d.is_ticket]
+    """Score the decisions in `[range_from, range_to)` against the incidents and the health
+    rows that should have triggered them."""
     scoped = sorted(
-        (d for d in metric if range_from <= d.window_end < range_to),
+        (d for d in decisions if range_from <= d.window_end < range_to),
         key=lambda d: (d.window_end, d.service_name, d.agent_name),
     )
     health = {(r.service_name, r.window_end): r for r in health_rows}
@@ -345,7 +330,7 @@ def score_decisions(
     return DecisionReport(
         range_from=range_from,
         range_to=range_to,
-        read=len(metric),
+        read=len(decisions),
         total_decisions=len(scoped),
         agents=agents,
         incidents=per_incident,

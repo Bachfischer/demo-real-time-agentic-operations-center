@@ -815,6 +815,8 @@ retention); lab 4.3 keeps only the two INSERTs. Its columns are unchanged.
 last), for the ticket responder's decisions; the metric INSERTs write `CAST(NULL AS STRING)`
 there. Suggested Replicas is no longer computed in SQL: the capacity agent has no
 `SCALE_OUT`.
+**Amended by D-073.** Back to 8 columns: `ticket_id` is gone, since the ticket responder
+writes `ticket_decisions`, and the metric INSERTs write eight values again.
 
 ### D-035 · DEVIATION · Ops wall is dark-only
 **What.** Brief §7.3 asks for "readable in light and dark mode"; the dashboard ships
@@ -1223,6 +1225,8 @@ last. `remediation_decisions` keeps its 8.
 `ticket_answer_key` (sources), `p1_tickets` and `ticket_triage` (the outputs of labs 5.1 and
 5.2), chained after the existing ones in lab order; 17 resources per person.
 `remediation_decisions` is recreated with `ticket_id`.
+**Amended by D-073.** Terraform also creates `ticket_decisions`, lab 5.3's table, between
+`ticket_triage` and `critical_cves`; `remediation_decisions` is recreated without `ticket_id`.
 
 ### D-051 · DECISION · `reset` empties the output topics instead of dropping their tables; `--with-labs` is removed
 **What.** `reset` dropped `service_health` and `remediation_decisions`, which Terraform now
@@ -2257,6 +2261,9 @@ Amends D-059 and D-060.
 **Amended by D-068.** A ticket decision (`ticket_id` set) resolves nothing: it is about
 checkout, which never has an incident. There are no surges, so no `SCALE_OUT` ends one.
 
+**Amended by D-073.** ops-sim never sees a ticket decision: the responder writes
+`ticket_decisions`, which ops-sim doesn't read.
+
 ### D-066 · DECISION · The ops wall redesign: one chart per metric, floating cards, Confluent dark
 **What.** The user asked for a calmer wall that says what to expect: the summary sentence
 changed shape with the numbers, the legend was a run of inline items, and each service row
@@ -2598,7 +2605,7 @@ pipeline. The shared scheduler serves payments alone (about 19 incidents an hour
 examples are an `INVESTIGATE_UPSTREAM` and an `OBSERVE` on payments. The release agent's
 latency ROLLBACK example is on payments too.
 
-### D-068 · DECISION · checkout becomes a ticket pipeline; payments alone keeps ARIMA (partly superseded by D-072)
+### D-068 · DECISION · checkout becomes a ticket pipeline; payments alone keeps ARIMA (partly superseded by D-072 and D-073)
 **What.** checkout and payments were detected the same way: the simulator produced per-second
 metrics, labs 2.3–2.5 windowed them, and `ML_DETECT_ANOMALIES` (ARIMA) flagged latency and
 traffic spikes and lows for the release and capacity agents. Two services told one story. The
@@ -2614,7 +2621,7 @@ Flink, and handled by a chain of agents.
   with an agent recovering the real severity.
 - The tickets' answer key: (a) columns of the ticket; (b) a topic of its own.
 - Where the second agent writes: (a) a new table; (b) `remediation_decisions`, with a
-  `ticket_id`.
+  `ticket_id`. **Superseded in part by D-073:** (a) after all, `ticket_decisions`.
 - The wall: (a) add checkout's row to today's cards; (b) take the frame of the target design
   (`inspiration/Ops wall redesign.html`) now.
 **Choice.** (b) each time, decided with the user in a grilling session on 2026-11-23/24 (four
@@ -2662,18 +2669,22 @@ the **verdict** is the classifier's (`INVALID` when its answer can't be parsed).
   `reason`, `raw_response`), read-uncommitted. `remediation_decisions` gains a nullable
   `ticket_id` as its last column, so the table is dropped and recreated. Terraform creates
   all four new tables, sources first, then the outputs in lab order: 17 resources per
-  person. `flink_max_cfu` stays 10.
+  person. `flink_max_cfu` stays 10. **Superseded in part by D-073:** the column is gone
+  again, and the ticket decisions are in their own `ticket_decisions`.
 - **Section 5, "A second architecture: support tickets".** 5.1 routes the P1s into
   `p1_tickets`. 5.2 is the `ticket_classifier` agent and its INSERT into `ticket_triage`
   (latest offset; `Severity:` and `Reason:`). 5.3 is the `ticket_responder` agent and its
   INSERT into `remediation_decisions` for HIGH verdicts (latest offset; its input carries the
   classifier's reason; `Action:` and `Reason:`, no Target; agent `ticket_responder`, trigger
   `HIGH_SEVERITY_TICKET`, null target). Both prompts have the existing shape and no
-  apostrophes, and use `llm_textgen_model`.
+  apostrophes, and use `llm_textgen_model`. **Superseded in part by D-073:** 5.3's INSERT
+  writes `ticket_decisions`, which has no agent, trigger or target column.
 - **Housekeeping.** The topic and table lists, `LAB_AGENTS`, `uv run reset` and `uv run
   reset-health` cover the new tables and agents. ops-sim's `DecisionFeed` decodes a ticket
   decision and resolves nothing with it. `sql/checks` name the ticket legs. `sweep.py` is
   fixed; the research scripts keep a note that they predate this decision.
+  **Superseded in part by D-073:** ops-sim never sees a ticket decision, and
+  `remediation_routing.sql` has no ticket leg.
 - **The wall** takes the frame of the target design: its header; one full-width row per
   service with a main panel and an "Issues · Last 10 min" panel (Injected; Detected "x of y"
   with the missed line; median time to detect; median time to remediate); the dotted
@@ -2709,7 +2720,8 @@ the **verdict** is the classifier's (`INVALID` when its answer can't be parsed).
   Only the wall and `evaluate` read it, as with `service_incidents` for metric incidents
   (D-046).
 - **The responder writes to `remediation_decisions`**, so there is one decisions table for
-  ops-sim, the wall and `evaluate`.
+  ops-sim, the wall and `evaluate`. **Superseded in part by D-073:** it didn't hold. Each use
+  case has its own decisions table, and the responder writes `ticket_decisions`.
 - **The wall takes the design's frame now** because checkout's row is the design's: its
   sources, ticket list and agent lanes don't fit today's cards of charts, and building the
   row in today's frame would mean building it twice.
@@ -2791,7 +2803,8 @@ payments ROLLBACK), `tests/test_evaluate_decisions.py` (the capacity agent's act
 knows), `tests/test_tuning.py` (the sweep scores payments alone; no surge or checkout column;
 no checkout rate). `uv run ops-sim --dry-run --simulate 30 --seed 42`: no surge; payments has 4
 bad deploys and 5 drops, checkout none; web-gateway's 49 deploy and incident lines are the
-same as before the change.
+same as before the change. **Superseded in part by D-073:** `SCALE_OUT` left `ACTIONS` and
+`FIX_ACTIONS` too, since no `remediation_decisions` row can carry it any more.
 
 Issue 02 (checkout writes no metrics and no deploys): `opsgen/services.py` (two tuples:
 `METRIC_SERVICES`, web-gateway and payments at 50/30 requests a second, and `TICKET_SERVICES`,
@@ -2934,7 +2947,9 @@ unresolved; a capacity decision with a null `ticket_id` resolves it as before),
 `platform-team/tests/developer_module.tftest.hcl` (both keys and 11 statements; a plan run on
 both tables' options and on `remediation_decisions`' `ticket_id`). `IF NOT EXISTS` never
 changes a table, so `remediation_decisions` is dropped before the apply that recreates it; the
-user does both.
+user does both. **Superseded in part by D-073:** `ticket_id` is gone from
+`remediation_decisions`, the 4.3 INSERTs and ops-sim's schema, and the routing check's ticket
+rows with it; lab 5.3 writes `ticket_decisions`.
 
 Issue 05 (lab 5.1, route the P1 tickets): `sql/5.1_p1_tickets.sql` (new; one INSERT from
 `support_tickets` into `p1_tickets`, the seven columns named in `p1_tickets`' order, rather
@@ -3024,7 +3039,9 @@ the join now covers the 4.3 legs and 5.3; it is one statement from `ticket_triag
 `remediation_decisions` whose only filter is the HIGH verdict, its values are spec decision
 17's, its action is parsed as the capacity leg's with its three actions, and its input carries
 the ticket and the triage reason; only this INSERT writes `HIGH_SEVERITY_TICKET`, and it
-writes no other trigger; the module docstring names 5.3).
+writes no other trigger; the module docstring names 5.3). **Superseded in part by D-073:** the
+INSERT writes the seven columns of `ticket_decisions`, with no trigger, and only the 4.3
+INSERTs write `remediation_decisions`.
 
 Issue 08 (the design's frame and the Issues panels): `scripts/opswall/state.py` (each service
 in the snapshot gets `issues`, over the incidents that *started* in the last 10 minutes, so an
@@ -3108,7 +3125,9 @@ coordinates, a LOW P1 shows one bar and a HIGH P1 two, the labels, chips, "1 of 
 working" and "Open P1 1" read right, and web-gateway's and payments' rows keep issue 08's boxes;
 a bar's hover tooltip and keyboard focus work, and the focused bar survives the next
 snapshots. With `--dump` the harness also writes the four ticket tables and the ticket
-decisions as JSONL.
+decisions as JSONL. **Superseded in part by D-073:** a ticket decision comes from
+`ticket_decisions`, a fifteenth topic, through `apply_ticket_decision`, and `apply_decision`
+is metric only.
 
 Issue 10 (`evaluate` scores the ticket pipeline): `scripts/evaluation/tickets.py` (new; the P1
 tickets created in the scored range and found in the answer key; the verdict is the first
@@ -3147,6 +3166,8 @@ with stand-in metric agents fed back, and stand-in ticket agents with one wrong 
 113 P1 tickets in range: the classifier 108/113 (96 %), the responder 51/51, 3 unexpected
 answers, no leaks, medians 5.3 s and 5.8 s. The metric half reads the same with and without the
 ticket tables: 93/93 incidents detected in time, 96/96 anomalous rows answered, 93/93 actions.
+**Superseded in part by D-073:** the ticket half reads `ticket_decisions` into `TicketDecision`
+rows, the misrouted and bad-target checks are gone, and `DecisionRow` has no `ticket_id`.
 
 Issue 11 (the docs): `README.md` (the opening paragraph tells three stories with four Streaming
 Agents, at about the length it had: web-gateway's bad deploys trip the fixed error-rate
@@ -3238,7 +3259,9 @@ bars, labels and Issues numbers as `issue09-wall-*.png`, checkout's "Agent resol
 web-gateway's "Rolled back" green and payments' "Healthy" grey as before; the chips, "1 of 2 agents
 working", the sources' names and a bar's tooltip come from the snapshot, and hover and keyboard
 focus work. `uv run evaluate` on `research/issue09-dumps/`: classifier 62/65, responder 29/29, 2
-unexpected answers, no leaks, as before.
+unexpected answers, no leaks, as before. **Superseded in part by D-073:**
+`score_tickets(tables, range_from, range_to)` finds the decisions in `TicketTables`, and
+`score_decisions` has no ticket rows to leave out.
 
 `opswall-redesign` issue 02 (web-gateway's row: the design's deploy row), decided with the user in
 a grilling session on 2026-11-24 (Q1–Q16, which also settled issue 03), resolving issue 01:
@@ -3313,6 +3336,10 @@ and D-067.
 `INVESTIGATE_UPSTREAM` or `OBSERVE`; the payments latency `ROLLBACK` example moves to it from
 the release agent, which answers web-gateway's error-rate breaches alone. Lab 4.3 is two
 INSERTs, one per use case, rather than three legs.
+
+**Partly superseded by D-073.** One decisions table per use case: the ticket responder writes
+`ticket_decisions`, and `remediation_decisions` is back to its eight columns, without
+`ticket_id`.
 
 ### D-069 · DECISION · A demo environment: the platform team's Terraform starts the labs' statements behind `deploy_labs`
 **What.** Showing the finished pipeline meant starting the labs' twelve statements by hand,
@@ -3395,7 +3422,8 @@ branches that mattered:
 - The decisions in `remediation_decisions`, or a table of their own. → Their own: every
   reader of `remediation_decisions` would misread them (the wall routes any `ticket_id` to
   checkout and drops unknown services; `FIX_ACTIONS` keys a label dict; `evaluate` counts
-  unknown agents as misrouted).
+  unknown agents as misrouted). **Amended by D-073:** the ticket decisions got their own table
+  too, so no `remediation_decisions` row has a `ticket_id` any more.
 **Choice.**
 - **Story.** `ops-sim` streams CVE scan findings for River Shop's repositories into
   `cve_scans`, about 4 a minute on their own clock, with a `cve_answer_key`. Lab 6.1 keeps
@@ -4140,6 +4168,9 @@ agents take to catch up on a full day's history. In a demo environment, also che
 apply after `reset` creates the deleted statements again: this assumes the provider drops a
 statement it can no longer find from the state, instead of failing.
 
+**Amended by D-073.** Eight output topics, `ticket_decisions` among them, and the
+`remediation_decisions` DDL names two agents in its column comments.
+
 ### D-072 · DECISION · One agent per use case: the release agent for web-gateway, a health agent for payments
 **What.** Section 4 has two use cases, each with its own detector and table: web-gateway's
 fixed error-rate threshold (lab 2.2, `service_error_rate`, D-067) and payments' ARIMA on
@@ -4326,3 +4357,235 @@ Amends D-032 (routing and coverage by trigger), D-067 (the release agent's error
 amendment (16 statements, 38 resources, `create_health_agent` among the seven replaced on
 starting over) and D-071 (five agent INSERTs, not six). Partly supersedes D-068 (the metric
 agents).
+
+**Amended by D-073.** The 4.3 INSERTs write no `ticket_id`, `remediation_decisions`'
+`agent_name` is `release_agent` or `health_agent`, and `remediation_routing.sql` checks two
+problems: the ticket routing went with the ticket rows.
+
+### D-073 · DECISION · One decisions table per use case: the ticket responder writes `ticket_decisions`
+**What.** D-068 put the ticket responder's decisions (lab 5.3) into `remediation_decisions`,
+with a nullable `ticket_id`, "so there is one decisions table for ops-sim, the wall and
+`evaluate`". It didn't hold up. A ticket row faked the metric shape: the ticket's `event_time`
+in `window_end`, an `agent_name` and a `trigger` (`HIGH_SEVERITY_TICKET`) that never changed,
+a `target` that was always null. Every reader had to branch on `ticket_id`: the wall
+(`apply_decision` sent such a record to its ticket), `evaluate` (`DecisionRow.is_ticket`, and a
+"misrouted" check that only existed because three agents shared the table), the SQL checks
+(`WHERE ticket_id IS NULL` in every leg, and a whole "ticket routing" leg), and the two 4.3
+INSERTs wrote a ninth value, `CAST(NULL AS STRING)`. ops-sim, the first of the three readers
+D-068 named, decoded a ticket row only to resolve nothing with it. Section 6 had already gone
+the other way: D-070 gave the security agent its own `patch_decisions`, because every reader
+of `remediation_decisions` would have misread its rows. Spec:
+`.scratch/split-ticket-decisions/spec.md`.
+**Options.** Agreed with the user on 2026-11-27. The branches that mattered:
+- Keep D-068's one table and its branches, or one decisions table per use case. → One per use
+  case, the rule D-070 had followed for section 6 without stating it.
+- Which agents share a table. → Those whose input is the same kind and who answer in the same
+  shape. The release agent and the health agent both decide on a service window, so section 4
+  keeps one table. A ticket is not a window.
+- What a ticket decision row holds: the decision and a `ticket_id` to join on, the whole ticket
+  copied from `ticket_triage`, or the ticket's identifiers. → The identifiers: its time, id,
+  source and subject, then the decision.
+- `remediation_decisions` renamed for its two remaining writers, or kept. → Kept, with its
+  pre-D-068 columns.
+- ops-sim reads the ticket decisions too, or not. → Not: tickets are fire and forget for it.
+- The wall shows the split, or not. → Not: plumbing only.
+**Choice.**
+- **One decisions table per use case, shaped by its input.** Section 4 →
+  `remediation_decisions` (the release agent and the health agent). Section 5 →
+  `ticket_decisions` (the ticket responder). Section 6 → `patch_decisions`, unchanged (D-070).
+  A future use case gets its own table and never adds columns to an existing one.
+- **`ticket_decisions`** (`sql/sink_ticket_decisions.sql`), self-contained like
+  `patch_decisions`: the ticket first, copied from `ticket_triage`, then the decision. Seven
+  columns, in this order: `event_time` TIMESTAMP(3), when the ticket was created; `ticket_id`;
+  `source` (`ZENDESK` or `SERVICENOW`); `subject`; `action` STRING NOT NULL, `ROLLBACK`,
+  `SCALE_OUT` or `INVESTIGATE_UPSTREAM`, or `INVALID` when the call failed or the answer did
+  not parse; `reason`; `raw_response`. A 5 s watermark on `event_time`. No `agent_name`,
+  `trigger` or `target`, no `service_name` (always checkout) or `priority` (always P1), and no
+  description or classifier reason, which `ticket_triage` holds under the same `ticket_id`. The
+  `WITH` options are exactly `ticket_triage`'s (append, delete cleanup, read-uncommitted,
+  create-time, 24 h, earliest-offset, Avro, one bucket). The wall already reads a
+  `ticket_triage` or `patch_decisions` record's Kafka timestamp as the moment an agent's run
+  ended, and reads a `ticket_decisions` one the same way. No Real-Time Context Engine:
+  `rtce_topics` stays `[patch_decisions]`, since nothing asks about ticket decisions over MCP.
+  The file name is load-bearing: `tests/test_agent_sql.py` finds the columns an INSERT writes
+  in `sink_<table>.sql`.
+- **`remediation_decisions` goes back to its pre-D-068 shape** and keeps its name: eight
+  columns, `ticket_id` dropped. Its comments: `agent_name` `release_agent` or `health_agent`;
+  `trigger` `LATENCY_HIGH`, `ERROR_RATE_HIGH`, `TRAFFIC_HIGH` or `TRAFFIC_LOW`; `action`
+  `ROLLBACK`, `INVESTIGATE_UPSTREAM`, `OBSERVE` or `INVALID`, no `SCALE_OUT`; `window_end` only
+  a window's end; `target` keeps D-072's comment. Its header names two writers, the two 4.3
+  INSERTs.
+- **The writers.** Lab 5.3's INSERT writes `ticket_decisions`: `tr.event_time`,
+  `tr.ticket_id`, `tr.source`, `tr.subject`, the action's `CASE`, the reason and
+  `a.agent_response`. Its HIGH filter, its input and its parsing don't change. The two 4.3
+  INSERTs lose their trailing `CAST(NULL AS STRING)`. The copies in `statements.tf` follow,
+  character for character.
+- **ops-sim never reads `ticket_decisions`.** It keeps tailing `remediation_decisions`. It never
+  had ticket code: a ticket row decoded like any other and resolved nothing, since checkout
+  never has an incident (D-065). Only docstrings and tests named ticket rows. `SCALE_OUT` can no
+  longer reach it at all.
+- **The wall: plumbing only, nothing on screen changes.** A fifteenth consumer thread reads
+  `ticket_decisions` as the `patch_decisions` one does: 10 minutes back, with Kafka timestamps
+  (`use_kafka_ts=True`; without it the answer falls back to the ticket's `event_time` and the
+  Responder bars lose their length). `apply_ticket_decision`, keyed by `ticket_id` in the
+  pattern of `apply_patch_decision`, replaces `_apply_ticket_decision`: it reads `event_time`
+  when nothing has set it yet, the `action` (`INVALID` when missing), the `reason`, and the
+  Kafka timestamp as `answered_at`, the earliest winning. `apply_decision` is metric only. The
+  Responder lane, its tooltip, the Issues panel's "Median time to remediate", the status and the
+  header look as before.
+- **The wall's dead `SCALE_OUT` goes.** Since D-068 only a ticket row could carry `SCALE_OUT`
+  in `remediation_decisions`, and now none can, so its `FIX_ACTIONS` entry, the "Scaled out to N
+  replicas" status and its `targetText` case in `opswall.js` are removed. `ACTION_WORDS` keeps
+  "Scale out" for the Responder bars.
+- **`evaluate`.** `ticket_decisions` joins the ticket tables (`--ticket-decisions-topic`,
+  `--ticket-decision-rows`, `--dump-ticket-decisions`), and `--decisions-topic`,
+  `--decision-rows`, `--dump-decisions` and `--no-decisions` are metric only. The ticket half
+  reads a row type of its own, `TicketDecision` in `scripts/evaluation/tickets.py`, since
+  `DecisionRow.from_record` requires a `window_end` and a `service_name`. The misrouted and
+  bad-target checks go: a table with one writer and no agent, trigger or target column can't
+  hold either mistake. The routing error, a decision on a ticket with no HIGH verdict, stays,
+  and so do the first answer per ticket by Kafka timestamp, the unexpected answers and the
+  `INVALID` actions. `TICKET_RESPONDER`, `SCALE_OUT` and the responder's three actions
+  (`RESPONDER_ACTIONS`) move to `tickets.py`; `HIGH_SEVERITY_TICKET` is gone; `DecisionRow`
+  loses `ticket_id` and `is_ticket`. `score_tickets(tables, range_from, range_to)` finds the
+  decisions in `TicketTables`. An empty `ticket_decisions` gets the ticket tables' usual hint
+  ("has no rows yet"), and a stack applied before D-073, which has no such topic, gets "doesn't
+  exist yet", as a missing `p1_tickets` does.
+- **The SQL checks.** `remediation_routing.sql` loses its third problem, the ticket routing,
+  and the first two lose their `ticket_id` filters. `remediation_call_rate.sql` counts the metric
+  decisions with a plain `COUNT(*)` over `remediation_decisions`, and the ticket decisions with
+  one over `ticket_decisions`.
+- **Terraform and the counts.** `create_ticket_decisions_table` sits in the `depends_on` chain
+  between `ticket_triage` and `critical_cves`, and `flink_statements` lists it. `OUTPUT_TOPICS`
+  gains `ticket_decisions`, after `ticket_triage`, so `uv run reset`, `reset-all`, the readiness
+  check and `provision` pick it up. 15 tables (7 source and 8 output), 16 statements and 23
+  resources per developer; with `deploy_labs`, 32 statements and 39 resources; 15 topics on the
+  wall.
+- **Stacks built before D-073** (`platform-team/README.md`, "Updating stacks you built
+  earlier", in place of D-068's steps): `uv run reset` to stop the agent INSERTs, ``DROP TABLE
+  `remediation_decisions`;`` in `RIVER-OOPS-DEMO-CLUSTER`, apply (it recreates the table
+  without `ticket_id` and creates `ticket_decisions`), then restart 4.3 and 5.3. Without the
+  drop, `IF NOT EXISTS` keeps the nine-column table and the 4.3 INSERTs, which write eight
+  values, fail. On such a stack `uv run reset` ends with `Topic ticket_decisions: MISSING` and
+  exits nonzero, after it has deleted the statements and dropped the agents; the README says so.
+- **Out of scope**: the attendee walkthrough `docs/tracks/PRE-PROVISIONED.md`, which is not in
+  this repo and which the user carries over by hand (lab 5.3's table, any "one table of
+  decisions" claim, any query that reads ticket decisions from `remediation_decisions` or
+  filters on `ticket_id`, `HIGH_SEVERITY_TICKET` or `ticket_responder`, the counts); the wall's
+  silence on a missing topic, true of every topic. Historical records stay as they were: D-068's
+  body (it gets pointers), `checkpoints/` and the other `.scratch` features.
+**Why.**
+- **The fan-in bought nothing.** One decisions table for ops-sim, the wall and `evaluate` only
+  moved the split into each reader: ops-sim resolved nothing with a ticket row, and the wall,
+  `evaluate` and the checks each set the ticket rows apart before doing anything with them. The
+  cost was a table whose columns meant different things from row to row.
+- **Shaped by its input.** A table reads honestly when every row fills every column with the
+  same meaning. The two section 4 agents' rows do: a service, a window, an agent, a trigger, a
+  target for a rollback. A ticket has none of the window's columns and an identity of its own,
+  so it gets its own table, as D-070's findings did.
+- **The ticket's identifiers, copied.** The wall and `evaluate` key a decision by `ticket_id`.
+  `event_time` carries the watermark and gives the wall the ticket's time even when the
+  decision arrives before the ticket's other records. `source` and `subject` make a row
+  readable on its own, in the Console or a dump, without a join. Copying the rest would store
+  the ticket twice, and `service_name` and `priority` are constants here.
+- **One writer, nothing to misroute.** With one writer and no agent, trigger or target column,
+  the misrouted and bad-target checks and the routing check's ticket leg could never fail, so
+  they go rather than stay as dead code. The same goes for the wall's `SCALE_OUT` metric path.
+- **Nothing visible changes**, so the live check of the wall is that it looks as it did.
+**Pending (live check).** After the README's migration steps, the apply and a restart of 4.3
+and 5.3: checkout's Responder bars still read e.g. "Scale out in 6s", not "No answer", which
+also answers D-068's question about the decisions' Kafka timestamp for this table; the tooltip
+shows the action and the reason, and "Median time to remediate" is filled in. `uv run evaluate`
+scores the responder's answers, and its metric half is unchanged. `remediation_call_rate.sql`'s
+"ticket decisions" tracks its "HIGH ticket_triage rows", and `remediation_routing.sql` returns
+no rows. `uv run reset` empties `ticket_decisions` too.
+**Impact.** Five issues under `.scratch/split-ticket-decisions/issues/`. `uv run pytest`: 961
+passed before, 967 after issue 01, 967 after 02, 965 after 03, and 961 after 04 and 05.
+
+Issue 01 (the tables, their writers, Terraform, the topic lists and the checks):
+`sql/sink_ticket_decisions.sql` (new: the seven columns, `ticket_triage`'s `WITH` block and
+watermark, and a header in the style of `sink_patch_decisions.sql`: no RTCE, ops-sim doesn't
+read it, why read-uncommitted), `sql/sink_remediation_decisions.sql` (`ticket_id` gone, the
+comments reverted, two writers, a D-073 paragraph on where the other two agents write, and a
+migration pointer to the README), `sql/5.3_insert_ticket_responder.sql` (the INSERT, and the
+header paragraphs that explained the fan-in), `sql/4.3_insert_release_agent.sql` and
+`sql/4.3_insert_health_agent.sql` (no trailing null, and no sentence about it),
+`sql/sink_ticket_triage.sql` (5.3 writes `ticket_decisions`), `sql/checks/remediation_routing.sql`
+(leg 3 gone; legs 1 and 2 lose `ticket_id IS NULL` and their `ticket_id` output column, and leg 1
+its `HIGH_SEVERITY_TICKET` exclusion), `remediation_call_rate.sql` and `sql/checks/README.md`.
+Terraform: `platform-team/modules/developer/statements.tf` (`create_ticket_decisions_table`,
+which `critical_cves` now depends on; the `remediation_decisions` heredoc and the copies of the
+three agent INSERTs regenerated from `sql/`; the counts; the RTCE note says `ticket_decisions`
+gets none), `modules/developer/outputs.tf`, `modules/developer/main.tf`, `platform-team/main.tf`,
+`platform-team/outputs.tf` and `platform-team/README.md` (the table list, the 23 resources,
+sixteen statements, fifteen tables in the readiness row, 39 and 23 in the demo, fifteen topics,
+eight output topics, and the migration steps above in place of D-068's);
+`platform-team/tests/developer_module.tftest.hcl` and `environments.tftest.hcl` (16 and 32
+statements, `ticket_decisions`' columns and options, no `ticket_id` in `remediation_decisions`,
+5.3 writes `ticket_decisions`; RTCE still on exactly one topic). Python:
+`scripts/common/topics.py` (`ticket_decisions` after `ticket_triage`, in lab order), and the
+docstrings and messages of `scripts/reset.py`, `scripts/reset_all.py` and
+`scripts/preprovisioned/provision.py`. Tests: `tests/test_agent_sql.py` (no `ticket_id` among the
+metric columns; the responder's seven; `test_no_4_3_insert_writes_a_ticket`; the reverted
+comments checked against the scorer's agents and actions; three tests on the new table),
+`tests/test_schema_vs_ddl.py`, `tests/test_platform_team_sync.py`, `tests/test_reset.py` (its
+help test now normalizes whitespace, since argparse wrapped the longer description),
+`tests/test_reset_all.py`, `tests/test_preprovisioned_readiness.py` (15 tables), and the schema
+in `opsgen/tests/test_decisions.py`, which is compared with the DDL. `terraform fmt`,
+`init -backend=false`, `validate` and `test` (23 passed) offline; no apply.
+
+Issue 02 (the wall): `scripts/opswall/consumer.py` (`TICKET_DECISIONS_TOPIC`, its thread after
+`ticket_triage`, fifteen topics, the Kafka-timestamp comment), `scripts/opswall/state.py`
+(`apply_ticket_decision`; `apply_decision` without its `ticket_id` branch, with a docstring;
+`FIX_ACTIONS` is `ROLLBACK` and `INVESTIGATE_UPSTREAM`; no "Scaled out" status; the module
+docstring and the `Ticket` comments), `static/opswall.js` (no `SCALE_OUT` in `targetText`),
+`scripts/opswall/app.py` (fifteen topics). `apply_ticket_decision` doesn't fill the ticket's
+`source` and `subject` from the decision, so it reads exactly what the spec lists. Tests:
+`tests/test_opswall_state.py` (`_respond` sends the seven-column record through
+`apply_ticket_decision`; "a ticket decision stays out of the metric rows" now sends two
+responder decisions that way; a decision without a `ticket_id` is ignored; the `SCALE_OUT` tile
+case is gone; a payments metric test answers `INVESTIGATE_UPSTREAM` where it answered
+`SCALE_OUT`), `tests/test_opswall_ingest.py` (`TICKET_DECISIONS_SCHEMA`, a ticket decision
+through the real Avro path, 15 topics; `DECISIONS_SCHEMA`, left unused, deleted).
+
+Issue 03 (`evaluate`): `scripts/evaluation/tickets.py` (`TICKET_DECISIONS`, `TICKET_RESPONDER`,
+`SCALE_OUT`, `RESPONDER_ACTIONS`; `TicketDecision`, where a null or blank action reads as
+`INVALID`, as on the wall; `TicketTables.decisions`; `score_tickets` and `TicketReport` without
+`bad_targets` and `misrouted`; the docstring), `scripts/evaluation/decisions.py` (the ticket
+constants, `DecisionRow.ticket_id`, `is_ticket` and the filter gone; `ACTIONS` is `ROLLBACK`,
+`INVESTIGATE_UPSTREAM` and `OBSERVE`; `DecisionReport.read` counts every decision; the
+docstring), `scripts/evaluation/detection.py` (docstring), `scripts/evaluate.py` (the options;
+`_load_tickets` reads `ticket_decisions` after `ticket_triage`; `remediation_decisions` is read
+for the metric half only; `_render_tickets` without the misrouted and bad-target lines; the
+docstring). Tests: `tests/test_evaluate_tickets.py` (`TicketDecision` answers; the end-to-end
+harness writes `ticket_decisions`; the usual empty-table hint; the dump round trip on the new
+options; the first answer by Kafka timestamp; `ticket_decisions` among the missing tables; the
+misrouted and bad-target tests gone), `tests/test_evaluate_decisions.py` (D-068's ticket section
+gone), `tests/test_agent_sql.py` (the responder's constants from `tickets.py`, and `ACTIONS =
+(*METRIC_ACTIONS, SCALE_OUT)`, so the 4.3 INSERTs are still checked never to accept
+`SCALE_OUT`).
+
+Issue 04 (ops-sim), docstrings and tests only: `opsgen/decisions.py` (the feed reads the two 4.3
+agents' decisions; the responder writes `ticket_decisions`, which ops-sim never reads),
+`opsgen/engine.py` (`Decision` no longer says that `SCALE_OUT` leaves the replicas alone),
+`opsgen/tests/test_decisions.py` (D-068's four ticket-decision tests and their helpers gone; the
+one on a health decision with a null `ticket_id` only repeated other tests once the column
+went).
+
+Issue 05 (this entry and the docs): `DECISIONS.md` (this entry; "Superseded in part by D-073"
+pointers in D-068, its heading and a closing note; one-line amendments to D-034, D-050, D-065,
+D-070, D-071 and D-072 where a sentence had become false), `docs/data-flow.md` (checkout's flow
+ends in `ticket_decisions`; `remediation_decisions` is web-gateway's and payments'; the layout)
+and `docs/data-flow.html`, regenerated with the gitignored `.scratch/data-flow/build.py`, whose
+hard-coded drawing now ends checkout's row in `ticket_decisions` and drops checkout's tab up to
+`remediation_decisions`. The sweep of the tree for `remediation_decisions` and `ticket_id`
+found no other claim that ticket decisions live in `remediation_decisions`, and one stale
+comment: `DecisionReport.bad_targets` in `scripts/evaluation/decisions.py` named a wrong replica
+count, a check gone since D-068.
+
+Amends D-034 (eight columns again), D-050 (Terraform creates `ticket_decisions`, and
+`remediation_decisions` without `ticket_id`), D-065 (ops-sim never sees a ticket decision),
+D-069 (23 resources per developer; 32 statements and 39 resources with `deploy_labs`), D-071
+(eight output topics; the DDL's comments name two agents) and D-072 (no null `ticket_id`, the
+`agent_name` comment, the routing check's ticket leg). Partly supersedes D-068 (where the ticket
+responder writes, `remediation_decisions.ticket_id`, and what was built on the shared table).

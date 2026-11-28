@@ -78,7 +78,7 @@ run "deploy_labs_reaches_every_environment" {
   }
 
   assert {
-    condition     = alltrue([for m in values(module.developer) : length(m.flink_statements) == 31])
+    condition     = alltrue([for m in values(module.developer) : length(m.flink_statements) == 32])
     error_message = "with deploy_labs, every developer's stack must run the labs' 16 statements"
   }
 }
@@ -109,8 +109,8 @@ run "patch_agent_url_has_no_trailing_slash" {
 
 run "the_workshop_apply_runs_no_lab_statement" {
   assert {
-    condition     = alltrue([for m in values(module.developer) : length(m.flink_statements) == 15])
-    error_message = "by default, every developer's stack must run only the fourteen tables and the model"
+    condition     = alltrue([for m in values(module.developer) : length(m.flink_statements) == 16])
+    error_message = "by default, every developer's stack must run only the fifteen tables and the model"
   }
 }
 

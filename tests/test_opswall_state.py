@@ -315,7 +315,7 @@ def test_agents_starting_mid_run_still_close_the_block():
 def test_a_decision_for_another_trigger_or_no_run_is_ignored():
     st = OpsWallState()
     _health(st, "payments", T0 + 10, lat="HIGH")
-    _decide(st, "payments", T0 + 10, at=T0 + 20, action="SCALE_OUT", trigger="TRAFFIC_HIGH")
+    _decide(st, "payments", T0 + 10, at=T0 + 20, action="INVESTIGATE_UPSTREAM", trigger="TRAFFIC_HIGH")
     _decide(st, "payments", T0 + 100, at=T0 + 110)  # a window that was never flagged
     [block] = _svc(st, "payments", T0 + 30)["blocks"]
     assert block["open"] is True and block["decisionCount"] == 0
@@ -429,7 +429,6 @@ def test_the_tile_waits_for_the_agent_while_a_block_is_open():
 
 @pytest.mark.parametrize(("action", "trigger", "target", "text"), [
     ("ROLLBACK", "LATENCY_HIGH", "2.9.4", "Rolled back to v2.9.4"),
-    ("SCALE_OUT", "TRAFFIC_HIGH", "6", "Scaled out to 6 replicas"),
     ("INVESTIGATE_UPSTREAM", "TRAFFIC_LOW", None, "Traced to upstream"),
 ])
 def test_the_tile_shows_the_fix_for_two_minutes(action, trigger, target, text):
@@ -999,10 +998,12 @@ def _truth(st, tid, severity="HIGH", action="SCALE_OUT", t=TK):
 
 
 def _respond(st, tid, at, action="SCALE_OUT", reason="Checkout times out under the sale.", t=TK):
-    """Lab 5.3's decision in remediation_decisions: window_end is the ticket's event_time."""
-    st.apply_decision({"window_end": _dt(t), "service_name": "checkout", "agent_name": "ticket_responder",
-                       "trigger": "HIGH_SEVERITY_TICKET", "action": action, "target": None, "reason": reason,
-                       "raw_response": f"Action: {action}\nReason: {reason}", "ticket_id": tid}, kafka_ts=at)
+    """Lab 5.3's ticket_decisions record (D-073): the ticket's event_time, id, source and subject
+    copied from ticket_triage, then the decision; `at` is its Kafka timestamp."""
+    ticket = _fields(tid, t)
+    st.apply_ticket_decision({**{k: ticket[k] for k in ("event_time", "ticket_id", "source", "subject")},
+                              "action": action, "reason": reason,
+                              "raw_response": f"Action: {action}\nReason: {reason}"}, kafka_ts=at)
 
 
 def _tpos(t, now=NOW):
@@ -1230,18 +1231,24 @@ def test_a_ticket_decision_stays_out_of_the_metric_rows():
     _incident(st, "payments", T0, T0 + 40)
     _health(st, "payments", T0 + 10, lat="HIGH")
     before = _svc(st, "payments", T0 + 20)
-    # A decision carrying a ticket_id is the responder's, whatever else it says: it must not
-    # close the block, count anywhere, or turn the tile to "Rolled back".
-    st.apply_decision({"window_end": _dt(T0 + 10), "service_name": "payments", "agent_name": "ticket_responder",
-                       "trigger": "LATENCY_HIGH", "action": "ROLLBACK", "target": None, "reason": "r",
-                       "ticket_id": "ZD-48215"}, kafka_ts=T0 + 18)
-    _respond(st, "INC0041872", at=T0 + 19, action="SCALE_OUT", t=T0 + 10)  # an ordinary one, on checkout
+    # The responder's decisions have their own topic and applier (D-073). One on a ticket created
+    # at the very end of payments' flagged window, a ROLLBACK even, must not close the block,
+    # count anywhere, or turn the tile to "Rolled back".
+    _respond(st, "ZD-48215", at=T0 + 18, action="ROLLBACK", t=T0 + 10)
+    _respond(st, "INC0041872", at=T0 + 19, action="SCALE_OUT", t=T0 + 10)
     after = _svc(st, "payments", T0 + 20)
     assert after["blocks"] == before["blocks"] and after["blocks"][0]["open"] is True
     assert (after["status"], after["issues"]) == ("anomaly", before["issues"])
     assert _svc(st, "payments", T0 + 140)["status"] == "healthy"  # no fix shown, even once the block is gone
     checkout = _svc(st, "checkout", T0 + 20)
     assert "blocks" not in checkout and checkout["status"] == "healthy"  # a ticket row draws no metric block
+
+
+def test_a_ticket_decision_without_a_ticket_id_is_ignored():
+    st = OpsWallState()
+    st.apply_ticket_decision({"event_time": _dt(TK), "action": "ROLLBACK", "reason": "r"}, kafka_ts=TK + 5)
+    row = _row(st)
+    assert row["tickets"]["newest"] == [] and row["runs"] == []
 
 
 def test_trim_drops_the_tickets_older_than_the_axis_plus_the_margin():

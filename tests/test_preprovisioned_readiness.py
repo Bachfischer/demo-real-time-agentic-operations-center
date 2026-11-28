@@ -131,18 +131,20 @@ def test_the_ticket_and_cve_source_tables_are_checked_too():
 
 
 def test_the_ticket_and_cve_output_tables_are_checked_too():
-    # D-068: lab 5.1 fills p1_tickets and lab 5.2 ticket_triage; D-070: lab 6.1 fills
-    # critical_cves and lab 6.4 patch_decisions. Terraform creates all four.
+    # D-068: lab 5.1 fills p1_tickets and lab 5.2 ticket_triage; D-073: lab 5.3 fills
+    # ticket_decisions; D-070: lab 6.1 fills critical_cves and lab 6.4 patch_decisions.
+    # Terraform creates all five.
     assert provision.OUTPUT_TABLES == (
         "service_error_rate",
         "service_health",
         "remediation_decisions",
         "p1_tickets",
         "ticket_triage",
+        "ticket_decisions",
         "critical_cves",
         "patch_decisions",
     )
-    assert len(provision.PLATFORM_TABLES) == 14
+    assert len(provision.PLATFORM_TABLES) == 15
 
 
 def test_a_missing_ticket_output_table_names_the_platform_team(monkeypatch, capsys, card_path):

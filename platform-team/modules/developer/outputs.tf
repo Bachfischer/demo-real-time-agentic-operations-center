@@ -53,6 +53,7 @@ output "flink_statements" {
       remediation_decisions = confluent_flink_statement.create_remediation_decisions_table
       p1_tickets            = confluent_flink_statement.create_p1_tickets_table
       ticket_triage         = confluent_flink_statement.create_ticket_triage_table
+      ticket_decisions      = confluent_flink_statement.create_ticket_decisions_table
       critical_cves         = confluent_flink_statement.create_critical_cves_table
       patch_decisions       = confluent_flink_statement.create_patch_decisions_table
       llm_textgen_model     = confluent_flink_statement.llm_textgen_model

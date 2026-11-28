@@ -1,7 +1,8 @@
 """platform-team/ must work when copied out of the repo, so its developer module
-carries its own copies of the fourteen CREATE TABLE statements (seven source tables, seven
-output tables) and of the labs' sixteen statements (D-069; section 4's four are one agent and
-one INSERT per use case, D-072, and section 6's five come from D-070).
+carries its own copies of the fifteen CREATE TABLE statements (seven source tables, eight
+output tables, ticket_decisions the last to come, D-073) and of the labs' sixteen statements
+(D-069; section 4's four are one agent and one INSERT per use case, D-072, and section 6's five
+come from D-070).
 This test keeps those copies in step with the single source of truth in sql/ (the tables
 with whitespace normalized, the labs character for character, apart from lab 6.2's
 endpoint, which is patch_agent_url), the labs' statements behind deploy_labs, the
@@ -33,6 +34,7 @@ COPIED_TABLES = (
     ("remediation_decisions", "sql/sink_remediation_decisions.sql"),
     ("p1_tickets", "sql/sink_p1_tickets.sql"),  # D-068: labs 5.1 and 5.2
     ("ticket_triage", "sql/sink_ticket_triage.sql"),
+    ("ticket_decisions", "sql/sink_ticket_decisions.sql"),  # D-073: lab 5.3
     ("critical_cves", "sql/sink_critical_cves.sql"),  # D-070: labs 6.1 and 6.4
     ("patch_decisions", "sql/sink_patch_decisions.sql"),
 )
@@ -102,7 +104,7 @@ def test_statements_tf_matches_sql_source(table, sql_path):
     )
 
 
-def test_all_fourteen_tables_are_present():
+def test_all_fifteen_tables_are_present():
     assert set(_heredoc_tables()) == {
         "service_metrics",
         "service_deployments",
@@ -116,6 +118,7 @@ def test_all_fourteen_tables_are_present():
         "remediation_decisions",
         "p1_tickets",
         "ticket_triage",
+        "ticket_decisions",
         "critical_cves",
         "patch_decisions",
     }
@@ -229,8 +232,9 @@ def test_only_the_lab_statements_are_behind_deploy_labs():
 def test_the_statements_run_one_after_another_sources_then_outputs_then_the_model_then_the_labs():
     """D-037: one chain, each statement waiting for the one before. D-068: the sources first
     (D-070's two CVE sources after the tickets'), then the output tables in the order the labs
-    fill them (D-070's two after the tickets'), and the model. D-069: then the labs'
-    statements, in lab order, section 6's five after 5.3's INSERT (D-070)."""
+    fill them (D-073's ticket_decisions after ticket_triage, and D-070's two after it), and
+    the model. D-069: then the labs' statements, in lab order, section 6's five after 5.3's
+    INSERT (D-070)."""
     bodies = _resource_bodies()
     after = {}
     for name, body in bodies.items():
@@ -253,6 +257,7 @@ def test_the_statements_run_one_after_another_sources_then_outputs_then_the_mode
         "create_remediation_decisions_table",
         "create_p1_tickets_table",
         "create_ticket_triage_table",
+        "create_ticket_decisions_table",
         "create_critical_cves_table",
         "create_patch_decisions_table",
         "llm_textgen_model",
@@ -264,7 +269,8 @@ def test_the_statements_run_one_after_another_sources_then_outputs_then_the_mode
 def test_rtce_is_on_for_patch_decisions_once_its_table_exists():
     """D-070, spec decision 12: Terraform turns the Real-Time Context Engine on for
     patch_decisions' topic, and only after the CREATE TABLE that makes the topic. It hangs off
-    the chain rather than joining it: nothing waits for it (the chain test above would break)."""
+    the chain rather than joining it: nothing waits for it (the chain test above would break).
+    ticket_decisions gets none: nothing queries the ticket decisions over RTCE (D-073)."""
     rtce = _bodies("confluent_rtce_topic")
     assert list(rtce) == ["patch_decisions"]
     body = rtce["patch_decisions"]

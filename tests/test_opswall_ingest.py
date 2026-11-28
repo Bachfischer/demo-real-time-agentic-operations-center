@@ -247,7 +247,7 @@ def test_live_metrics_records_reach_the_charts_and_the_rail(registry):
 
 # The tables the labs write have no repo .avsc: their value schemas as Confluent Cloud
 # registers them from sql/sink_p1_tickets.sql, sink_ticket_triage.sql and
-# sink_remediation_decisions.sql (TIMESTAMP(3) as local-timestamp-millis, D-027; NOT NULL
+# sink_ticket_decisions.sql (TIMESTAMP(3) as local-timestamp-millis, D-027; NOT NULL
 # columns bare, the rest nullable).
 _TS = {"type": "long", "logicalType": "local-timestamp-millis"}
 _TICKET_FIELDS = [
@@ -269,11 +269,14 @@ TRIAGE_SCHEMA = _flink_schema([
     {"name": "reason", "type": ["null", "string"], "default": None},
     {"name": "raw_response", "type": ["null", "string"], "default": None},
 ])
-DECISIONS_SCHEMA = _flink_schema([
-    {"name": "window_end", "type": _TS},
-    *({"name": n, "type": "string"} for n in ("service_name", "agent_name", "trigger", "action")),
-    *({"name": n, "type": ["null", "string"], "default": None}
-      for n in ("target", "reason", "raw_response", "ticket_id")),
+# The responder's own table since D-073 (it wrote remediation_decisions under D-068): the ticket
+# first, copied from ticket_triage, then the decision.
+TICKET_DECISIONS_SCHEMA = _flink_schema([
+    {"name": "event_time", "type": ["null", _TS], "default": None},
+    *({"name": n, "type": ["null", "string"], "default": None} for n in ("ticket_id", "source", "subject")),
+    {"name": "action", "type": "string"},
+    {"name": "reason", "type": ["null", "string"], "default": None},
+    {"name": "raw_response", "type": ["null", "string"], "default": None},
 ])
 
 
@@ -285,7 +288,7 @@ def test_a_record_from_each_ticket_topic_reaches_checkouts_row(registry):
         registry.register_schema(subject, Schema((ROOT / "schemas" / avsc).read_text(), "AVRO"))
     registry.register_schema("p1_tickets-value", P1_TICKETS_SCHEMA)
     registry.register_schema("ticket_triage-value", TRIAGE_SCHEMA)
-    registry.register_schema("remediation_decisions-value", DECISIONS_SCHEMA)
+    registry.register_schema("ticket_decisions-value", TICKET_DECISIONS_SCHEMA)
 
     # The first P1 the real ticket clock produces that is really HIGH (seed 1).
     start = 1_800_000_000.0
@@ -307,10 +310,9 @@ def test_a_record_from_each_ticket_topic_reaches_checkouts_row(registry):
     st.apply_p1_ticket(through("p1_tickets", ticket), kafka_ts=created + 1)
     st.apply_triage(through("ticket_triage", {**ticket, "severity": "HIGH", "reason": "Everyone is affected.",
                                               "raw_response": "Severity: HIGH"}), kafka_ts=created + 4)
-    st.apply_decision(through("remediation_decisions", {
-        "window_end": ticket["event_time"], "service_name": "checkout", "agent_name": "ticket_responder",
-        "trigger": "HIGH_SEVERITY_TICKET", "action": new.answer_key["expected_action"], "target": None,
-        "reason": "It matches the cue.", "raw_response": "Action: ...", "ticket_id": new.ticket["ticket_id"]}),
+    st.apply_ticket_decision(through("ticket_decisions", {
+        **{k: ticket[k] for k in ("event_time", "ticket_id", "source", "subject")},
+        "action": new.answer_key["expected_action"], "reason": "It matches the cue.", "raw_response": "Action: ..."}),
         kafka_ts=created + 9)
 
     row = _service(st, "checkout", created + 30)
@@ -422,11 +424,12 @@ def test_the_consumer_tails_its_topics_from_where_the_chart_starts(monkeypatch):
     by_topic = {kw["topic"]: kw for kw in tails}
     assert set(by_topic) == {"service_deployments", "service_health", "service_error_rate",
                              "remediation_decisions", "service_incidents", "service_metrics",
-                             # checkout's tickets (D-068)
-                             "support_tickets", "p1_tickets", "ticket_triage", "ticket_answer_key",
+                             # checkout's tickets (D-068), the responder's decisions their own (D-073)
+                             "support_tickets", "p1_tickets", "ticket_triage", "ticket_decisions",
+                             "ticket_answer_key",
                              # the code security incidents (D-070)
                              "cve_scans", "critical_cves", "cve_answer_key", "patch_decisions"}
-    assert len(tails) == 14
+    assert len(tails) == 15
     metrics = by_topic[METRICS_TOPIC]
     assert metrics["apply"] == st.apply_metric
     assert metrics["key_deserializer"] is None and metrics["use_kafka_ts"] is False
@@ -438,11 +441,13 @@ def test_the_consumer_tails_its_topics_from_where_the_chart_starts(monkeypatch):
     assert errors["key_deserializer"] is None and errors["use_kafka_ts"] is False
     assert errors["assign"](object()) is True
     assert seeks[-1] == ("service_error_rate", 600)
-    # The ticket topics, from the same 10 minutes back. The two the labs write are read with
-    # their Kafka timestamps, as decisions are: they are when each agent started and answered.
+    # The ticket topics, from the same 10 minutes back. The three the labs write are read with
+    # their Kafka timestamps, as decisions are: they are when the classifier started, and when
+    # each agent answered (D-068, D-073).
     for topic, apply, uses_ts in (("support_tickets", st.apply_ticket, False),
                                   ("p1_tickets", st.apply_p1_ticket, True),
                                   ("ticket_triage", st.apply_triage, True),
+                                  ("ticket_decisions", st.apply_ticket_decision, True),
                                   ("ticket_answer_key", st.apply_answer_key, False)):
         tail = by_topic[topic]
         assert (tail["apply"], tail["key_deserializer"], tail["use_kafka_ts"]) == (apply, None, uses_ts), topic

@@ -8,12 +8,13 @@
 --
 -- The ticket legs (D-068) cost one call per ticket that reaches them: the classifier one per
 -- P1 ticket (`ticket_triage rows` tracks `p1_tickets rows`, about 1.2 a minute), the
--- responder one per HIGH verdict (`ticket decisions` tracks `HIGH ticket_triage rows`). Both
--- agent INSERTs read from the earliest offset (D-071), so the tickets that came in before one
--- was started get a row too: `ticket_triage rows` falls behind `p1_tickets rows` only while
--- 5.2 works through its replay, one model call per P1, and only a gap that keeps growing
--- once it has caught up is a problem. P2 and P3 tickets cost nothing; `p1_tickets` holds
--- none (lab 5.1's filter).
+-- responder one per HIGH verdict (`ticket decisions`, the rows of ticket_decisions, the
+-- responder's own table since D-073, tracks `HIGH ticket_triage rows`). Both agent INSERTs
+-- read from the earliest offset (D-071), so the tickets that came in before one was started
+-- get a row too: `ticket_triage rows` falls behind `p1_tickets rows` only while 5.2 works
+-- through its replay, one model call per P1, and only a gap that keeps growing once it has
+-- caught up is a problem. P2 and P3 tickets cost nothing; `p1_tickets` holds none (lab 5.1's
+-- filter).
 --
 -- Section 6 (D-070) works the same way: the security agent costs one call per critical
 -- finding (`patch_decisions rows` tracks `critical_cves rows`, about 1.2 a minute), and the
@@ -34,8 +35,8 @@
 -- The flagged counts follow the routing, one agent per use case (D-072): every anomalous
 -- service_health row goes to the health agent, whether latency or traffic was flagged, and
 -- every HIGH service_error_rate row to the release agent, so each flagged row is one expected
--- call. A decision with a ticket_id is the responder's (lab 5.3); the metric agents write it
--- as null.
+-- call. Each agent's decisions are in its use case's own table (D-073): `metric agent
+-- decisions` counts remediation_decisions, which only the two 4.3 INSERTs write.
 SELECT 'service_health rows' AS what, COUNT(*) AS n
 FROM `service_health` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
@@ -52,9 +53,7 @@ SELECT 'HIGH service_error_rate rows (one expected agent call each)', CAST(SUM(
 ) AS BIGINT)
 FROM `service_error_rate` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
-SELECT 'metric agent decisions', CAST(SUM(
-  CASE WHEN ticket_id IS NULL THEN 1 ELSE 0 END
-) AS BIGINT)
+SELECT 'metric agent decisions', COUNT(*)
 FROM `remediation_decisions` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
 SELECT 'p1_tickets rows (one expected classifier call each)', COUNT(*)
@@ -68,10 +67,8 @@ SELECT 'HIGH ticket_triage rows (one expected responder call each)', CAST(SUM(
 ) AS BIGINT)
 FROM `ticket_triage` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
-SELECT 'ticket decisions', CAST(SUM(
-  CASE WHEN ticket_id IS NOT NULL THEN 1 ELSE 0 END
-) AS BIGINT)
-FROM `remediation_decisions` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
+SELECT 'ticket decisions', COUNT(*)
+FROM `ticket_decisions` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
 SELECT 'critical_cves rows (one expected security agent call each)', COUNT(*)
 FROM `critical_cves` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */

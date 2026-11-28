@@ -12,9 +12,11 @@ subject only, not in the value.
 The two CVE source tables (D-070) copy support_tickets' options, checked here too.
 
 The two ticket output tables (D-068) have no .avsc (Flink writes them), but they copy
-support_tickets' columns and options, so their DDL is checked against it here too. So do
-section 6's two (D-070): critical_cves copies cve_scans, and patch_decisions carries the
-finding, the security agent's decision and the patch agent's answer.
+support_tickets' columns and options, so their DDL is checked against it here too, and so is
+lab 5.3's ticket_decisions (D-073), which carries the ticket's identifiers and the
+responder's decision. So do section 6's two (D-070): critical_cves copies cve_scans, and
+patch_decisions carries the finding, the security agent's decision and the patch agent's
+answer.
 """
 
 import json
@@ -216,10 +218,11 @@ def test_the_ticket_output_tables_carry_the_ticket_then_the_verdict():
     ]
 
 
-@pytest.mark.parametrize("table", ["p1_tickets", "ticket_triage"])
+@pytest.mark.parametrize("table", ["p1_tickets", "ticket_triage", "ticket_decisions"])
 def test_the_ticket_output_tables_take_support_tickets_options(table):
     # The same WITH options, bucket and 5 s watermark as support_tickets: append-only and
-    # read-uncommitted, so the classifier never waits about a minute for a commit (D-063).
+    # read-uncommitted, so the classifier never waits about a minute for a commit (D-063), and
+    # neither does the wall for a ticket decision (D-073).
     def tail(path):
         sql = (ROOT / path).read_text()
         return sql[sql.index("  WATERMARK") :]
@@ -252,6 +255,30 @@ FINDING_COLUMNS = [
 
 def _not_null_columns(sql: str) -> list[str]:
     return [m.group(1) for ln in sql.splitlines() if (m := _COLUMN.match(ln)) and " NOT NULL" in ln]
+
+
+def test_ticket_decisions_carries_the_ticket_then_the_decision():
+    # D-073: lab 5.3's own table. The ticket's time, id, source and subject, typed as
+    # ticket_triage has them, then the responder's decision, which is never null. A ticket has
+    # no window, agent, trigger or target, and service_name and priority never change.
+    sql = (ROOT / "sql/sink_ticket_decisions.sql").read_text()
+    columns = _ddl_columns(sql)
+    assert list(columns.items()) == [
+        ("event_time", "local-timestamp-millis"),
+        ("ticket_id", "string"),
+        ("source", "string"),
+        ("subject", "string"),
+        ("action", "string"),
+        ("reason", "string"),
+        ("raw_response", "string"),
+    ]
+    triage = _ddl_columns((ROOT / "sql/sink_ticket_triage.sql").read_text())
+    for column in ("event_time", "ticket_id", "source", "subject"):
+        assert columns[column] == triage[column], column
+    assert _not_null_columns(sql) == ["action"]
+    body = sql[sql.index("CREATE TABLE") :]
+    lines = [ln for ln in body.splitlines() if _COLUMN.match(ln)]
+    assert lines and all(" COMMENT '" in ln and ln.count("'") == 2 for ln in lines)
 
 
 def test_critical_cves_is_the_finding_as_it_came_in():

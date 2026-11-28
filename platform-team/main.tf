@@ -2,7 +2,7 @@
 # Platform team: everything each developer's environment needs, one stack per
 # developer (modules/developer): a new, empty environment with a direct
 # EnvironmentAdmin role binding for the developer's own user account, a Kafka
-# cluster, a Flink compute pool, and the workshop's fourteen tables and model, with
+# cluster, a Flink compute pool, and the workshop's fifteen tables and model, with
 # the Real-Time Context Engine on patch_decisions. With deploy_labs, the labs'
 # statements too, for a demo environment (D-069).
 #

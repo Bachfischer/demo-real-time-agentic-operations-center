@@ -44,15 +44,17 @@ def test_the_source_topics_are_every_topic_the_generator_writes():
     assert written == set(SOURCE_TOPICS)
 
 
-def test_output_topics_are_exactly_the_seven_lab_tables():
+def test_output_topics_are_exactly_the_eight_lab_tables():
     # D-067's error rate; D-068's P1 tickets (lab 5.1) and the classifier's verdicts (lab 5.2);
-    # D-070's critical findings (lab 6.1) and the security agent's decisions (lab 6.4).
+    # D-073's ticket decisions (lab 5.3); D-070's critical findings (lab 6.1) and the security
+    # agent's decisions (lab 6.4).
     assert set(OUTPUT_TOPICS) == {
         "service_error_rate",
         "service_health",
         "remediation_decisions",
         "p1_tickets",
         "ticket_triage",
+        "ticket_decisions",
         "critical_cves",
         "patch_decisions",
     }
@@ -68,8 +70,8 @@ def run_reset(install_fakes):
     return run
 
 
-def test_empties_all_fourteen_topics(run_reset):
-    assert len(ALL_TOPICS) == 14
+def test_empties_all_fifteen_topics(run_reset):
+    assert len(ALL_TOPICS) == 15
     h = run_reset()
     assert sorted(h.admin.emptied) == sorted(ALL_TOPICS)
 

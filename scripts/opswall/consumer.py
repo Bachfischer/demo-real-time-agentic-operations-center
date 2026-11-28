@@ -1,14 +1,18 @@
 """Kafka → OpsWallState consumer threads, one per topic.
 
-The dashboard reads fourteen topics with the keys on the attendee's credential card:
+The dashboard reads fifteen topics with the keys on the attendee's credential card:
 ``service_deployments`` (keyed upsert, from earliest), ``service_health``,
 ``service_error_rate`` (lab 2.2, D-067), ``remediation_decisions`` and ``service_incidents``
 (from ~10 min ago by timestamp), ``service_metrics`` (from ~11 min ago by timestamp:
-the chart's 10 minutes plus the margin the state keeps, D-061), checkout's four ticket
-topics, ``support_tickets``, ``p1_tickets`` (lab 5.1), ``ticket_triage`` (lab 5.2) and
-``ticket_answer_key`` (from ~10 min ago by timestamp, D-068), and the four topics of the
-code security incidents, ``cve_scans``, ``critical_cves`` (lab 6.1), ``cve_answer_key`` and
-``patch_decisions`` (lab 6.4), from ~10 min ago by timestamp (D-070).
+the chart's 10 minutes plus the margin the state keeps, D-061), checkout's five ticket
+topics, ``support_tickets``, ``p1_tickets`` (lab 5.1), ``ticket_triage`` (lab 5.2),
+``ticket_decisions`` (lab 5.3, D-073) and ``ticket_answer_key`` (from ~10 min ago by
+timestamp, D-068), and the four topics of the code security incidents, ``cve_scans``,
+``critical_cves`` (lab 6.1), ``cve_answer_key`` and ``patch_decisions`` (lab 6.4), from
+~10 min ago by timestamp (D-070). Each use case's agent writes its own decisions table
+(D-073): ``remediation_decisions`` the section 4 agents', ``ticket_decisions`` the ticket
+responder's, ``patch_decisions`` the security agent's, so each goes to its own applier and
+none of them has to tell its records apart.
 
 Each topic gets one thread with a dedicated consumer group id (so partitions
 aren't shared across threads and nothing is ever committed; we always tail). The
@@ -48,6 +52,7 @@ METRICS_TOPIC = "service_metrics"
 TICKETS_TOPIC = "support_tickets"
 P1_TICKETS_TOPIC = "p1_tickets"
 TRIAGE_TOPIC = "ticket_triage"
+TICKET_DECISIONS_TOPIC = "ticket_decisions"
 ANSWER_KEY_TOPIC = "ticket_answer_key"
 CVE_SCANS_TOPIC = "cve_scans"
 CRITICAL_CVES_TOPIC = "critical_cves"
@@ -232,7 +237,7 @@ def _tail(
 
 
 def start_threads(state: OpsWallState, card: dict[str, str], stop: threading.Event) -> list[threading.Thread]:
-    """Start fourteen daemon consumer threads and return them, each attached from its usual
+    """Start fifteen daemon consumer threads and return them, each attached from its usual
     starting point."""
     sr = _schema_registry(card)
 
@@ -241,8 +246,10 @@ def start_threads(state: OpsWallState, card: dict[str, str], stop: threading.Eve
     # service_name. The keys of service_incidents and the ticket and finding topics are raw
     # strings or none, not Avro. A decision's Kafka timestamp is when the agent answered; a
     # p1_tickets record's is when the classifier's run starts, and a ticket_triage record's when
-    # it ends (D-068); a critical_cves record's is when the security agent's run starts, and a
-    # patch_decisions record's when it ends (D-070).
+    # it ends (D-068), as a ticket_decisions record's is when the responder's run ends (D-073:
+    # without it the responder's answer falls back to the ticket's creation, and its bar and the
+    # time to remediate break); a critical_cves record's is when the security agent's run
+    # starts, and a patch_decisions record's when it ends (D-070).
     topics = [
         (DEPLOYMENTS_TOPIC, state.apply_deployment,
          lambda c: _assign_from_earliest(c, DEPLOYMENTS_TOPIC), True, False),
@@ -262,6 +269,8 @@ def start_threads(state: OpsWallState, card: dict[str, str], stop: threading.Eve
          lambda c: _assign_from_timestamp(c, P1_TICKETS_TOPIC, STARTUP_BACKREAD_SECONDS), False, True),
         (TRIAGE_TOPIC, state.apply_triage,
          lambda c: _assign_from_timestamp(c, TRIAGE_TOPIC, STARTUP_BACKREAD_SECONDS), False, True),
+        (TICKET_DECISIONS_TOPIC, state.apply_ticket_decision,
+         lambda c: _assign_from_timestamp(c, TICKET_DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS), False, True),
         (ANSWER_KEY_TOPIC, state.apply_answer_key,
          lambda c: _assign_from_timestamp(c, ANSWER_KEY_TOPIC, STARTUP_BACKREAD_SECONDS), False, False),
         (CVE_SCANS_TOPIC, state.apply_finding,

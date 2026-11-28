@@ -199,8 +199,8 @@ class Incident:
 class Decision:
     """An agent's decision, as ops-sim reads it from `remediation_decisions` (D-065): plain
     values, no Kafka or Avro types. `window_end` is in epoch seconds. No `target`: a resolved
-    bad deploy rolls back to its previous version whatever the agent named, and `SCALE_OUT`
-    leaves the replicas alone (`evaluate` scores targets, D-045)."""
+    bad deploy rolls back to its previous version whatever the agent named (`evaluate` scores
+    targets, D-045)."""
 
     service_name: str
     window_end: float

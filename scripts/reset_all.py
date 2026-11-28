@@ -10,11 +10,12 @@ the continuous workshop never needs it in the normal flow. It:
    6.2's `patch_agent_tool` and `patch_agent_connection`, in that order, since each uses the
    next (D-070). `CREATE AGENT`, `CREATE TOOL` and `CREATE CONNECTION` have no
    `IF NOT EXISTS`, so labs 4.2, 5.2, 5.3, 6.2 and 6.3 could not be run again otherwise;
-4. empties fourteen topics, all with delete cleanup: the seven source topics (checkout's
+4. empties fifteen topics, all with delete cleanup: the seven source topics (checkout's
    `support_tickets` and `ticket_answer_key`, D-068, and the scanner's `cve_scans` and
-   `cve_answer_key`, D-070, among them) and the seven lab output topics
+   `cve_answer_key`, D-070, among them) and the eight lab output topics
    (`service_error_rate`, `service_health`, `remediation_decisions`, section 5's
-   `p1_tickets` and `ticket_triage`, and section 6's `critical_cves` and `patch_decisions`);
+   `p1_tickets`, `ticket_triage` and `ticket_decisions` (D-073), and section 6's
+   `critical_cves` and `patch_decisions`);
 5. deletes the generator's persisted state (versions, incident counter, ticket numbers and
    finding number). Step 4 already emptied the ground truth: it lives in the
    `service_incidents`, `ticket_answer_key` and `cve_answer_key` topics (D-046).

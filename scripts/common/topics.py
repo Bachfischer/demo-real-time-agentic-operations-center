@@ -8,10 +8,11 @@ its schema subject and the table on top of it stay in place; only the records go
 from __future__ import annotations
 
 # The seven topics the generator writes to (checkout's tickets and their answer key since D-068,
-# the scanner's findings and theirs since D-070), and the seven the labs' INSERTs write to (lab
-# 2.2's error-rate rule, D-067; the ARIMA detection; the agents' decisions; lab 5.1's P1
-# tickets and lab 5.2's verdicts, D-068; lab 6.1's critical findings and lab 6.4's patch
-# decisions, D-070). All fourteen are created by the platform team's Terraform (D-050).
+# the scanner's findings and theirs since D-070), and the eight the labs' INSERTs write to (lab
+# 2.2's error-rate rule, D-067; the ARIMA detection; the section 4 agents' decisions; lab 5.1's
+# P1 tickets and lab 5.2's verdicts, D-068, and lab 5.3's ticket decisions, D-073; lab 6.1's
+# critical findings and lab 6.4's patch decisions, D-070). All fifteen are created by the
+# platform team's Terraform (D-050).
 SOURCE_TOPICS = (
     "service_metrics",
     "service_deployments",
@@ -27,6 +28,7 @@ OUTPUT_TOPICS = (
     "remediation_decisions",
     "p1_tickets",
     "ticket_triage",
+    "ticket_decisions",
     "critical_cves",
     "patch_decisions",
 )

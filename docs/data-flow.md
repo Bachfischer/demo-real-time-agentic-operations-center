@@ -58,10 +58,12 @@ Only anomalous windows reach the agent (not drawn, as above).
 ```
 support_tickets ─→ ◇ priority = P1 ─→ p1_tickets
 p1_tickets ─→ ticket_classifier [HIGH · LOW] ─→ ticket_triage
-ticket_triage ─→ ticket_responder [ROLLBACK · SCALE_OUT · INVESTIGATE_UPSTREAM] ─→ remediation_decisions
+ticket_triage ─→ ticket_responder [ROLLBACK · SCALE_OUT · INVESTIGATE_UPSTREAM] ─→ ticket_decisions
 ```
 
-Only HIGH verdicts reach the responder (not drawn).
+Only HIGH verdicts reach the responder (not drawn). `ticket_decisions` is the responder's own
+table (D-073): each row is the ticket's time, id, source and subject, then the decision. ops-sim
+never reads it.
 
 ### Code security incidents · critical CVEs
 
@@ -74,7 +76,9 @@ security_agent ⇄ A2A ⇄ patch agent (external)
 ## Shared topics
 
 - `service_metrics` and `service_deployments`: web-gateway and payments.
-- `remediation_decisions`: web-gateway, payments and checkout.
+- `remediation_decisions`: web-gateway and payments. Each use case has its own decisions table,
+  shaped by its input (D-073); these two share one because both agents decide on a service
+  window and answer in the same shape.
 - The answer keys belong to no use case's flow: no agent ever reads them. They sit in a
   "ground truth" strip: `service_incidents` (web-gateway and payments), `ticket_answer_key`
   (checkout), `cve_answer_key` (code security).
@@ -92,8 +96,8 @@ Left to right, one row per use case, in a 16:9 frame that fits 1920×1080.
 ops-sim ─┤ │ service_deployments ┄┄ (band shared by web-gateway and payments)  │  tab │   │ │
          │ │ service_metrics                                                   ▼      │   │ │
          │ └payments──────○ ── service_health ── health_agent ──────→ remediation_decisions ┘
-         │                                                                   ▲  (3 overlap)
-         │  checkout:  support_tickets ◇ p1_tickets ▸ ticket_classifier ▸ ticket_triage ▸ ticket_responder ┘ (tab up)
+         │                                                                      (2 overlap)
+         │  checkout:  support_tickets ◇ p1_tickets ▸ ticket_classifier ▸ ticket_triage ▸ ticket_responder ▸ ticket_decisions
          │  code security:  cve_scans ◇ critical_cves ▸ security_agent ▸ patch_decisions
          │  ground truth:  service_incidents · ticket_answer_key · cve_answer_key   ⇅ (tab down)
          └──────────────────────────────────────────────────────────────────────────────┘
@@ -103,13 +107,16 @@ ops-sim ─┤ │ service_deployments ┄┄ (band shared by web-gateway and pa
 - The web-gateway and payments containers overlap in the horizontal band that holds
   `service_deployments` and `service_metrics`.
 - `remediation_decisions` sits on the right at payments' height. The web-gateway container
-  reaches it with a tab down its right edge, and the checkout container with a tab up.
+  reaches it with a tab down its right edge.
+- `ticket_decisions` sits in the same column at checkout's height, so the checkout container is
+  a plain rectangle.
 - The patch agent sits below the frame, under the security agent. The code security container
   dips through the frame's bottom edge to wrap it, passing beside the ground-truth strip.
 - ops wall · evaluate sits below the frame, under the ground-truth strip.
 - Container colours (outline, swatch and a faint tint; label text stays in the text colours):
   web-gateway blue `#338ced`, payments green `#0aac23`, checkout magenta `#e24d8b`, code
   security cyan `#1aa3c9`. They stay clear of the agents' amber `#F5B544` and the external
-  agent's purple `#C4A7FF`. The three overlapping containers pass the dataviz palette validator
-  as a set (dark surface, all pairs), and cyan passes against magenta, its only neighbour.
+  agent's purple `#C4A7FF`. Blue, green and magenta pass the dataviz palette validator as a set
+  (dark surface, all pairs), although since D-073 only web-gateway and payments overlap. Cyan
+  passes against magenta, its only neighbour.
 - Fonts: Geist and Geist Mono, embedded. Background `#08090B` with the wall's 24 px dot grid.

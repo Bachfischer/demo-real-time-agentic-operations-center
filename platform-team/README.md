@@ -11,7 +11,7 @@ This Terraform module builds **each developer's workshop stack**:
 - **a new, empty environment**, named after their email (see [Environment names](#environment-names)), with the Stream Governance Essentials package, and a role binding that makes the developer **EnvironmentAdmin** on it through their own user account;
 - **a Standard, single-zone Kafka cluster**, `RIVER-OOPS-DEMO-CLUSTER`, on AWS in `region` (default `us-east-1`, the same for everyone). The environment's Schema Registry comes up with it;
 - **a Flink compute pool**, `RIVER-OOPS-DEMO-pool`, that scales on demand up to `flink_max_cfu` CFUs (default 10), sized for the nine long-running statements of the workshop (the `INSERT`s of labs 2.2 and 2.5, the two agent `INSERT`s of 4.3, 5.1, 5.2 and 5.3, and 6.1 and 6.4) and ad-hoc queries (section 6's two are not yet checked against 10);
-- **the workshop's tables and AI model:** seven source tables, `service_metrics` (append-only, one metrics sample a second each for web-gateway and payments), `service_deployments` (upsert, keyed by `service_name`), `service_incidents` (the simulator's answer key), `support_tickets` (checkout's support tickets), `ticket_answer_key` (their answer key), `cve_scans` (CVE scan findings for River Shop's repositories) and `cve_answer_key` (their answer key), all empty until the developer runs `uv run ops-sim`; seven output tables, `service_error_rate`, `service_health`, `remediation_decisions`, `p1_tickets`, `ticket_triage`, `critical_cves` and `patch_decisions`, which the developer fills with `INSERT` statements in the labs (so the developer never writes a `CREATE TABLE`, and the ops wall can read all of its topics from the start); and `llm_textgen_model` on the Confluent-hosted `anthropic.claude-sonnet-4-6` (`csp_hosted_model`);
+- **the workshop's tables and AI model:** seven source tables, `service_metrics` (append-only, one metrics sample a second each for web-gateway and payments), `service_deployments` (upsert, keyed by `service_name`), `service_incidents` (the simulator's answer key), `support_tickets` (checkout's support tickets), `ticket_answer_key` (their answer key), `cve_scans` (CVE scan findings for River Shop's repositories) and `cve_answer_key` (their answer key), all empty until the developer runs `uv run ops-sim`; eight output tables, `service_error_rate`, `service_health`, `remediation_decisions`, `p1_tickets`, `ticket_triage`, `ticket_decisions`, `critical_cves` and `patch_decisions`, which the developer fills with `INSERT` statements in the labs (so the developer never writes a `CREATE TABLE`, and the ops wall can read all of its topics from the start); and `llm_textgen_model` on the Confluent-hosted `anthropic.claude-sonnet-4-6` (`csp_hosted_model`);
 - **the Real-Time Context Engine on `patch_decisions`**, the security agent's decisions (section 6), so a coding agent can ask about them over MCP. `remediation_decisions` stays a Console step for the developers.
 
 For a demo, `deploy_labs = true` also starts the labs' statements, so the finished
@@ -160,7 +160,7 @@ rm terraform.tfplan
 ```
 
 **`terraform plan`** ends with `Plan: N to add, 0 to change, 0 to destroy.`, where **N
-is 22 per person**:
+is 23 per person**:
 
 1. A random name suffix
 2. One environment
@@ -180,10 +180,11 @@ is 22 per person**:
 16. Flink statement: create the `remediation_decisions` table
 17. Flink statement: create the `p1_tickets` table
 18. Flink statement: create the `ticket_triage` table
-19. Flink statement: create the `critical_cves` table
-20. Flink statement: create the `patch_decisions` table
-21. The Real-Time Context Engine on the `patch_decisions` topic
-22. Flink statement: create the `llm_textgen_model` model
+19. Flink statement: create the `ticket_decisions` table
+20. Flink statement: create the `critical_cves` table
+21. Flink statement: create the `patch_decisions` table
+22. The Real-Time Context Engine on the `patch_decisions` topic
+23. Flink statement: create the `llm_textgen_model` model
 
 It fails before creating anything if your key/secret is wrong, an email isn't a user,
 the same person appears twice, or an email's local part has nothing to name an
@@ -199,7 +200,7 @@ terraform output -raw handout        # each person's environment name, ID and Co
 confluent flink statement list --environment <env-id> --cloud aws --region <region>
 ```
 
-All fifteen statements (named `tf-…`) should be `COMPLETED`.
+All sixteen statements (named `tf-…`) should be `COMPLETED`.
 
 ### If the apply stops
 
@@ -219,19 +220,24 @@ nothing dropped either: only `remediation_decisions`' column comments changed (`
 names the health agent in place of the capacity agent), and an existing table keeps its old
 comments, which nothing reads.
 
-`remediation_decisions` gained a `ticket_id` column for the ticket responder (D-068). In
-each stack applied before that:
+The ticket responder's decisions moved out of `remediation_decisions` into their own
+`ticket_decisions` table, and `remediation_decisions` lost the `ticket_id` column D-068 had
+given it (D-073). In each stack applied before that:
 
-1. Stop the statements that write `remediation_decisions`: the developer's lab 4.3
-   `INSERT`s (`uv run reset` deletes them, and drops the agents, which lab 4.2 creates
-   again).
+1. Stop the statements that write `remediation_decisions`, the developer's lab 4.3 and 5.3
+   `INSERT`s: `uv run reset` deletes them, with the developer's other lab statements, and
+   drops the agents. It ends with `Topic ticket_decisions: MISSING` and a nonzero exit: the
+   stack doesn't have that table yet, and step 3 creates it.
 2. In a Flink SQL workspace of that environment (database `RIVER-OOPS-DEMO-CLUSTER`), run
    ``DROP TABLE `remediation_decisions`;``.
 3. Re-run the `plan -out` / `apply` / `rm` commands above. Its statement's SQL changed, so
-   the apply runs it again and creates the table with the new column, next to the tables
-   the stack doesn't have yet (D-068's four and D-070's four).
+   the apply runs it again and creates `remediation_decisions` without `ticket_id`, and it
+   creates `ticket_decisions`, next to any other table the stack doesn't have yet.
 
-The developer then starts the lab 4.3 `INSERT`s again.
+Without the drop, `IF NOT EXISTS` keeps the old nine-column table, and the lab 4.3
+`INSERT`s, which now write eight values, fail. The developer then starts their lab
+statements again, in the order `uv run reset` prints; 4.3 and 5.3 are the ones whose SQL
+changed.
 
 ## 8. Rehearse the developer flow
 
@@ -253,7 +259,7 @@ terraform apply terraform.tfplan
 rm terraform.tfplan
 ```
 
-Check the plan says `0 to change, 0 to destroy`, with **22 to add per new person**.
+Check the plan says `0 to change, 0 to destroy`, with **23 to add per new person**.
 Each stack belongs to its exact email string, so **removing an email destroys that
 person's whole stack**, and **changing an entry (even its case) replaces it** with a
 new, empty one.
@@ -292,7 +298,7 @@ environment name and the Console URL; the deploy finds the environment by itself
 |---|---|
 | `Your platform team hasn't provisioned <name> (<id>) yet` | Their stack is incomplete, most likely a stopped apply. Re-run `plan -out` / `apply` / `rm` (see [If the apply stops](#if-the-apply-stops)). |
 | `Your Global key sees no environment you're directly bound to.` | Their email is missing from `developer_emails`, or they signed in with another account. Check the [handout](#11-developer-access). |
-| `✗ table <name> is missing — ask your platform team to re-run their apply` (or `✗ model llm_textgen_model …`), from the readiness check at the end of `uv run deploy`; `<name>` can be any of the fourteen tables, including the output tables `service_error_rate`, `service_health`, `remediation_decisions`, `p1_tickets`, `ticket_triage`, `critical_cves` and `patch_decisions` | A statement didn't complete; re-run the apply. |
+| `✗ table <name> is missing — ask your platform team to re-run their apply` (or `✗ model llm_textgen_model …`), from the readiness check at the end of `uv run deploy`; `<name>` can be any of the fifteen tables, including the output tables `service_error_rate`, `service_health`, `remediation_decisions`, `p1_tickets`, `ticket_triage`, `ticket_decisions`, `critical_cves` and `patch_decisions` | A statement didn't complete; re-run the apply. |
 
 A developer who sees `Confluent Cloud refused a new Global key` already holds the 2
 Global keys a user may own — they delete one under **API keys → My account**.
@@ -357,7 +363,7 @@ a `demo` workspace in this folder, with its own variables file.
     terraform workspace select default
     ```
 
-    The plan adds **38**: a developer's 22 resources (the list in
+    The plan adds **39**: a developer's 23 resources (the list in
     [step 7](#7-create-the-instructors-environments)), then one Flink statement for each of
     the labs' 16 statements. In the `demo` workspace, always pass `-var-file=demo.tfvars`.
     Without it, the plan reads the workshop's emails with `deploy_labs` off, so it would tear
@@ -369,7 +375,7 @@ a `demo` workspace in this folder, with its own variables file.
    theirs: pick the demo's, which `terraform output -raw handout` lists in the `demo`
    workspace.
 
-`confluent flink statement list` then shows the nine `INSERT`s `RUNNING` and the other 22
+`confluent flink statement list` then shows the nine `INSERT`s `RUNNING` and the other 23
 statements `COMPLETED`.
 
 **Only on empty output topics.** Turn `deploy_labs` on only in the apply that creates the
@@ -387,7 +393,7 @@ it patches, before they reach the live data and the wall catches up.
 ### Starting the demo over
 
 1. Stop `ops-sim`, then run `uv run reset-all`. It stops every statement, drops the five
-   agents, then lab 6.2's tool and connection, and empties all fourteen topics.
+   agents, then lab 6.2's tool and connection, and empties all fifteen topics.
 2. Check that the patch agent and its tunnel are still running. If the tunnel's URL has
    changed, put the new one in `demo.tfvars` as `patch_agent_url`.
 3. Re-apply in the `demo` workspace, with the five agents, the connection and the tool
@@ -412,7 +418,7 @@ it patches, before they reach the live data and the wall catches up.
 4. Start `ops-sim` again.
 
 To keep the sources' history, and `ops-sim` running, use `uv run reset` in step 1 instead,
-and skip step 4. It drops the same agents, tool and connection and empties only the seven
+and skip step 4. It drops the same agents, tool and connection and empties only the eight
 output topics, and it deletes the completed `CREATE` statements too, so a plain
 `terraform apply -var-file=demo.tfvars` in the `demo` workspace starts all sixteen again,
 with no `-replace`. The agents then replay up to 24 hours of the sources through the model,
@@ -459,7 +465,7 @@ or use an encrypted backend (add a `backend` block before the first `init`).
 | `variables.tf` | Key/secret, `developer_emails` + validations, `region`, `flink_max_cfu`, `csp_hosted_model`, `deploy_labs`, `patch_agent_url` |
 | `main.tf` | User + key-owner lookups, name suffixes, one `modules/developer` per email |
 | `outputs.tf` | The `handout` table and the `validation` links |
-| `modules/developer/` | One developer's stack: environment, binding, cluster, pool, the seven source tables, the seven output tables, `patch_decisions`' Real-Time Context Engine topic and the model (`statements.tf`), and with `deploy_labs` the labs' 16 statements |
+| `modules/developer/` | One developer's stack: environment, binding, cluster, pool, the seven source tables, the eight output tables, `patch_decisions`' Real-Time Context Engine topic and the model (`statements.tf`), and with `deploy_labs` the labs' 16 statements |
 | `tests/` | Offline `terraform test` checks (every provider mocked) |
 
 </details>

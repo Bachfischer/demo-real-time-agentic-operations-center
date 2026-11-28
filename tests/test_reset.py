@@ -23,10 +23,11 @@ def statement(name: str, sql: str, phase: str = "RUNNING") -> dict:
 HEALTH = "INSERT INTO `service_health`\nWITH enriched AS (SELECT 1) SELECT * FROM enriched;"
 ERRORS = "INSERT INTO `service_error_rate`\nWITH enriched AS (SELECT 1) SELECT * FROM enriched;"  # lab 2.2, D-067
 AGENT = "INSERT INTO `remediation_decisions` SELECT 1;"
-# Section 5 (D-068): the P1 filter, the classifier, and the responder, which writes decisions.
+# Section 5 (D-068): the P1 filter, the classifier, and the responder, which writes its own
+# ticket_decisions (D-073).
 P1_FILTER = "INSERT INTO `p1_tickets`\nSELECT * FROM `support_tickets` WHERE `priority` = 'P1';"
 CLASSIFIER = "-- 5.2\nINSERT INTO `ticket_triage` SELECT 1;"
-RESPONDER = "-- 5.3\nINSERT INTO `remediation_decisions` SELECT 1;"
+RESPONDER = "-- 5.3\nINSERT INTO `ticket_decisions` SELECT 1;"
 # Section 6 (D-070): the critical filter and the security agent, which writes its own table.
 CRITICAL_FILTER = "INSERT INTO `critical_cves`\nSELECT `event_time` FROM `cve_scans`\nWHERE `cvss_score` >= 9.0;"
 SECURITY = "-- 6.4\nINSERT INTO `patch_decisions`\nSELECT 1;"
@@ -46,13 +47,14 @@ DROPS = [
 ]
 
 
-def test_the_output_topics_are_the_seven_the_labs_write():
+def test_the_output_topics_are_the_eight_the_labs_write():
     assert OUTPUT_TOPICS == (
         "service_error_rate",
         "service_health",
         "remediation_decisions",
         "p1_tickets",
         "ticket_triage",
+        "ticket_decisions",
         "critical_cves",
         "patch_decisions",
     )
@@ -153,8 +155,8 @@ def test_matches_every_statement_that_names_a_lab_object(sql):
         # The platform team's DDL names agents in COMMENT clauses (sink_remediation_decisions.sql):
         # deleting its CREATE TABLE statement would take a Terraform resource away (D-050).
         "CREATE TABLE IF NOT EXISTS `remediation_decisions` (\n"
-        "  `agent_name` STRING NOT NULL COMMENT 'release_agent, health_agent or ticket_responder',\n"
-        "  `ticket_id` STRING COMMENT 'The ticket a ticket_responder decision is about; it''s null'\n"
+        "  `agent_name` STRING NOT NULL COMMENT 'release_agent or health_agent',\n"
+        "  `reason` STRING COMMENT 'The agent''s explanation, never the ticket_responder''s'\n"
         ") COMMENT 'written by security_agent too';",
     ],
 )
@@ -162,8 +164,9 @@ def test_ignores_comment_mentions_and_other_names(sql):
     assert not uses_lab_object(sql)
 
 
-def test_the_platform_team_ddl_is_not_a_target():
-    assert not is_target((ROOT / "sql" / "sink_remediation_decisions.sql").read_text())
+@pytest.mark.parametrize("table", ["remediation_decisions", "ticket_decisions"])
+def test_the_platform_team_ddl_is_not_a_target(table):
+    assert not is_target((ROOT / "sql" / f"sink_{table}.sql").read_text())
 
 
 def test_a_comment_clause_does_not_hide_a_real_use():
@@ -213,8 +216,8 @@ def test_deletes_the_output_inserts_and_whatever_uses_a_lab_object_but_not_other
 
 
 def test_deletes_the_section_5_and_6_inserts_too(run):
-    # D-068 and D-070: the P1 and critical filters, the classifier and the security agent write
-    # their own tables; the responder's INSERT goes with the other remediation_decisions writers.
+    # D-068, D-070 and D-073: the P1 and critical filters, the classifier, the responder and the
+    # security agent each write their own table.
     h = run(
         statements=[
             statement("p1-filter", P1_FILTER),
@@ -245,12 +248,12 @@ def test_deletes_statements_that_have_already_finished_too(run):
     assert set(h.session.statements) == {"old-select"}
 
 
-def test_names_all_seven_tables_when_it_deletes(run, capsys):
+def test_names_all_eight_tables_when_it_deletes(run, capsys):
     run(statements=[statement("security", SECURITY)])
     out = capsys.readouterr().out
     assert (
         "write service_error_rate, service_health, remediation_decisions, p1_tickets, ticket_triage, "
-        "critical_cves or patch_decisions, or use a lab agent, tool or connection:" in out
+        "ticket_decisions, critical_cves or patch_decisions, or use a lab agent, tool or connection:" in out
     )
 
 
@@ -396,8 +399,8 @@ def test_help_explains_the_command(capsys):
     with pytest.raises(SystemExit) as exit_:
         reset.main(["--help"])
     assert exit_.value.code == 0
-    out = capsys.readouterr().out
-    assert "service_health" in out and "remediation_decisions" in out
+    out = " ".join(capsys.readouterr().out.split())  # argparse wraps to the terminal's width
+    assert "service_health" in out and "remediation_decisions" in out and "ticket_decisions" in out
     assert "critical_cves" in out and "patch_decisions" in out
     assert "source topics" in out and "ops-sim" in out
     assert "Run" in out

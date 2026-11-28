@@ -5,13 +5,13 @@
 -- others, so it exists before section 5. Lab 5.2 writes it: the classifier agent's
 -- answer for each p1_tickets row, one row per ticket. Lab 5.3 reads its HIGH rows: the
 -- responder agent gets one call per ticket the classifier called HIGH, and writes its
--- decision to remediation_decisions. ops-wall and `uv run evaluate` read it too. (D-050,
--- D-068)
+-- decision to ticket_decisions. ops-wall and `uv run evaluate` read it too. (D-050, D-068,
+-- D-073)
 --
 -- The seven ticket columns come first, copied from p1_tickets, so the responder reads
 -- one table without a join. Then the verdict: severity is HIGH or LOW when the call
 -- succeeded and the answer parsed to one of them, and INVALID otherwise (never null, like
--- remediation_decisions.action); reason is the classifier's explanation, which lab 5.3
+-- ticket_decisions.action); reason is the classifier's explanation, which lab 5.3
 -- passes on to the responder; raw_response keeps the full answer. Nothing here says what
 -- the ticket really is: that is in ticket_answer_key, which no agent reads.
 --

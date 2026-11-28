@@ -155,7 +155,6 @@ const actionWord = a => actionLabel(a).toLowerCase();
 function targetText(action, target) {
   if (target == null || target === "") return "";
   if (action === "ROLLBACK") return `to v${esc(String(target).replace(/^v/i, ""))}`;
-  if (action === "SCALE_OUT") return `to ${esc(target)} replicas`;
   return `target ${esc(target)}`;
 }
 

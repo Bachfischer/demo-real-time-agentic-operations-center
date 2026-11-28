@@ -15,8 +15,6 @@ from scripts.evaluation.decisions import (
     OBSERVE,
     RELEASE_AGENT,
     ROLLBACK,
-    SCALE_OUT,
-    TICKET_RESPONDER,
     DecisionRow,
     expected_triggers,
     score_decisions,
@@ -29,6 +27,7 @@ from scripts.evaluation.detection import (
     HealthRow,
     Incident,
 )
+from scripts.evaluation.tickets import SCALE_OUT  # the ticket responder's action, which no metric agent has
 
 T0 = 1_800_000_000.0  # a 10-second boundary
 
@@ -76,9 +75,8 @@ def _score(decisions, rows, incidents, frm=T0, to=None):
 
 def test_each_trigger_belongs_to_the_agent_of_its_use_case():
     """D-072: web-gateway's error-rate breach to the release agent, every payments anomaly to the
-    health agent."""
-    metric = {t: a for t, a in AGENT_FOR_TRIGGER.items() if a != TICKET_RESPONDER}
-    assert metric == {
+    health agent. Nothing else: the ticket responder's decisions have their own table (D-073)."""
+    assert AGENT_FOR_TRIGGER == {
         ERROR_RATE_HIGH: RELEASE_AGENT,
         LATENCY_HIGH: HEALTH_AGENT,
         TRAFFIC_HIGH: HEALTH_AGENT,
@@ -89,7 +87,7 @@ def test_each_trigger_belongs_to_the_agent_of_its_use_case():
 
 def test_an_action_outside_the_agents_set_is_invalid():
     ok = _dec("payments", 10, action=ROLLBACK)
-    # SCALE_OUT is a real action, but not one the health agent may take.
+    # SCALE_OUT is a real action, the ticket responder's, but not one the health agent may take.
     wrong = _dec("payments", 11, action=SCALE_OUT)
     failed = _dec("payments", 12, action=INVALID)
     rep = _score([ok, wrong, failed], _series("payments", 20), [])
@@ -386,7 +384,7 @@ def test_the_routing_section_names_each_missing_call_by_agent_and_trigger(monkey
     """The fixture's five payments latency anomalies, 09:46:00 to 09:46:50: the health agent
     answered the first, and an older lab 4.3's latency INSERT answered it too (D-072)."""
     decision = {"window_end": "2026-11-12T09:46:00.000Z", "service_name": "payments", "agent_name": HEALTH_AGENT,
-                "trigger": "LATENCY_HIGH", "action": "ROLLBACK", "target": "2.9.4", "ticket_id": None}  # fmt: skip
+                "trigger": "LATENCY_HIGH", "action": "ROLLBACK", "target": "2.9.4"}  # fmt: skip
     stale = {**decision, "agent_name": RELEASE_AGENT}
     out = _main_with_tables(monkeypatch, capsys, [decision, stale], ["--to", "2026-11-12T09:50:00Z"])
     assert "One agent per window: no (1 windows reached two agents)" in out
@@ -476,41 +474,3 @@ def test_evaluate_dumps_and_rereads_the_error_rate_rows(monkeypatch, capsys, tmp
     dump = tmp_path / "error_rate.jsonl"
     _main_with_error_rate(monkeypatch, capsys, health=None, argv=["--dump-error-rate", str(dump)])
     assert len(dump.read_text().splitlines()) == 80
-
-
-# --- ticket decisions (D-068) ------------------------------------------------------------
-
-
-def _ticket_decision(k):
-    return _dec("checkout", k, agent="ticket_responder", trigger="HIGH_SEVERITY_TICKET", action=SCALE_OUT,
-                ticket_id=f"ZD-{48215 + k}")  # fmt: skip
-
-
-def test_a_ticket_decision_is_never_an_unexpected_metric_decision():
-    rows = _series("payments", 100, {60: {"lat": "HIGH"}})
-    rep = _score([_ticket_decision(5), _dec("payments", 60), _ticket_decision(80)], rows, [])
-    assert rep.total_decisions == 1
-    assert rep.coverage.counted_from == T0 + 10 and rep.coverage.missing == []
-    assert rep.coverage.unexpected == []
-    assert [d.service_name for d in rep.outside] == ["payments"] and set(rep.agents) == {HEALTH_AGENT}
-
-
-def test_a_ticket_decision_alone_leaves_the_metric_half_empty():
-    rep = _score([_ticket_decision(5)], _series("payments", 20, {5: {"lat": "HIGH"}}), [])
-    assert rep.total_decisions == 0 and rep.coverage.counted_from is None
-
-
-def test_from_record_reads_a_ticket_decision_and_its_kafka_timestamp():
-    d = DecisionRow.from_record({
-        "window_end": "2027-01-15T12:00:03.000Z", "service_name": "checkout", "agent_name": "ticket_responder",
-        "trigger": "HIGH_SEVERITY_TICKET", "action": "SCALE_OUT", "target": None, "reason": "Sale traffic.",
-        "raw_response": "Action: SCALE_OUT\nReason: Sale traffic.", "ticket_id": "ZD-48215",
-        "kafka_timestamp": "2027-01-15T12:00:12.500Z",
-    })  # fmt: skip
-    assert d.ticket_id == "ZD-48215" and d.valid and d.routed_correctly
-    assert d.written_at - d.window_end == 9.5
-    metric = DecisionRow.from_record({
-        "window_end": "2027-01-15T12:00:10Z", "service_name": "payments", "agent_name": HEALTH_AGENT,
-        "trigger": "LATENCY_HIGH", "action": "OBSERVE",
-    })  # fmt: skip
-    assert metric.ticket_id is None and metric.written_at is None

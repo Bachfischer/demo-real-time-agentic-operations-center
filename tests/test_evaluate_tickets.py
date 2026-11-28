@@ -1,19 +1,16 @@
 """evaluate's ticket scoring (D-068): the classifier's verdicts against the answer key, the
-responder's actions, filter leaks and the two hops' times."""
+responder's actions, filter leaks and the two hops' times. The responder's answers are
+`ticket_decisions` rows, its own table since D-073."""
 
 import pytest
 
 from scripts.common.topic_reader import iso
-from scripts.evaluation.decisions import (
-    INVALID,
-    INVESTIGATE_UPSTREAM,
-    ROLLBACK,
-    SCALE_OUT,
-    DecisionRow,
-)
+from scripts.evaluation.decisions import INVALID, INVESTIGATE_UPSTREAM, ROLLBACK
 from scripts.evaluation.tickets import (
+    SCALE_OUT,
     AnswerKey,
     Ticket,
+    TicketDecision,
     TicketTables,
     Triage,
     score_tickets,
@@ -41,10 +38,10 @@ def _triage(n: int, severity: str, after: float | None = 4.0, priority: str = "P
                   reason=f"reason {n}", raw_response=f"Severity: {severity}", written_at=at)  # fmt: skip
 
 
-def _answer(n: int, action: str, after: float | None = 10.0, **kw) -> DecisionRow:
-    kw = {"agent_name": "ticket_responder", "trigger": "HIGH_SEVERITY_TICKET", **kw}
-    return DecisionRow(window_end=T0 + 10 * n, service_name="checkout", action=action, ticket_id=_id(n),
-                       written_at=None if after is None else T0 + 10 * n + after, **kw)  # fmt: skip
+def _answer(n: int, action: str, after: float | None = 10.0) -> TicketDecision:
+    at = None if after is None else T0 + 10 * n + after
+    return TicketDecision(ticket_id=_id(n), event_time=T0 + 10 * n, action=action, source="ZENDESK",
+                          subject=f"subject {n}", written_at=at)  # fmt: skip
 
 
 def _score(cases, extra_tickets=(), p1=(), triage=(), decisions=(), frm=T0, to=T0 + 10_000):
@@ -60,7 +57,7 @@ def _score(cases, extra_tickets=(), p1=(), triage=(), decisions=(), frm=T0, to=T
         if action is not None:
             answers.append(_answer(n, action))
     p1_rows = [t for t in tickets if t.priority == "P1"] + list(p1)
-    return score_tickets(TicketTables(tickets, keys, p1_rows, rows), answers, frm, to)
+    return score_tickets(TicketTables(tickets, keys, p1_rows, rows, answers), frm, to)
 
 
 # --- classification --------------------------------------------------------------------
@@ -112,11 +109,32 @@ def test_response_accuracy_is_right_actions_over_answered_high_tickets():
     assert rep.responder_accuracy == 0.5
 
 
-def test_a_target_on_a_ticket_decision_is_an_error():
-    with_target = _answer(0, ROLLBACK, target="2.9.4")
-    rep = _score([(HIGH, HIGH, ROLLBACK), (HIGH, HIGH, SCALE_OUT, SCALE_OUT)], decisions=[with_target])
-    assert rep.bad_targets == [with_target]
-    assert rep.right_actions == 2  # the action itself is still the expected one
+def test_a_tickets_answer_is_its_first_decision_by_kafka_timestamp():
+    """A ticket can get two answers: a 5.3 INSERT started again without `uv run reset` replays
+    ticket_triage from the earliest offset (D-071). The first answer written is the one scored,
+    whatever order the records were read in; file order for records read without a timestamp."""
+    second, first = _answer(0, SCALE_OUT, after=30.0), _answer(0, ROLLBACK, after=8.0)
+    rep = _score([(HIGH, HIGH, ROLLBACK)], decisions=[second, first])
+    assert rep.results[0].decision == first and rep.right_actions == 1
+    unstamped = [_answer(0, SCALE_OUT, after=None), _answer(0, ROLLBACK, after=None)]
+    assert _score([(HIGH, HIGH, ROLLBACK)], decisions=unstamped).results[0].decision == unstamped[0]  # file order
+
+
+def test_from_record_reads_a_ticket_decisions_row_and_its_kafka_timestamp():
+    """The table's seven columns (D-073) and the time the record was written, which is when the
+    responder answered. The table never holds a null action; one read as null counts as INVALID,
+    as on the ops wall."""
+    d = TicketDecision.from_record({
+        "event_time": "2027-01-15T12:00:03.000Z", "ticket_id": "ZD-48215", "source": "ZENDESK",
+        "subject": "Checkout is down", "action": " scale_out ", "reason": "Sale traffic.",
+        "raw_response": "Action: SCALE_OUT\nReason: Sale traffic.", "kafka_timestamp": "2027-01-15T12:00:12.500Z",
+    })  # fmt: skip
+    assert (d.ticket_id, d.source, d.subject, d.action, d.reason) == (
+        "ZD-48215", "ZENDESK", "Checkout is down", SCALE_OUT, "Sale traffic.",
+    )  # fmt: skip
+    assert d.written_at - d.event_time == 9.5
+    bare = TicketDecision.from_record({"event_time": "2027-01-15T12:00:03Z", "ticket_id": "ZD-48216", "action": None})
+    assert bare.action == INVALID and bare.written_at is None  # and read without a Kafka timestamp
 
 
 def test_an_answer_to_a_really_low_ticket_called_high_is_unexpected_not_scored():
@@ -136,15 +154,6 @@ def test_an_answer_to_a_ticket_with_no_high_verdict_is_a_routing_error():
     assert [d.ticket_id for d in rep.routing_errors] == [_id(0), _id(1), _id(2)]
     assert rep.unexpected == []
     assert len(rep.answered) == 1
-
-
-def test_a_ticket_decision_from_another_agent_or_trigger_is_misrouted():
-    assert _answer(0, ROLLBACK).routed_correctly and _answer(0, ROLLBACK).valid
-    assert not _answer(0, "OBSERVE").valid
-    wrong_agent = _answer(0, ROLLBACK, agent_name="release_agent")
-    wrong_trigger = _answer(1, SCALE_OUT, trigger="LATENCY_HIGH")
-    rep = _score([(HIGH, HIGH, ROLLBACK), (HIGH, HIGH, SCALE_OUT)], decisions=[wrong_agent, wrong_trigger])
-    assert rep.misrouted == [wrong_agent, wrong_trigger]
 
 
 # --- filter leaks ---------------------------------------------------------------------------
@@ -230,7 +239,7 @@ def _run_tables():
     after the ticket, answers 6 s after the verdict."""
     actions = (ROLLBACK, SCALE_OUT, INVESTIGATE_UPSTREAM)
     tables = {name: [] for name in ("support_tickets", "ticket_answer_key", "p1_tickets", "ticket_triage",
-                                    "remediation_decisions")}  # fmt: skip
+                                    "ticket_decisions")}  # fmt: skip
     for n in range(22):
         at = T0 + 10 * n
         priority = "P1" if n < 20 else "P2" if n == 20 else "P3"
@@ -248,12 +257,11 @@ def _run_tables():
         tables["ticket_triage"].append({**ticket, "severity": verdict, "reason": f"reason {n}",
                                         "raw_response": f"Severity: {verdict}\nReason: reason {n}",
                                         "kafka_timestamp": iso(at + 4)})  # fmt: skip
-        if verdict == HIGH:
-            tables["remediation_decisions"].append({
-                "window_end": iso(at), "service_name": "checkout", "agent_name": "ticket_responder",
-                "trigger": "HIGH_SEVERITY_TICKET", "action": expected, "target": None, "reason": f"because {n}",
-                "raw_response": f"Action: {expected}\nReason: because {n}", "ticket_id": _id(n),
-                "kafka_timestamp": iso(at + 10),
+        if verdict == HIGH:  # lab 5.3's seven columns (D-073): the ticket from ticket_triage, then the answer
+            tables["ticket_decisions"].append({
+                "event_time": iso(at), "ticket_id": _id(n), "source": "ZENDESK", "subject": f"subject {n}",
+                "action": expected, "reason": f"because {n}",
+                "raw_response": f"Action: {expected}\nReason: because {n}", "kafka_timestamp": iso(at + 10),
             })  # fmt: skip
     return tables
 
@@ -339,6 +347,9 @@ def test_read_topic_can_add_each_records_kafka_timestamp(monkeypatch):
          "sql/5.1_p1_tickets.sql.", True),
         ("ticket_triage", "`ticket_triage` doesn't exist yet. Ask your platform team to re-apply, then run the "
          "INSERT in sql/5.2_insert_ticket_classifier.sql.", True),
+        # A stack applied before D-073, which created the table.
+        ("ticket_decisions", "`ticket_decisions` doesn't exist yet. Ask your platform team to re-apply, then run "
+         "the INSERT in sql/5.3_insert_ticket_responder.sql.", True),
     ],
 )  # fmt: skip
 def test_a_missing_ticket_table_names_what_fills_it(monkeypatch, capsys, table, hint, scored):
@@ -351,12 +362,13 @@ def test_a_missing_ticket_table_names_what_fills_it(monkeypatch, capsys, table, 
 
 
 def test_empty_ticket_tables_and_no_ticket_decisions_name_what_fills_them(monkeypatch, capsys):
-    tables = {**_run_tables(), "p1_tickets": [], "ticket_triage": [], "remediation_decisions": []}
+    tables = {**_run_tables(), "p1_tickets": [], "ticket_triage": [], "ticket_decisions": []}
     out = _main(monkeypatch, capsys, tables)
     assert "`p1_tickets` has no rows yet. Run the INSERT in sql/5.1_p1_tickets.sql to fill it." in out
     assert "`ticket_triage` has no rows yet. Run the INSERT in sql/5.2_insert_ticket_classifier.sql to fill it." in out
-    assert "No ticket decisions in `remediation_decisions` yet. Run the INSERT in " in out
-    assert "sql/5.3_insert_ticket_responder.sql to fill it." in out
+    assert "`ticket_decisions` has no rows yet. Run the INSERT in sql/5.3_insert_ticket_responder.sql to fill it." in (
+        out
+    )
     assert "Classifier: 0/20 right" in out  # every P1 never classified
     assert f"{_id(0)} really HIGH, never classified: subject 0" in out  # in the report's words, not as a verdict
     assert "Responder: NO_DATA" in out
@@ -373,7 +385,7 @@ def _metric_tables():
     health[30]["latency_status"] = "HIGH"
     decision = {"window_end": health[30]["window_end"], "service_name": "payments", "agent_name": "health_agent",
                 "trigger": "LATENCY_HIGH", "action": "OBSERVE", "target": None, "reason": "r",
-                "raw_response": "Action: OBSERVE", "ticket_id": None}  # fmt: skip
+                "raw_response": "Action: OBSERVE"}  # fmt: skip
     return {"service_health": health, "service_incidents": [], "remediation_decisions": [decision]}
 
 
@@ -384,9 +396,7 @@ def test_the_metric_half_reads_the_same_with_or_without_the_ticket_tables(monkey
 
     alone = _main(monkeypatch, capsys, _metric_tables())
     assert "`support_tickets` doesn't exist yet" in alone and "Acceptance (D-068)" not in alone
-    run, metric = _run_tables(), _metric_tables()
-    decisions = run["remediation_decisions"] + metric["remediation_decisions"]
-    both = _main(monkeypatch, capsys, {**run, **metric, "remediation_decisions": decisions})
+    both = _main(monkeypatch, capsys, {**_run_tables(), **_metric_tables()})
     assert "1 decisions in the scored range (1 read in total)" in metric_half(both)
     assert metric_half(both) == metric_half(alone)
     assert "Classifier: 19/20 right" in both
@@ -395,15 +405,15 @@ def test_the_metric_half_reads_the_same_with_or_without_the_ticket_tables(monkey
 def test_the_ticket_tables_dump_and_score_the_same_offline(monkeypatch, capsys, tmp_path):
     dumps = {flag: str(tmp_path / f"{name}.jsonl") for flag, name in (
         ("tickets", "support_tickets"), ("answer-key", "ticket_answer_key"), ("p1-tickets", "p1_tickets"),
-        ("triage", "ticket_triage"), ("decisions", "remediation_decisions"))}  # fmt: skip
+        ("triage", "ticket_triage"), ("ticket-decisions", "ticket_decisions"))}  # fmt: skip
     online = _main(monkeypatch, capsys, _run_tables(), [arg for flag, path in dumps.items()
                                                         for arg in (f"--dump-{flag}", path)])  # fmt: skip
     offline = _main(monkeypatch, capsys, {}, [
         "--ticket-rows", dumps["tickets"], "--answer-key-rows", dumps["answer-key"],
         "--p1-ticket-rows", dumps["p1-tickets"], "--triage-rows", dumps["triage"],
-        "--decision-rows", dumps["decisions"],
+        "--ticket-decision-rows", dumps["ticket-decisions"],
     ])  # fmt: skip
-    assert "Wrote 22 rows" in online and "Wrote 20 rows" in online
+    assert "Wrote 22 rows" in online and "Wrote 20 rows" in online and "Wrote 9 rows" in online
     assert f"Tickets ({dumps['tickets']})".replace(" ", "") in offline.replace(" ", "")  # rich may wrap the path
     assert online[online.index("Classification:") :] == offline[offline.index("Classification:") :]
     assert "ticket → verdict 4.0 s" in offline  # the Kafka timestamps survive the dump
@@ -413,7 +423,7 @@ def test_details_lists_every_wrong_verdict_and_wrong_action_with_the_raw_respons
     tables = _run_tables()
     for rec in tables["ticket_triage"][10:]:  # the ten really-LOW tickets: 11 wrong verdicts with ticket 0
         rec["severity"], rec["raw_response"] = "INVALID", "I cannot tell."
-    [one] = [d for d in tables["remediation_decisions"] if d["ticket_id"] == _id(1)]
+    [one] = [d for d in tables["ticket_decisions"] if d["ticket_id"] == _id(1)]
     one["action"], one["raw_response"] = ROLLBACK, "Action: ROLLBACK\nReason: a release went out."
     brief = _main(monkeypatch, capsys, tables)
     full = _main(monkeypatch, capsys, tables, ["--details"])
@@ -441,9 +451,9 @@ def test_evaluate_reports_no_data_when_no_p1_ticket_was_created_in_the_span(monk
 def test_unexpected_answers_and_routing_errors_are_listed_by_ticket(monkeypatch, capsys):
     tables = _run_tables()
     tables["ticket_triage"][10]["severity"] = HIGH  # a false alarm on a really-LOW ticket
-    extra = {**tables["remediation_decisions"][0], "action": SCALE_OUT, "kafka_timestamp": iso(T0 + 120)}
-    tables["remediation_decisions"] += [{**extra, "ticket_id": _id(10), "window_end": iso(T0 + 100)},
-                                        {**extra, "ticket_id": _id(11), "window_end": iso(T0 + 110)}]  # fmt: skip
+    extra = {**tables["ticket_decisions"][0], "action": SCALE_OUT, "kafka_timestamp": iso(T0 + 120)}
+    tables["ticket_decisions"] += [{**extra, "ticket_id": _id(10), "event_time": iso(T0 + 100)},
+                                   {**extra, "ticket_id": _id(11), "event_time": iso(T0 + 110)}]  # fmt: skip
     out = _main(monkeypatch, capsys, tables)
     assert f"Unexpected answers (to really-LOW tickets the classifier called HIGH): 1 ({_id(10)})" in out
     assert f"Routing errors (answers to tickets with no HIGH verdict): 1 ({_id(11)})" in out

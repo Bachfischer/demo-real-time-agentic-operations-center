@@ -1,6 +1,8 @@
-"""Score the ticket pipeline (D-068): `p1_tickets` (lab 5.1), `ticket_triage` (lab 5.2) and the
-ticket decisions in `remediation_decisions` (lab 5.3), against the tickets the generator filed
-(`support_tickets`) and its answer key (`ticket_answer_key`).
+"""Score the ticket pipeline (D-068): `p1_tickets` (lab 5.1), `ticket_triage` (lab 5.2) and
+`ticket_decisions` (lab 5.3), against the tickets the generator filed (`support_tickets`) and its
+answer key (`ticket_answer_key`). D-068 had the responder write into `remediation_decisions` next
+to the metric agents; D-073 gave it its own table, shaped by its input (the ticket, then the
+decision), so no reader has to tell a ticket row from a window row any more.
 
 Pure functions over plain data, so they're unit-tested offline. The definitions are:
 
@@ -12,20 +14,23 @@ Pure functions over plain data, so they're unit-tested offline. The definitions 
   without a Kafka timestamp always counts. A verdict is right when it equals the true severity,
   so INVALID and never classified count as wrong. Classifier accuracy = right verdicts /
   scored tickets.
-- **Answers.** A ticket decision is a row with a `ticket_id`; a ticket's answer is its first
-  one by Kafka timestamp. For really-HIGH tickets classified HIGH: answered or not, and right
-  when the action is the expected one (INVALID covers a failed call or an action outside the
-  three). Responder accuracy = right actions / answered.
+- **Answers.** A ticket's answer is its first `ticket_decisions` row by Kafka timestamp (file
+  order for rows read without one). For really-HIGH tickets classified HIGH: answered or not,
+  and right when the action is the expected one (INVALID covers a failed call or an action
+  outside the three). Responder accuracy = right actions / answered.
   - An answer to a really-LOW ticket called HIGH (a classifier false alarm) is **unexpected**,
     and not scored against the responder.
   - An answer to a ticket with no HIGH verdict is a **routing error**: the 5.3 INSERT reads
     HIGH rows only.
-  - A ticket decision carries no target, and comes from `ticket_responder` on
-    `HIGH_SEVERITY_TICKET`; any other is listed.
+  - Nothing else is checked on a row. `ticket_decisions` has one writer and no agent, trigger
+    or target column (D-073), so unlike a `remediation_decisions` row it cannot name the wrong
+    agent or carry a stray target, and the misrouted and bad-target checks D-068 needed went
+    with the shared table.
 - **Filter leaks.** P2 or P3 tickets created in the range that are in `p1_tickets` or
   `ticket_triage`.
 - **Timing.** The medians of ticket `event_time` → its triage record's Kafka timestamp, and of
-  that → its decision's Kafka timestamp.
+  that → its `ticket_decisions` record's Kafka timestamp, the moment the responder answered:
+  the table keeps create-time timestamps, and the ops wall reads them the same way.
 - **Acceptance.** The classifier at least 95 %, the responder at least 95 %, no leaks. With no
   scored ticket, all three report NO_DATA instead of failing; the responder also reports
   NO_DATA until it has answered.
@@ -38,11 +43,19 @@ from dataclasses import dataclass, field
 from statistics import median
 
 from scripts.common.topic_reader import KAFKA_TIMESTAMP, epoch_seconds
-from scripts.evaluation.decisions import ALLOWED_ACTIONS, INVALID, TICKET_RESPONDER, DecisionRow
+from scripts.evaluation.decisions import INVALID, INVESTIGATE_UPSTREAM, ROLLBACK
 from scripts.evaluation.detection import NO_DATA, UNLOGGED_TAIL_SECONDS
 
+# The tables labs 5.1, 5.2 and 5.3 write.
 P1_TICKETS = "p1_tickets"
 TICKET_TRIAGE = "ticket_triage"
+TICKET_DECISIONS = "ticket_decisions"  # D-073
+TICKET_RESPONDER = "ticket_responder"  # lab 5.3's agent (D-068); ticket_decisions has no agent_name
+# The responder's actions (D-068): the section 4 vocabulary's ROLLBACK and INVESTIGATE_UPSTREAM,
+# and SCALE_OUT, which no metric agent offers since the surges were retired. They sit here, with
+# the table they are written to, since D-073 took them out of remediation_decisions.
+SCALE_OUT = "SCALE_OUT"
+RESPONDER_ACTIONS = (ROLLBACK, SCALE_OUT, INVESTIGATE_UPSTREAM)
 HIGH = "HIGH"
 LOW = "LOW"
 # A verdict counts when it was written by the end of the span plus this grace.
@@ -114,19 +127,51 @@ class Triage:
         )
 
 
+@dataclass(frozen=True)
+class TicketDecision:
+    """A `ticket_decisions` row (D-073): the ticket as `ticket_triage` had it, then the
+    responder's answer. Not a `DecisionRow`, whose `from_record` needs the window and the service
+    a ticket decision doesn't have. The action is never null in the table; one read as null or
+    blank counts as INVALID, as it does on the ops wall."""
+
+    ticket_id: str
+    event_time: float  # when the ticket was created, copied from ticket_triage
+    action: str
+    source: str | None = None
+    subject: str | None = None
+    reason: str | None = None
+    raw_response: str | None = None
+    written_at: float | None = None  # the record's Kafka timestamp, when the responder answered
+
+    @classmethod
+    def from_record(cls, rec: dict) -> TicketDecision:
+        return cls(
+            ticket_id=rec["ticket_id"],
+            event_time=epoch_seconds(rec["event_time"]),
+            action=_text(rec.get("action")).upper() or INVALID,
+            source=rec.get("source"),
+            subject=rec.get("subject"),
+            reason=rec.get("reason"),
+            raw_response=rec.get("raw_response"),
+            written_at=epoch_seconds(rec.get(KAFKA_TIMESTAMP)),
+        )
+
+
 def _text(v: str | None) -> str:
     return v.strip() if isinstance(v, str) else ""
 
 
 @dataclass
 class TicketTables:
-    """The four ticket tables, parsed: what the generator filed (`support_tickets`), its answer
-    key (`ticket_answer_key`), and what labs 5.1 (`p1_tickets`) and 5.2 (`ticket_triage`) wrote."""
+    """The five ticket tables, parsed: what the generator filed (`support_tickets`), its answer
+    key (`ticket_answer_key`), and what labs 5.1 (`p1_tickets`), 5.2 (`ticket_triage`) and 5.3
+    (`ticket_decisions`) wrote."""
 
     tickets: list[Ticket]
     answer_keys: list[AnswerKey]
     p1_rows: list[Ticket]
     triage: list[Triage]
+    decisions: list[TicketDecision]
 
 
 def default_range(tickets: list[Ticket], minutes: float) -> tuple[float, float]:
@@ -141,7 +186,7 @@ class TicketResult:
     ticket: Ticket
     truth: AnswerKey
     triage: Triage | None = None
-    decision: DecisionRow | None = None  # the responder's first answer
+    decision: TicketDecision | None = None  # the responder's first answer
 
     @property
     def verdict(self) -> str | None:
@@ -167,10 +212,8 @@ class TicketReport:
     range_from: float
     range_to: float
     results: list[TicketResult] = field(default_factory=list)
-    bad_targets: list[DecisionRow] = field(default_factory=list)  # a ticket decision never has a target
-    unexpected: list[DecisionRow] = field(default_factory=list)  # answers to really-LOW tickets called HIGH
-    routing_errors: list[DecisionRow] = field(default_factory=list)  # answers to tickets with no HIGH verdict
-    misrouted: list[DecisionRow] = field(default_factory=list)  # not ticket_responder on HIGH_SEVERITY_TICKET
+    unexpected: list[TicketDecision] = field(default_factory=list)  # answers to really-LOW tickets called HIGH
+    routing_errors: list[TicketDecision] = field(default_factory=list)  # answers to tickets with no HIGH verdict
     leaks: list[tuple[str, str, str]] = field(default_factory=list)  # (table, ticket_id, priority)
 
     @property
@@ -208,7 +251,7 @@ class TicketReport:
 
     @property
     def invalid_actions(self) -> int:
-        return sum(r.decision.action not in ALLOWED_ACTIONS[TICKET_RESPONDER] for r in self.answered)
+        return sum(r.decision.action not in RESPONDER_ACTIONS for r in self.answered)
 
     @property
     def responder_accuracy(self) -> float | None:
@@ -248,11 +291,8 @@ def _median(values: list[float]) -> float | None:
     return median(values) if values else None
 
 
-def score_tickets(
-    tables: TicketTables, decisions: list[DecisionRow], range_from: float, range_to: float
-) -> TicketReport:
-    """Score the P1 tickets created in `[range_from, range_to)`; `decisions` are the ticket
-    decisions (the rows with a `ticket_id`)."""
+def score_tickets(tables: TicketTables, range_from: float, range_to: float) -> TicketReport:
+    """Score the P1 tickets created in `[range_from, range_to)`, and the answers to them."""
     tickets, triage = tables.tickets, tables.triage
     keys = {k.ticket_id: k for k in tables.answer_keys}
     cutoff = range_to + CLASSIFY_GRACE_SECONDS
@@ -263,15 +303,11 @@ def score_tickets(
         if t.written_at is None or t.written_at <= cutoff:
             verdicts.setdefault(t.ticket_id, t)
     in_span = {t.ticket_id for t in tickets if range_from <= t.event_time < range_to}
-    scoped = sorted((d for d in decisions if d.ticket_id in in_span), key=_written)
-    answers: dict[str, DecisionRow] = {}
+    scoped = sorted((d for d in tables.decisions if d.ticket_id in in_span), key=_written)
+    answers: dict[str, TicketDecision] = {}
     for d in scoped:
         answers.setdefault(d.ticket_id, d)
-    rep = TicketReport(
-        range_from, range_to,
-        bad_targets=[d for d in scoped if d.target],
-        misrouted=[d for d in scoped if not d.routed_correctly],
-    )  # fmt: skip
+    rep = TicketReport(range_from, range_to)
     rep.leaks = _leaks(tickets, tables.p1_rows, triage, range_from, range_to)
     for tid, d in answers.items():
         truth, verdict = keys.get(tid), any_verdict.get(tid)
@@ -303,6 +339,6 @@ def _leaks(
     return out
 
 
-def _written(d: DecisionRow) -> float:
+def _written(d: TicketDecision) -> float:
     """Order a ticket's answers by when they were written (file order without timestamps)."""
     return d.written_at if d.written_at is not None else 0.0

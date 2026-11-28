@@ -119,16 +119,17 @@ run "statements_signed_as_principal_in_the_developer_catalog" {
       contains(keys(output.flink_statements), "remediation_decisions") &&
       contains(keys(output.flink_statements), "p1_tickets") &&
       contains(keys(output.flink_statements), "ticket_triage") &&
+      contains(keys(output.flink_statements), "ticket_decisions") &&
       contains(keys(output.flink_statements), "critical_cves") &&
       contains(keys(output.flink_statements), "patch_decisions") &&
       contains(keys(output.flink_statements), "llm_textgen_model")
     )
-    error_message = "the module must create the seven source tables, the seven output tables and the model"
+    error_message = "the module must create the seven source tables, the eight output tables and the model"
   }
 
   assert {
-    condition     = length(output.flink_statements) == 15
-    error_message = "the module must create fourteen tables and the model, and nothing else"
+    condition     = length(output.flink_statements) == 16
+    error_message = "the module must create fifteen tables and the model, and nothing else"
   }
 }
 
@@ -204,8 +205,9 @@ run "the_cve_source_tables_are_created" {
   }
 }
 
-# The outputs of labs 5.1 and 5.2 (D-068) take support_tickets' options: append-only and
-# read-uncommitted, so the agent reading each one never waits for a Flink commit (D-063).
+# The outputs of labs 5.1 and 5.2 (D-068) and lab 5.3's ticket_decisions (D-073) take
+# support_tickets' options: append-only and read-uncommitted, so the agent or the wall reading
+# each one never waits for a Flink commit (D-063).
 run "the_ticket_output_tables_are_created" {
   command = plan
 
@@ -218,6 +220,7 @@ run "the_ticket_output_tables_are_created" {
       for s in [
         confluent_flink_statement.create_p1_tickets_table,
         confluent_flink_statement.create_ticket_triage_table,
+        confluent_flink_statement.create_ticket_decisions_table,
         ] : (
         can(regex("'changelog.mode' = 'append'", s.statement)) &&
         can(regex("'kafka.consumer.isolation-level' = 'read-uncommitted'", s.statement)) &&
@@ -228,21 +231,36 @@ run "the_ticket_output_tables_are_created" {
         !can(regex("PRIMARY KEY", s.statement))
       )
     ])
-    error_message = "p1_tickets and ticket_triage must be append-only, read-uncommitted, delete-cleanup tables in one bucket with a 5 s watermark and no key"
+    error_message = "p1_tickets, ticket_triage and ticket_decisions must be append-only, read-uncommitted, delete-cleanup tables in one bucket with a 5 s watermark and no key"
   }
 
   assert {
     condition = (
       can(regex("^CREATE TABLE IF NOT EXISTS `p1_tickets`", confluent_flink_statement.create_p1_tickets_table.statement)) &&
       can(regex("^CREATE TABLE IF NOT EXISTS `ticket_triage`", confluent_flink_statement.create_ticket_triage_table.statement)) &&
-      can(regex("`severity` STRING NOT NULL", confluent_flink_statement.create_ticket_triage_table.statement))
+      can(regex("`severity` STRING NOT NULL", confluent_flink_statement.create_ticket_triage_table.statement)) &&
+      can(regex("^CREATE TABLE IF NOT EXISTS `ticket_decisions`", confluent_flink_statement.create_ticket_decisions_table.statement)) &&
+      can(regex("`action` STRING NOT NULL", confluent_flink_statement.create_ticket_decisions_table.statement))
     )
-    error_message = "the two ticket output tables must be created, and ticket_triage must have a STRING NOT NULL severity"
+    error_message = "the three ticket output tables must be created, ticket_triage with a STRING NOT NULL severity and ticket_decisions with a STRING NOT NULL action"
   }
 
+  # ticket_decisions holds the ticket, then the decision: no window, agent, trigger or target.
   assert {
-    condition     = can(regex("`ticket_id` STRING COMMENT", confluent_flink_statement.create_remediation_decisions_table.statement))
-    error_message = "remediation_decisions must have a nullable ticket_id for the ticket responder's decisions"
+    condition = alltrue([
+      for column in ["`event_time` TIMESTAMP\\(3\\)", "`ticket_id` STRING", "`source` STRING", "`subject` STRING", "`reason` STRING", "`raw_response` STRING"] :
+      can(regex(column, confluent_flink_statement.create_ticket_decisions_table.statement))
+      ]) && alltrue([
+      for column in ["window_end", "agent_name", "trigger", "target", "service_name", "priority"] :
+      !strcontains(confluent_flink_statement.create_ticket_decisions_table.statement, "`${column}`")
+    ])
+    error_message = "ticket_decisions must carry the ticket's event_time, ticket_id, source and subject, then the action, reason and raw_response, and no window_end, agent_name, trigger, target, service_name or priority"
+  }
+
+  # The ticket decisions left remediation_decisions (D-073), so it has no ticket_id again.
+  assert {
+    condition     = !strcontains(confluent_flink_statement.create_remediation_decisions_table.statement, "ticket_id")
+    error_message = "remediation_decisions must hold only the two 4.3 agents' decisions, with no ticket_id"
   }
 }
 
@@ -440,8 +458,8 @@ run "deploy_labs_runs_the_sixteen_lab_statements_as_principal_in_the_developer_c
   }
 
   assert {
-    condition     = length(output.flink_statements) == 31
-    error_message = "with deploy_labs, the module must create the fourteen tables, the model and the labs' 16 statements"
+    condition     = length(output.flink_statements) == 32
+    error_message = "with deploy_labs, the module must create the fifteen tables, the model and the labs' 16 statements"
   }
 
   assert {
@@ -460,7 +478,7 @@ run "deploy_labs_runs_the_sixteen_lab_statements_as_principal_in_the_developer_c
       can(regex("^INSERT INTO `remediation_decisions`\n", confluent_flink_statement.insert_health_agent[0].statement)) &&
       can(regex("^INSERT INTO `p1_tickets`\n", confluent_flink_statement.insert_p1_tickets[0].statement)) &&
       can(regex("^INSERT INTO `ticket_triage`\n", confluent_flink_statement.insert_ticket_classifier[0].statement)) &&
-      can(regex("^INSERT INTO `remediation_decisions`\n", confluent_flink_statement.insert_ticket_responder[0].statement)) &&
+      can(regex("^INSERT INTO `ticket_decisions`\n", confluent_flink_statement.insert_ticket_responder[0].statement)) &&
       can(regex("^INSERT INTO `critical_cves`\n", confluent_flink_statement.insert_critical_cves[0].statement)) &&
       can(regex("^INSERT INTO `patch_decisions`\n", confluent_flink_statement.insert_security_agent[0].statement))
     )

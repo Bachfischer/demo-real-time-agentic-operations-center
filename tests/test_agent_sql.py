@@ -11,9 +11,10 @@ Reason, with a HIGH, a plain LOW and a shouting LOW example filled in from the a
 ticket templates. Its INSERT writes every P1 ticket's verdict to `ticket_triage`, parsed the
 way the 4.3 INSERTs parse an action. The ticket responder (5.3) answers an Action and a Reason,
 never a Target, with one example per action, also filled in from the templates. Its INSERT
-is a fourth writer of `remediation_decisions`: one decision per HIGH verdict, with the
-ticket's id, the trigger `HIGH_SEVERITY_TICKET` and a null target. The rules each INSERT
-follows are keyed by its file, and the output lines and allowed answers by its agent.
+writes its own table, `ticket_decisions` (D-073): one decision per HIGH verdict, the ticket's
+time, id, source and subject, then the action, the reason and the raw answer. Only the two 4.3
+INSERTs write `remediation_decisions`. The rules each INSERT follows are keyed by its file, and
+the output lines and allowed answers by its agent.
 
 Section 6 (D-070) adds the security agent (6.3), the only agent with a tool. Its prompt
 answers an Action, `PATCH` or `DISMISS`, a Reason and a Patch line. On `PATCH` it calls lab
@@ -38,22 +39,19 @@ import pytest
 from opsgen import finding_templates
 from opsgen.finding_templates import ARCHIVED, DEV_ONLY, DISMISS, DISMISS_REASONS, NOT_CALLED, PATCH, FindingTemplate
 from opsgen.ticket_templates import POOLS, TEMPLATES, Template
+from scripts.evaluation.decisions import ACTIONS as METRIC_ACTIONS
 from scripts.evaluation.decisions import (
-    ACTIONS,
     AGENT_FOR_TRIGGER,
     ALLOWED_ACTIONS,
     HEALTH_AGENT,
-    HIGH_SEVERITY_TICKET,
     INVESTIGATE_UPSTREAM,
     OBSERVE,
     RELEASE_AGENT,
     ROLLBACK,
-    SCALE_OUT,
-    TICKET_RESPONDER,
     expected_triggers,
 )
 from scripts.evaluation.detection import HealthRow
-from scripts.evaluation.tickets import HIGH, LOW
+from scripts.evaluation.tickets import HIGH, LOW, RESPONDER_ACTIONS, SCALE_OUT, TICKET_RESPONDER
 from scripts.patchagent.graph import DEFAULT_MAX_DELAY, DEFAULT_MIN_DELAY
 from scripts.patchagent.reply import REPLY_COMMIT, REPLY_FINISHED, REPLY_STARTED, REQUEST, commit_for, format_reply
 
@@ -90,6 +88,7 @@ METRIC_INSERTS = (RELEASE_INSERT, HEALTH_INSERT)
 # 5.1 and 6.1 kept only the P1s and the critical findings.
 FILTERED_INSERTS = (*METRIC_INSERTS, RESPONDER_INSERT)
 TABLE_FILE = "sink_remediation_decisions.sql"
+TICKET_TABLE_FILE = "sink_ticket_decisions.sql"  # lab 5.3's own table (D-073)
 
 # Each agent's answer, line by line: brief section 5.5, cut down in D-034, for the metric
 # agents; a severity and a reason for the classifier, and an action and a reason for the
@@ -103,18 +102,27 @@ OUTPUT_LINES = {
     SECURITY_AGENT: ("Action:", "Reason:", "Patch:"),
 }
 # What the first line may say: a metric agent's action as the scorer accepts it (the release
-# agent's two, the health agent's three, D-072), the classifier's verdict, or the security
-# agent's action, which the CVE answer key also uses.
+# agent's two, the health agent's three, D-072), the classifier's verdict, the responder's
+# action (its three, scored with its own table since D-073), or the security agent's action,
+# which the CVE answer key also uses.
 ALLOWED_ANSWERS = {
     **ALLOWED_ACTIONS,
     TICKET_CLASSIFIER: (HIGH, LOW),
+    TICKET_RESPONDER: RESPONDER_ACTIONS,
     SECURITY_AGENT: (PATCH, DISMISS),
 }
-# D-034's eight, then the ticket a ticket_responder decision is about (D-068).
+# Every action an agent may decide, in either decisions table (D-073): no INSERT may accept
+# another agent's.
+ACTIONS = (*METRIC_ACTIONS, SCALE_OUT)
+# D-034's eight. D-068 added a ticket_id for the responder's decisions, and D-073 took them,
+# and it, to their own table.
 DECISION_COLUMNS = (
     "window_end", "service_name", "agent_name", "trigger",
-    "action", "target", "reason", "raw_response", "ticket_id",
+    "action", "target", "reason", "raw_response",
 )  # fmt: skip
+# D-073: the ticket as ticket_triage has it (when, which, from where, about what), then the
+# decision. No window, agent, trigger or target: a ticket has none of them.
+TICKET_DECISION_COLUMNS = ("event_time", "ticket_id", "source", "subject", "action", "reason", "raw_response")
 
 
 def read(name: str) -> str:
@@ -494,7 +502,7 @@ def test_the_responder_examples_are_approved_high_tickets_filled_in():
     """One per action, each a really-HIGH P1 template the user approved (issue 03) that expects
     that action, with its placeholders filled from their pools."""
     examples = _ticket_examples(TICKET_RESPONDER)
-    assert sorted(action for action, *_ in examples) == sorted(ALLOWED_ACTIONS[TICKET_RESPONDER])
+    assert sorted(action for action, *_ in examples) == sorted(ALLOWED_ANSWERS[TICKET_RESPONDER])
     for action, template, _, _ in examples:
         assert (template.priority, template.true_severity, template.expected_action) == ("P1", HIGH, action)
 
@@ -522,33 +530,28 @@ def test_each_responder_example_reason_names_its_cue():
 
 
 def test_the_responder_insert_turns_every_high_verdict_into_a_decision():
-    """One statement, from ticket_triage into remediation_decisions. The HIGH filter is here,
+    """One statement, from ticket_triage into ticket_decisions (D-073). The HIGH filter is here,
     as the release INSERT's is: 5.2 writes every verdict, and there is no high-severity topic.
     The earliest offset and the filter below the join are checked with the other INSERTs."""
     sql = read(RESPONDER_INSERT)
     body = sql[sql.index("INSERT INTO") :]
-    assert body.startswith("INSERT INTO `remediation_decisions`\nSELECT\n")
+    assert body.startswith("INSERT INTO `ticket_decisions`\nSELECT\n")
     assert "FROM `ticket_triage` /*+" in body
     assert body.count("WHERE") == 1 and "  WHERE `severity` = 'HIGH'\n) tr,\n" in body
     assert body.count(";") == 1 and body.rstrip().endswith(");")
 
 
 def test_the_responder_insert_writes_a_ticket_decision():
-    """Spec decision 17: the ticket's time in window_end, the responder on the ticket trigger,
-    the parsed action, a null target (never a version or a replica count), the reason, the raw
-    answer, and the ticket's id last."""
+    """D-073: ticket_decisions' seven columns, positionally: the ticket's time, id, source and
+    subject as ticket_triage has them, then the parsed action, the reason and the raw answer."""
     sql = read(RESPONDER_INSERT)
     written = dict(zip(_written_columns(sql), _select_items(sql), strict=True))
-    assert list(written) == list(DECISION_COLUMNS)
-    assert written["window_end"] == "tr.`event_time`"
-    assert written["service_name"] == "tr.`service_name`"
-    assert written["agent_name"] == f"'{TICKET_RESPONDER}'"
-    assert written["trigger"] == f"'{HIGH_SEVERITY_TICKET}'"
+    assert list(written) == list(TICKET_DECISION_COLUMNS)
+    for column in ("event_time", "ticket_id", "source", "subject"):
+        assert written[column] == f"tr.`{column}`", column
     assert written["action"].startswith("CASE") and "Action:" in written["action"]
-    assert written["target"] == "CAST(NULL AS STRING)"
     assert written["reason"].startswith("TRIM(") and "Reason:" in written["reason"]
     assert written["raw_response"] == "a.`agent_response`"
-    assert written["ticket_id"] == "tr.`ticket_id`"
 
 
 def test_the_responder_parses_its_action_as_the_metric_inserts_do():
@@ -1202,14 +1205,16 @@ def test_no_input_label_holds_a_label_the_answer_is_parsed_by(name):
     assert [(label, line) for label in labels for line in parsed if line in label] == [], name
 
 
-def test_only_the_responder_insert_writes_the_ticket_trigger():
-    """HIGH_SEVERITY_TICKET comes from lab 5.3 alone, and the responder writes no other
-    trigger: `evaluate` and sql/checks/remediation_routing.sql hold every decision to that."""
+def test_no_4_3_insert_writes_a_ticket():
+    """D-073: remediation_decisions holds the two 4.3 agents' decisions and nothing else, and the
+    responder writes its own ticket_decisions. So only the 4.3 INSERTs write the table, neither
+    mentions a ticket, and no INSERT writes D-068's ticket trigger any more."""
+    writers = [name for name in INSERTS if read(name).count("\nINSERT INTO `remediation_decisions`\n")]
+    assert writers == list(METRIC_INSERTS)
+    for name in METRIC_INSERTS:
+        assert "ticket" not in read(name).lower(), name
     for name in INSERTS:
-        assert (HIGH_SEVERITY_TICKET in read(name)) == (name == RESPONDER_INSERT), name
-    sql = read(RESPONDER_INSERT)
-    assert [t for t in AGENT_FOR_TRIGGER if f"'{t}'" in sql] == [HIGH_SEVERITY_TICKET]
-    assert AGENT_FOR_TRIGGER[HIGH_SEVERITY_TICKET] == TICKET_RESPONDER
+        assert "HIGH_SEVERITY_TICKET" not in read(name), name
 
 
 @pytest.mark.parametrize("agent", sorted(AGENT_FILES))
@@ -1246,7 +1251,7 @@ def test_insert_calls_its_own_agent_by_name_as_a_string(name):
     agent, _ = INSERTS[name]
     sql = read(name)
     assert f"AI_RUN_AGENT(\n  '{agent}'," in sql
-    written = "agent_name" in _written_columns(sql)  # ticket_triage has no agent column
+    written = "agent_name" in _written_columns(sql)  # ticket_triage and ticket_decisions have none
     assert sql.count(f"'{agent}'") == 1 + written, "once as the call, and as the agent_name if written"
 
 
@@ -1404,7 +1409,7 @@ def test_the_health_input_has_one_shape_for_every_trigger():
 
 def _parsing(sql: str) -> str:
     """The Action, Target and Reason expressions: from the first CASE to the raw response."""
-    return sql[sql.index("  CASE") : sql.index("  a.`agent_response`,\n")]
+    return sql[sql.index("  CASE") : sql.index("  a.`agent_response`\n")]
 
 
 def test_both_metric_inserts_parse_the_answer_the_same_way():
@@ -1454,7 +1459,7 @@ def test_health_insert_has_no_replica_arithmetic():
 
 def test_escalate_is_gone_from_every_agent_file():
     """D-043: every incident type has exactly one correct answer, and none is ESCALATE."""
-    for name in (*AGENT_FILES.values(), *INSERTS, TABLE_FILE):
+    for name in (*AGENT_FILES.values(), *INSERTS, TABLE_FILE, TICKET_TABLE_FILE):
         assert "ESCALATE" not in read(name), name
 
 
@@ -1466,29 +1471,67 @@ def test_inserts_select_exactly_as_many_values_as_the_table_has_columns(name):
 
 
 @pytest.mark.parametrize("name", METRIC_INSERTS)
-def test_a_metric_decision_has_no_ticket(name):
-    """D-068: ticket_id is the last column, and only the ticket responder (lab 5.3) sets it.
-    Each 4.3 INSERT writes a typed null there, after the raw answer."""
+def test_a_metric_decision_ends_with_the_raw_answer(name):
+    """D-073: raw_response is the table's last column again, so each 4.3 INSERT ends its values
+    with the raw answer, with no typed null for D-068's ticket_id after it."""
     sql = read(name)
-    assert "  a.`agent_response`,\n  CAST(NULL AS STRING)\nFROM (" in sql
+    assert "  a.`agent_response`\nFROM (" in sql
+    assert "CAST(NULL AS STRING)" not in sql
 
 
-def test_ticket_id_is_a_nullable_string_after_the_raw_response(table_sql):
-    line = re.search(r"^\s+`ticket_id` (.+)$", table_sql, re.MULTILINE).group(1)
-    assert line.startswith("STRING COMMENT ") and "NOT NULL" not in line
-    assert "The ticket a ticket_responder decision is about; null for the metric agents" in line
+def _comment(table: str, column: str) -> str:
+    return re.search(rf"^\s+`{column}` .*COMMENT '([^']*)'", table, re.MULTILINE).group(1)
 
 
-def test_the_column_comments_name_every_agent_that_writes_and_the_ticket_trigger(table_sql):
-    """Three agents write the table: the two metric agents (4.3, D-072) and the ticket responder
-    (5.3). The classifier writes ticket_triage, never this table."""
+def _named(text: str) -> set[str]:
+    return set(re.findall(r"\b[A-Z][A-Z_]{2,}\b", text))
 
-    def comment(column):
-        return re.search(rf"^\s+`{column}` .*COMMENT '([^']*)'", table_sql, re.MULTILINE).group(1)
 
-    assert comment("agent_name") == f"{RELEASE_AGENT}, {HEALTH_AGENT} or {TICKET_RESPONDER}"
-    assert "HIGH_SEVERITY_TICKET" in comment("trigger")
-    assert "event_time" in comment("window_end")  # a ticket decision carries the ticket's time there
+def test_the_column_comments_name_the_two_agents_that_write_and_nothing_else(table_sql):
+    """Two agents write the table, one per use case (4.3, D-072). The ticket responder writes
+    ticket_decisions (D-073) and the classifier ticket_triage, never this table, so the
+    comments name the two agents, their four triggers and their actions, and a window_end is
+    only ever a window's."""
+    assert _comment(table_sql, "agent_name") == f"{RELEASE_AGENT} or {HEALTH_AGENT}"
+    triggers = {t for t, agent in AGENT_FOR_TRIGGER.items() if agent in (RELEASE_AGENT, HEALTH_AGENT)}
+    assert _named(_comment(table_sql, "trigger")) == triggers == {
+        "ERROR_RATE_HIGH", "LATENCY_HIGH", "TRAFFIC_HIGH", "TRAFFIC_LOW",
+    }  # fmt: skip
+    actions = {*ALLOWED_ACTIONS[RELEASE_AGENT], *ALLOWED_ACTIONS[HEALTH_AGENT], "INVALID"}
+    assert _named(_comment(table_sql, "action")) == actions
+    assert _comment(table_sql, "window_end") == (
+        "End of the window (service_health or service_error_rate) the decision was made on"
+    )
+
+
+# --- ticket_decisions, lab 5.3's own table (D-073) -----------------------------------------
+
+
+@pytest.fixture(scope="module")
+def ticket_table_sql() -> str:
+    return read(TICKET_TABLE_FILE)
+
+
+def test_the_ticket_table_declares_the_columns_in_order(ticket_table_sql):
+    found = re.findall(r"^\s+`(\w+)`", ticket_table_sql, re.MULTILINE)
+    assert tuple(found) == TICKET_DECISION_COLUMNS
+
+
+def test_the_ticket_table_is_created_by_the_platform_team_and_can_be_emptied(ticket_table_sql):
+    """D-050: Terraform runs this DDL too, so it must be re-runnable; `reset` and `reset-all`
+    empty the topic with delete-records, which needs delete cleanup."""
+    assert "CREATE TABLE IF NOT EXISTS `ticket_decisions`" in ticket_table_sql
+    assert "'changelog.mode' = 'append'" in ticket_table_sql
+    assert "'kafka.consumer.isolation-level' = 'read-uncommitted'" in ticket_table_sql
+    assert "'kafka.cleanup-policy' = 'delete'" in ticket_table_sql
+
+
+def test_the_ticket_action_is_never_null_and_names_the_responders_answers(ticket_table_sql):
+    """Like ticket_triage.severity: lab 5.3 always writes an action, the responder's three or
+    INVALID."""
+    line = re.search(r"^\s+`action` (.+)$", ticket_table_sql, re.MULTILINE).group(1)
+    assert line.startswith("STRING NOT NULL COMMENT ")
+    assert _named(_comment(ticket_table_sql, "action")) == {*ALLOWED_ANSWERS[TICKET_RESPONDER], "INVALID"}
 
 
 def test_no_select_star_with_extra_expressions():

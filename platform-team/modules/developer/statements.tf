@@ -1,13 +1,13 @@
 # The workshop's tables and model, created as the platform team: the seven source tables
 # (service_metrics, service_deployments, service_incidents, checkout's support_tickets
 # and ticket_answer_key, D-068, and the scanner's cve_scans and cve_answer_key, D-070),
-# the seven output tables the labs fill with INSERT statements (service_error_rate,
-# service_health, remediation_decisions, section 5's p1_tickets and ticket_triage, D-068,
-# and section 6's critical_cves and patch_decisions, D-070), and the model: 15 statements.
-# patch_decisions also gets its RTCE topic (D-070). With that, main.tf's five resources and
-# the root's name suffix, that is 22 resources per developer. A demo environment
-# (deploy_labs = true, D-069) also gets the labs' 16 statements, at the end of this file: 31
-# statements, 38 resources.
+# the eight output tables the labs fill with INSERT statements (service_error_rate,
+# service_health, remediation_decisions; section 5's p1_tickets and ticket_triage, D-068, and
+# ticket_decisions, D-073; section 6's critical_cves and patch_decisions, D-070), and the
+# model: 16 statements. patch_decisions also gets its RTCE topic (D-070). With that, main.tf's
+# five resources and the root's name suffix, that is 23 resources per developer. A demo
+# environment (deploy_labs = true, D-069) also gets the labs' 16 statements, at the end of
+# this file: 32 statements, 39 resources.
 # Each statement is signed with the Global key and runs as that key's owner (principal_id).
 #
 # The DDL is all IF NOT EXISTS, so re-running apply is a no-op for anything already
@@ -434,15 +434,14 @@ resource "confluent_flink_statement" "create_remediation_decisions_table" {
 
   statement = <<-EOT
     CREATE TABLE IF NOT EXISTS `remediation_decisions` (
-      `window_end` TIMESTAMP(3) NOT NULL COMMENT 'End of the window (service_health or service_error_rate) the decision was made on, or the ticket event_time for a ticket decision',
+      `window_end` TIMESTAMP(3) NOT NULL COMMENT 'End of the window (service_health or service_error_rate) the decision was made on',
       `service_name` STRING NOT NULL,
-      `agent_name` STRING NOT NULL COMMENT 'release_agent, health_agent or ticket_responder',
-      `trigger` STRING NOT NULL COMMENT 'LATENCY_HIGH, ERROR_RATE_HIGH, TRAFFIC_HIGH, TRAFFIC_LOW or HIGH_SEVERITY_TICKET',
-      `action` STRING NOT NULL COMMENT 'ROLLBACK, SCALE_OUT (from ticket_responder only), INVESTIGATE_UPSTREAM, OBSERVE, or INVALID',
+      `agent_name` STRING NOT NULL COMMENT 'release_agent or health_agent',
+      `trigger` STRING NOT NULL COMMENT 'LATENCY_HIGH, ERROR_RATE_HIGH, TRAFFIC_HIGH or TRAFFIC_LOW',
+      `action` STRING NOT NULL COMMENT 'ROLLBACK, INVESTIGATE_UPSTREAM, OBSERVE, or INVALID',
       `target` STRING COMMENT 'Version for a ROLLBACK from the release agent or the health agent, otherwise null',
       `reason` STRING COMMENT 'The agent explanation, one or two sentences',
-      `raw_response` STRING COMMENT 'The full agent answer, kept for debugging when parsing returns null',
-      `ticket_id` STRING COMMENT 'The ticket a ticket_responder decision is about; null for the metric agents'
+      `raw_response` STRING COMMENT 'The full agent answer, kept for debugging when parsing returns null'
     )
     DISTRIBUTED INTO 1 BUCKETS
     WITH (
@@ -553,6 +552,49 @@ resource "confluent_flink_statement" "create_ticket_triage_table" {
   depends_on = [confluent_flink_statement.create_p1_tickets_table]
 }
 
+resource "confluent_flink_statement" "create_ticket_decisions_table" {
+  organization { id = data.confluent_organization.main.id }
+  environment { id = confluent_environment.main.id }
+  compute_pool { id = confluent_flink_compute_pool.main.id }
+  principal { id = var.principal_id }
+  rest_endpoint = data.confluent_flink_region.main.rest_endpoint
+  credentials {
+    key    = var.confluent_cloud_api_key
+    secret = var.confluent_cloud_api_secret
+  }
+
+  statement = <<-EOT
+    CREATE TABLE IF NOT EXISTS `ticket_decisions` (
+      `event_time` TIMESTAMP(3) COMMENT 'When the ticket was created, copied from ticket_triage',
+      `ticket_id` STRING COMMENT 'The ticket id in its source: ZD-48215 for Zendesk, INC0041872 for ServiceNow',
+      `source` STRING COMMENT 'Where the ticket was filed: ZENDESK or SERVICENOW',
+      `subject` STRING COMMENT 'The ticket subject line',
+      `action` STRING NOT NULL COMMENT 'The responder decision: ROLLBACK, SCALE_OUT or INVESTIGATE_UPSTREAM, or INVALID when the call failed or the answer did not parse',
+      `reason` STRING COMMENT 'The responder explanation, one or two sentences',
+      `raw_response` STRING COMMENT 'The full responder answer, kept for debugging when parsing returns null',
+      WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+    )
+    DISTRIBUTED INTO 1 BUCKETS
+    WITH (
+      'changelog.mode' = 'append',
+      'connector' = 'confluent',
+      'kafka.cleanup-policy' = 'delete',
+      'kafka.consumer.isolation-level' = 'read-uncommitted',
+      'kafka.message-timestamp-type' = 'create-time',
+      'kafka.retention.time' = '24 h',
+      'scan.startup.mode' = 'earliest-offset',
+      'value.format' = 'avro-registry'
+    );
+  EOT
+
+  properties = {
+    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-database" = confluent_kafka_cluster.main.display_name
+  }
+
+  depends_on = [confluent_flink_statement.create_ticket_triage_table]
+}
+
 resource "confluent_flink_statement" "create_critical_cves_table" {
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
@@ -595,7 +637,7 @@ resource "confluent_flink_statement" "create_critical_cves_table" {
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
-  depends_on = [confluent_flink_statement.create_ticket_triage_table]
+  depends_on = [confluent_flink_statement.create_ticket_decisions_table]
 }
 
 resource "confluent_flink_statement" "create_patch_decisions_table" {
@@ -650,7 +692,8 @@ resource "confluent_flink_statement" "create_patch_decisions_table" {
 # the security agent's decisions over MCP. It needs the topic, which the CREATE TABLE above
 # makes, so it waits for that statement; nothing waits for it, so it stays off the chain. It is on in every environment,
 # so var.region must be one where RTCE is offered (variables.tf). remediation_decisions stays
-# a Console step for attendees, as in the reference workshop.
+# a Console step for attendees, as in the reference workshop. ticket_decisions gets none:
+# nothing asks about the ticket decisions over RTCE (D-073).
 resource "confluent_rtce_topic" "patch_decisions" {
   cloud       = confluent_kafka_cluster.main.cloud
   region      = confluent_kafka_cluster.main.region
@@ -1065,8 +1108,7 @@ resource "confluent_flink_statement" "insert_release_agent" {
       END,
       NULLIF(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Target:\*{0,2}\s*([^\n]+)', 1)), 'N/A'),
       TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Reason:\*{0,2}\s*([\s\S]+?)$', 1)),
-      a.`agent_response`,
-      CAST(NULL AS STRING)
+      a.`agent_response`
     FROM (
       SELECT *
       FROM `service_error_rate` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
@@ -1126,8 +1168,7 @@ resource "confluent_flink_statement" "insert_health_agent" {
       END,
       NULLIF(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Target:\*{0,2}\s*([^\n]+)', 1)), 'N/A'),
       TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Reason:\*{0,2}\s*([\s\S]+?)$', 1)),
-      a.`agent_response`,
-      CAST(NULL AS STRING)
+      a.`agent_response`
     FROM (
       SELECT
         `window_end`,
@@ -1409,7 +1450,7 @@ resource "confluent_flink_statement" "create_ticket_responder" {
   depends_on = [confluent_flink_statement.insert_ticket_classifier]
 }
 
-# Lab 5.3 (sql/5.3_insert_ticket_responder.sql): every HIGH verdict to the responder, its answer to remediation_decisions.
+# Lab 5.3 (sql/5.3_insert_ticket_responder.sql): every HIGH verdict to the responder, its answer to ticket_decisions (D-073).
 resource "confluent_flink_statement" "insert_ticket_responder" {
   count = var.deploy_labs ? 1 : 0
 
@@ -1424,12 +1465,12 @@ resource "confluent_flink_statement" "insert_ticket_responder" {
   }
 
   statement = <<-EOT
-    INSERT INTO `remediation_decisions`
+    INSERT INTO `ticket_decisions`
     SELECT
       tr.`event_time`,
-      tr.`service_name`,
-      'ticket_responder',
-      'HIGH_SEVERITY_TICKET',
+      tr.`ticket_id`,
+      tr.`source`,
+      tr.`subject`,
       CASE
         WHEN a.`agent_status` = 'SUCCESS'
           AND UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
@@ -1437,10 +1478,8 @@ resource "confluent_flink_statement" "insert_ticket_responder" {
           THEN UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
         ELSE 'INVALID'
       END,
-      CAST(NULL AS STRING),
       TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Reason:\*{0,2}\s*([\s\S]+?)$', 1)),
-      a.`agent_response`,
-      tr.`ticket_id`
+      a.`agent_response`
     FROM (
       SELECT *
       FROM `ticket_triage` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */

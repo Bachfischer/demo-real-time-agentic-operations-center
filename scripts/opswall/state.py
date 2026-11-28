@@ -69,9 +69,12 @@ transaction wrote comes again when the statement replays, D-063).
   fields (``support_tickets``), when lab 5.1 routed it (the ``p1_tickets`` record's Kafka
   timestamp), the classifier's verdict and reason and when it gave them (``ticket_triage``),
   its true severity and expected action (``ticket_answer_key``), and the responder's action
-  and reason and when it gave them (a ``remediation_decisions`` record with a ``ticket_id``).
-  Such a decision goes to its ticket and nowhere else: it never closes a metric block,
-  counts as a false alarm or sets a metric row's status.
+  and reason and when it gave them (a ``ticket_decisions`` record, lab 5.3, and its Kafka
+  timestamp). The responder has its own table, one per use case (D-073), so its decisions come
+  in on their own topic, through ``apply_ticket_decision``, and never reach ``apply_decision``:
+  a ticket decision can't close a metric block, count as a false alarm or set a metric row's
+  status. Until D-073 the responder wrote ``remediation_decisions`` (D-068), and
+  ``apply_decision`` had to send every record with a ``ticket_id`` to its ticket instead.
 - A ticket row's **runs** (the chart's last 2 minutes): the classifier's, from the ``p1_tickets``
   record to the verdict ("High in 4s"), and for a HIGH verdict the responder's, from the
   verdict to the decision ("Scale out in 6s"). A run with no answer is open ("Working 3s")
@@ -90,7 +93,8 @@ transaction wrote comes again when the statement replays, D-063).
   Kafka timestamp), what it should get (``cve_answer_key``), and the security agent's decision
   with the patch agent's commit, start and finish and the reply they came in (a
   ``patch_decisions`` record, lab 6.4, and its Kafka timestamp). ``patch_decisions`` never goes
-  through ``apply_decision``: nothing in ``remediation_decisions``' routing changes.
+  through ``apply_decision`` either: ``remediation_decisions`` holds the section 4 agents'
+  decisions and nothing else (D-070, D-073).
 - Its **runs**: the security agent's, from the ``critical_cves`` record (the finding's
   ``event_time`` if only the decision has come) to the decision: "Patched in 12s", "Dismissed
   in 8s", "Patch agent unreachable" (``FAILED``, and an ``INVALID`` whose answer is Flink's
@@ -137,7 +141,9 @@ ANSWER_WAIT_SECONDS = 30.0      # an unanswered block goes this long after its r
 OWNERSHIP_GRACE_SECONDS = 30.0  # a run starting this long after its incident ended still belongs to it
 MISSED_AFTER_SECONDS = 30.0     # an incident nobody answered is missed this long after it ended
 FIX_RECENT_SECONDS = 120.0      # the tile shows a fix this long
-FIX_ACTIONS = ("ROLLBACK", "SCALE_OUT", "INVESTIGATE_UPSTREAM")
+# The section 4 agents' answers that change something: the tile shows them as a fix. OBSERVE is
+# none. The ticket responder's actions never reach a metric row (D-073).
+FIX_ACTIONS = ("ROLLBACK", "INVESTIGATE_UPSTREAM")
 # Keep this long past the history: a run straddling its start stays whole, and a sample stays
 # until well after it left.
 RETAIN_MARGIN_SECONDS = 60.0
@@ -252,9 +258,9 @@ class Ticket:
     classified_at: float | None = None  # the ticket_triage record's Kafka timestamp
     true_severity: str | None = None    # ticket_answer_key: HIGH or LOW
     expected_action: str | None = None
-    action: str | None = None           # the ticket_responder decision (lab 5.3)
+    action: str | None = None           # ticket_decisions.action: the responder's (lab 5.3, D-073)
     action_reason: str | None = None
-    answered_at: float | None = None    # the decision's Kafka timestamp
+    answered_at: float | None = None    # the ticket_decisions record's Kafka timestamp
 
 
 @dataclass
@@ -406,10 +412,13 @@ class OpsWallState:
             rows.append(row)
 
     def apply_decision(self, record: dict, kafka_ts: float | None = None) -> None:
-        if record.get("ticket_id"):  # the responder's: it never touches a metric block (D-068)
-            with self._lock:
-                self._apply_ticket_decision(record, kafka_ts)
-            return
+        """One ``remediation_decisions`` record: a section 4 agent's decision on one window of a
+        metric service (the release agent's on web-gateway, the health agent's on payments,
+        D-072). Every record here is about a window. The ticket responder writes
+        ``ticket_decisions`` (``apply_ticket_decision``) and the security agent
+        ``patch_decisions`` (``apply_patch_decision``), one table per use case (D-070, D-073),
+        so nothing in this table needs telling apart. Until D-073 the responder's decisions came
+        here too, and this method had to send them on to their tickets (D-068)."""
         name = record.get("service_name")
         if not name or name not in self._services:
             return
@@ -516,15 +525,21 @@ class OpsWallState:
                 ticket.true_severity = record.get("true_severity")
                 ticket.expected_action = record.get("expected_action")
 
-    def _apply_ticket_decision(self, record: dict, kafka_ts: float | None) -> None:
-        """A ``remediation_decisions`` record with a ticket_id (lab 5.3): the responder's
-        answer, kept on its ticket and nowhere else. Call under the lock."""
-        ticket = self._ticket(record)
-        if ticket.event_time is None:  # window_end carries the ticket's event_time
-            ticket.event_time = _to_seconds(record.get("window_end"))
-        ticket.action = record.get("action") or INVALID
-        ticket.action_reason = record.get("reason")
-        ticket.answered_at = _earliest(ticket.answered_at, _written(kafka_ts, ticket))
+    def apply_ticket_decision(self, record: dict, kafka_ts: float | None = None) -> None:
+        """One ``ticket_decisions`` record (lab 5.3): the responder's action and reason, kept on
+        its ticket, and its Kafka timestamp as the moment the responder answered. Its own topic
+        since D-073, so it never goes near ``apply_decision`` or a metric row. The record also
+        copies the ticket's source and subject, for readers without a join; the wall leaves them
+        to the ticket's own records (``support_tickets``, ``p1_tickets``, ``ticket_triage``), as
+        it did before D-073, so nothing on the page changes."""
+        with self._lock:
+            ticket = self._ticket(record)
+            if ticket is not None:
+                if ticket.event_time is None:
+                    ticket.event_time = _to_seconds(record.get("event_time"))
+                ticket.action = record.get("action") or INVALID
+                ticket.action_reason = record.get("reason")
+                ticket.answered_at = _earliest(ticket.answered_at, _written(kafka_ts, ticket))
 
     def _ticket(self, record: dict) -> Ticket | None:
         """The ticket a record is about, made on its first record. Call under the lock."""
@@ -1317,7 +1332,6 @@ def _status(blocks: list[_Block], now: float) -> tuple[str, str]:
         d = max(fixes, key=lambda d: d.at)
         label = {
             "ROLLBACK": f"Rolled back to v{d.target}" if d.target else "Rolled back",
-            "SCALE_OUT": f"Scaled out to {d.target} replicas" if d.target else "Scaled out",
             "INVESTIGATE_UPSTREAM": "Traced to upstream",
         }[d.action]
         return "remediated", label

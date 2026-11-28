@@ -3,18 +3,18 @@
 For iterating on your detection, your filters and your agents: change the SQL, reset, run it
 again, and the whole retained history flows through the new version. It:
 
-1. deletes every statement, in any phase, that writes one of the seven lab output tables
+1. deletes every statement, in any phase, that writes one of the eight lab output tables
    (`INSERT INTO service_error_rate`, `service_health`, `remediation_decisions`, section 5's
-   `p1_tickets` and `ticket_triage`, section 6's `critical_cves` and `patch_decisions`) or
-   names one of the five agents, lab 6.2's `patch_agent_tool` or `patch_agent_connection`
-   outside a comment (an `AI_RUN_AGENT` SELECT, or the CREATE that made the object). It
-   prints each one's SQL first, the way back if the workspace cell is gone, then waits until
-   they are gone. If one stays, it drops nothing, empties nothing and exits nonzero, because a
-   running INSERT would write into an emptied topic again;
+   `p1_tickets`, `ticket_triage` and `ticket_decisions`, section 6's `critical_cves` and
+   `patch_decisions`) or names one of the five agents, lab 6.2's `patch_agent_tool` or
+   `patch_agent_connection` outside a comment (an `AI_RUN_AGENT` SELECT, or the CREATE that
+   made the object). It prints each one's SQL first, the way back if the workspace cell is
+   gone, then waits until they are gone. If one stays, it drops nothing, empties nothing and
+   exits nonzero, because a running INSERT would write into an emptied topic again;
 2. drops the five agents, then the tool, then the connection, since each uses the next
    (D-070). `CREATE AGENT`, `CREATE TOOL` and `CREATE CONNECTION` have no `IF NOT EXISTS`, so
    labs 4.2, 5.2, 5.3, 6.2 and 6.3 could not run again otherwise, changed or not;
-3. empties the seven output topics. The tables are the platform team's (D-050), so they stay.
+3. empties the eight output topics. The tables are the platform team's (D-050), so they stay.
 
 It never touches the seven source topics ops-sim writes to, ops-sim itself, or the generator's
 persisted state: they keep filling throughout the workshop. Every lab INSERT reads its source
@@ -137,8 +137,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Delete the statements that write service_error_rate, service_health, remediation_decisions, "
-            "p1_tickets, ticket_triage, critical_cves or patch_decisions, or use a lab agent, tool or "
-            "connection; drop the agents, the tool and the connection; empty those seven topics. "
+            "p1_tickets, ticket_triage, ticket_decisions, critical_cves or patch_decisions, or use a lab "
+            "agent, tool or connection; drop the agents, the tool and the connection; empty those eight topics. "
             "The source topics, ops-sim and its state are left alone."
         ),
         epilog="Your SQL stays in your workspace: click Run to start a statement again.",

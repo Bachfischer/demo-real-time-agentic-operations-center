@@ -1,7 +1,7 @@
 # =============================================================================
 # One developer's stack: their environment and EnvironmentAdmin binding, a
-# Kafka cluster, a Flink compute pool, and the workshop's fourteen tables (seven source
-# tables, seven output tables), patch_decisions' RTCE topic and the model (statements.tf),
+# Kafka cluster, a Flink compute pool, and the workshop's fifteen tables (seven source
+# tables, eight output tables), patch_decisions' RTCE topic and the model (statements.tf),
 # and with deploy_labs the labs' statements (D-069). The cluster and pool names
 # are fixed, because the developer's deploy finds them by name inside the environment.
 #

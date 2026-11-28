@@ -11,9 +11,9 @@ generator's ground truth in `service_incidents` (D-046), and prints:
 - per service: false positives per hour outside incidents, and the fresh-start noise
   in the first 5 minutes.
 
-Decision half (Phase 4): if `remediation_decisions` has rows (the platform team creates the
-table, so it exists from the start and stays empty until the agent INSERTs run), it also
-reads that and prints:
+Decision half (Phase 4): if `remediation_decisions`, the two lab 4.3 agents' table, has rows
+(the platform team creates the table, so it exists from the start and stays empty until the
+agent INSERTs run), it also reads that and prints:
 
 - per agent: how many decisions, how many carry a valid action, routing errors;
 - per incident: the recommended action against the expected one, with the target;
@@ -21,9 +21,8 @@ reads that and prints:
   answered by its table's agent with the trigger its 4.3 INSERT works out (D-072).
 
 Ticket half (D-068): if `support_tickets` and `ticket_answer_key` have rows (ops-sim writes
-both), it also reads `p1_tickets` (lab 5.1), `ticket_triage` (lab 5.2) and the ticket decisions,
-the `remediation_decisions` rows with a `ticket_id` (lab 5.3), and prints a "Tickets" section
-for the P1 tickets created in the scored range:
+both), it also reads `p1_tickets` (lab 5.1), `ticket_triage` (lab 5.2) and `ticket_decisions`
+(lab 5.3), and prints a "Tickets" section for the P1 tickets created in the scored range:
 
 - classification: true severity by verdict, with INVALID and never-classified counts;
 - response: for really-HIGH tickets classified HIGH, answered or not and the expected action or
@@ -34,10 +33,11 @@ for the P1 tickets created in the scored range:
 - acceptance: the classifier right on at least 95 % of the P1 tickets, the responder on at
   least 95 % of its answers, no leaks; NO_DATA with no P1 ticket in range.
 
-Ticket decisions never reach the metric decision half. A missing or empty ticket table gets a
-hint naming what fills it. Each half runs without the other's tables: with no metric rows, the
-tickets set the scored range by the same rule (the last `--minutes`, ending 100 s before the
-newest).
+Each use case has its own decisions table (D-073), so the metric decision half reads only the
+4.3 agents' answers and the ticket half only the responder's: neither has to sort out the
+other's rows. A missing or empty ticket table gets a hint naming what fills it. Each half runs
+without the other's tables: with no metric rows, the tickets set the scored range by the same
+rule (the last `--minutes`, ending 100 s before the newest).
 
 Offline: `--dump FILE` saves the rows it read as JSONL; `--rows FILE` evaluates such a
 file without connecting (so a run can be shared and re-scored without credentials).
@@ -45,13 +45,14 @@ file without connecting (so a run can be shared and re-scored without credential
 `--dump-decisions` / `--decision-rows` for `remediation_decisions`,
 `--dump-incidents` / `--incidents` for `service_incidents`, and `--dump-tickets` /
 `--ticket-rows`, `--dump-answer-key` / `--answer-key-rows`, `--dump-p1-tickets` /
-`--p1-ticket-rows` and `--dump-triage` / `--triage-rows` for the four ticket tables (each
-also has a `--…-topic` override). `--rows` or `--ticket-rows` means offline: nothing is read
-over Kafka. Offline, metric rows need `--incidents`: there is no other ground truth. Either
-detection table may be missing (the other is scored alone); with neither and no tickets, there
-is nothing to score. Records read over Kafka carry their Kafka timestamp (`kafka_timestamp`),
-and a dump keeps it. Definitions are in `scripts/evaluation/detection.py` (D-021),
-`scripts/evaluation/decisions.py` (D-032) and `scripts/evaluation/tickets.py` (D-068).
+`--p1-ticket-rows`, `--dump-triage` / `--triage-rows` and `--dump-ticket-decisions` /
+`--ticket-decision-rows` for the five ticket tables (each also has a `--…-topic` override).
+`--rows` or `--ticket-rows` means offline: nothing is read over Kafka. Offline, metric rows
+need `--incidents`: there is no other ground truth. Either detection table may be missing (the
+other is scored alone); with neither and no tickets, there is nothing to score. Records read
+over Kafka carry their Kafka timestamp (`kafka_timestamp`), and a dump keeps it. Definitions
+are in `scripts/evaluation/detection.py` (D-021), `scripts/evaluation/decisions.py` (D-032) and
+`scripts/evaluation/tickets.py` (D-068, D-073).
 """
 
 from __future__ import annotations
@@ -99,9 +100,11 @@ from scripts.evaluation.tickets import (
     LOW,
     P1_TICKETS,
     RESPONDER_TARGET,
+    TICKET_DECISIONS,
     TICKET_TRIAGE,
     AnswerKey,
     Ticket,
+    TicketDecision,
     TicketReport,
     TicketTables,
     Triage,
@@ -153,19 +156,21 @@ def _parse_args(argv):
     )
     p.add_argument("--error-rate-rows", help="score this JSONL dump of the error-rate table instead of reading Kafka")
     p.add_argument("--dump-error-rate", help="also write the error-rate rows read to this JSONL file")
+    # The metric decision half's table; the responder's decisions are a ticket table (D-073).
     p.add_argument(
         "--decisions-topic",
         default=REMEDIATION_DECISIONS,
-        help=f"table of decisions (default: {REMEDIATION_DECISIONS})",
+        help=f"the metric agents' table of decisions (default: {REMEDIATION_DECISIONS})",
     )
-    p.add_argument("--decision-rows", help="score this JSONL dump of decisions instead of reading Kafka")
-    p.add_argument("--dump-decisions", help="also write the decisions read to this JSONL file")
-    p.add_argument("--no-decisions", action="store_true", help="skip the decision half")
+    p.add_argument("--decision-rows", help="score this JSONL dump of metric decisions instead of reading Kafka")
+    p.add_argument("--dump-decisions", help="also write the metric decisions read to this JSONL file")
+    p.add_argument("--no-decisions", action="store_true", help="skip the metric decision half")
     for name, topic, rows, dump in (
         ("tickets", SUPPORT_TICKETS, "--ticket-rows", "--dump-tickets"),
         ("answer-key", TICKET_ANSWER_KEY, "--answer-key-rows", "--dump-answer-key"),
         ("p1-tickets", P1_TICKETS, "--p1-ticket-rows", "--dump-p1-tickets"),
         ("triage", TICKET_TRIAGE, "--triage-rows", "--dump-triage"),
+        ("ticket-decisions", TICKET_DECISIONS, "--ticket-decision-rows", "--dump-ticket-decisions"),
     ):
         p.add_argument(f"--{name}-topic", default=topic, help=f"ticket table (default: {topic})")
         p.add_argument(rows, help=f"score this JSONL dump of {topic} instead of reading Kafka")
@@ -272,7 +277,8 @@ def _load_incidents(args, root: Path) -> tuple[list[Incident], str]:
 
 
 def _load_decisions(args, root: Path) -> list[dict] | None:
-    """The decision rows, or None when the decision half doesn't apply.
+    """The metric decision rows (`remediation_decisions`, lab 4.3), or None when the decision
+    half doesn't apply.
 
     The table always exists (the platform team creates it, D-050), so an empty topic means
     "the agents haven't answered yet" and is treated like a missing one."""
@@ -315,9 +321,10 @@ def _has_rows(topic: str, records: list[dict] | None, fill: str) -> bool:
 
 def _load_tickets(args, root: Path) -> TicketTables | None:
     """The ticket tables, or None when the ticket half can't run: it needs the tickets and
-    their answer key, as the detection half needs `service_incidents`. `p1_tickets` and
-    `ticket_triage` may be missing or empty (each warned): the tickets are then unrouted or
-    never classified."""
+    their answer key, as the detection half needs `service_incidents`. `p1_tickets`,
+    `ticket_triage` and `ticket_decisions` may be missing or empty (each warned): the tickets
+    are then unrouted, never classified or never answered. A stack applied before D-073 has no
+    `ticket_decisions` yet, and gets the re-apply hint."""
     if _offline(args) and not args.ticket_rows:
         console.print("[dim]No --ticket-rows dump of support_tickets: the ticket half is skipped.[/dim]")
         return None
@@ -331,11 +338,16 @@ def _load_tickets(args, root: Path) -> TicketTables | None:
     _has_rows(args.p1_tickets_topic, p1, FILL_P1_TICKETS)
     triage = _load_ticket_table(args, root, args.triage_topic, args.triage_rows, args.dump_triage)
     _has_rows(args.triage_topic, triage, FILL_TICKET_TRIAGE)
+    decisions = _load_ticket_table(
+        args, root, args.ticket_decisions_topic, args.ticket_decision_rows, args.dump_ticket_decisions
+    )
+    _has_rows(args.ticket_decisions_topic, decisions, FILL_TICKET_DECISIONS)
     return TicketTables(
         tickets=[Ticket.from_record(r) for r in tickets],
         answer_keys=[AnswerKey.from_record(r) for r in keys],
         p1_rows=[Ticket.from_record(r) for r in p1 or []],
         triage=[Triage.from_record(r) for r in triage or []],
+        decisions=[TicketDecision.from_record(r) for r in decisions or []],
     )
 
 
@@ -371,9 +383,8 @@ def main(argv: list[str] | None = None) -> None:
     else:
         console.print("\n[dim]No metric rows: the detection and decision halves are skipped.[/dim]")
 
-    decisions = [DecisionRow.from_record(r) for r in _load_decisions(args, root) or []]
     if rows:
-        # score_decisions leaves the ticket decisions to the ticket half (D-068).
+        decisions = [DecisionRow.from_record(r) for r in _load_decisions(args, root) or []]
         rep = score_decisions(decisions, rows, incidents, range_from, range_to)
         if rep.read:
             _render_decisions(rep, args.decision_rows or args.decisions_topic, args.details)
@@ -384,13 +395,7 @@ def main(argv: list[str] | None = None) -> None:
             )
 
     if tickets is not None:
-        answers = [d for d in decisions if d.is_ticket]
-        if not answers:
-            console.print(
-                f"\n[yellow]No ticket decisions in `{args.decisions_topic}` yet. "
-                f"{FILL_TICKET_DECISIONS} to fill it.[/yellow]"
-            )
-        rep = score_tickets(tickets, answers, range_from, range_to)
+        rep = score_tickets(tickets, range_from, range_to)
         _render_tickets(rep, args.ticket_rows or args.tickets_topic, len(tickets.tickets), args.details)
 
 
@@ -669,11 +674,6 @@ def _render_tickets(rep: TicketReport, source: str, total_read: int, details: bo
             f"  Routing errors (answers to tickets with no HIGH verdict): {_flag(len(rep.routing_errors))}"
             f"{_ids(rep.routing_errors)}"
         )
-        if rep.misrouted:
-            console.print(f"  [red]Ticket decisions not from ticket_responder on HIGH_SEVERITY_TICKET: "
-                          f"{len(rep.misrouted)}[/red]")  # fmt: skip
-        if rep.bad_targets:
-            console.print(f"  [red]Ticket decisions with a target (they have none): {len(rep.bad_targets)}[/red]")
 
     console.print(f"\n[bold]Filter leaks[/bold] (P2 or P3 tickets past lab 5.1's filter): {_flag(len(rep.leaks))}")
     for table, tid, priority in rep.leaks if details else rep.leaks[:10]:
@@ -687,7 +687,7 @@ def _render_tickets(rep: TicketReport, source: str, total_read: int, details: bo
         f"verdict → action {secs(rep.median_to_action)}"
     )
     console.print("[dim]From the ticket's event_time to the Kafka timestamps of its ticket_triage record and its "
-                  "decision.[/dim]")  # fmt: skip
+                  "ticket_decisions record.[/dim]")  # fmt: skip
 
     wrong = [r for r in rep.results if not r.classified_right]
     if wrong:
@@ -732,7 +732,7 @@ def _render_tickets(rep: TicketReport, source: str, total_read: int, details: bo
     console.print(f"  Filter leaks: {status_text(rep.leaks_status, str(len(rep.leaks)))} (target 0)")
 
 
-def _ids(decisions: list[DecisionRow]) -> str:
+def _ids(decisions: list[TicketDecision]) -> str:
     return f" ({', '.join(d.ticket_id for d in decisions)})" if decisions else ""
 
 

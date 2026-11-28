@@ -1,5 +1,5 @@
 -- 5.3 Every HIGH verdict to the ticket responder, and its recommendation into
--- remediation_decisions.
+-- ticket_decisions.
 --
 -- The filter on HIGH lives here, in a derived table below the LATERAL join, the way
 -- 4.3_insert_release_agent.sql reads error_status = 'HIGH'. Lab 5.2 writes every
@@ -11,15 +11,16 @@
 -- it started get a decision too: a start replays up to 24 hours of verdicts, one model call per
 -- HIGH one, and so does starting it again after a stop.
 --
--- remediation_decisions is the same fan-in table the two 4.3 INSERTs write, so ops-sim, the
--- ops wall and `uv run evaluate` read one table of decisions. A ticket decision is the one with
--- a ticket_id (the 4.3 INSERTs write it as null): its window_end holds the ticket's event_time,
--- its agent is ticket_responder, its trigger HIGH_SEVERITY_TICKET, and its target is always
--- null, because there is never a version or a replica count to give.
+-- ticket_decisions is the responder's own table (D-073): one decisions table per use case,
+-- shaped by its input. Each row is the ticket as ticket_triage has it, its event_time, id,
+-- source and subject, then the decision. D-068 had this INSERT write remediation_decisions,
+-- next to the two 4.3 INSERTs, where a ticket decision had to fake their shape: the ticket's
+-- time as a window end, an agent and a trigger that never changed, and a target that was
+-- always null, because there is never a version or a replica count to give.
 --
--- The simulator takes no action on a ticket decision. A correct metric decision resolves its
--- incident (D-065), but a ticket is about checkout, which never has an incident, so nothing
--- the responder answers changes the simulation.
+-- The ops wall and `uv run evaluate` read it; ops-sim never does. A correct metric decision
+-- resolves its incident (D-065), but a ticket is about checkout, which never has an incident,
+-- so nothing the responder answers changes the simulation.
 --
 -- The answer is parsed as in the 4.3 INSERTs (see 4.3_insert_release_agent.sql): action is the
 -- Action line when the call succeeded and that line is one of the three actions, and INVALID
@@ -30,12 +31,12 @@
 -- parsed instead of its own Reason line. That reason is null when the classifier's answer had
 -- no Reason line, and CONCAT returns null when any argument is null, so it falls back to N/A,
 -- as the subject and the description do in 5.2.
-INSERT INTO `remediation_decisions`
+INSERT INTO `ticket_decisions`
 SELECT
   tr.`event_time`,
-  tr.`service_name`,
-  'ticket_responder',
-  'HIGH_SEVERITY_TICKET',
+  tr.`ticket_id`,
+  tr.`source`,
+  tr.`subject`,
   CASE
     WHEN a.`agent_status` = 'SUCCESS'
       AND UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
@@ -43,10 +44,8 @@ SELECT
       THEN UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
     ELSE 'INVALID'
   END,
-  CAST(NULL AS STRING),
   TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Reason:\*{0,2}\s*([\s\S]+?)$', 1)),
-  a.`agent_response`,
-  tr.`ticket_id`
+  a.`agent_response`
 FROM (
   SELECT *
   FROM `ticket_triage` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
