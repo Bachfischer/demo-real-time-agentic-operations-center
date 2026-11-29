@@ -258,7 +258,7 @@ def test_show_records_takes_any_of_the_three_services():
             parser.parse_args(bad)
     help_text = " ".join(parser.format_help().split())
     assert "(web-gateway, checkout, payments)" in help_text
-    assert "support_tickets" in help_text and "ticket_answer_key" in help_text
+    assert "support_tickets" in help_text and "answer_key" in help_text
 
 
 def test_the_announcement_says_what_show_records_prints(capsys):
@@ -266,7 +266,8 @@ def test_the_announcement_says_what_show_records_prints(capsys):
 
     _announce("checkout")
     assert capsys.readouterr().err == (
-        "Showing checkout's support_tickets and ticket_answer_key records as they are produced.\n"
+        "Showing checkout's support_tickets records, and the answer_key records of the HIGH ones, "
+        "as they are produced.\n"
     )
     _announce("payments")
     assert capsys.readouterr().err == "Showing payments's service_metrics record every 5 s, as it is sent.\n"
@@ -325,7 +326,8 @@ HIGH_TICKET = NewTicket(
         "subject": "Checkout times out during the flash sale",
         "description": "Since the sale started at 10:05, checkout spins for a minute and then times out.",
     },
-    {"event_time": 1_800_000_005_000, "ticket_id": "ZD-48215", "true_severity": "HIGH", "expected_action": "SCALE_OUT"},
+    "HIGH",
+    "SCALE_OUT",
 )
 LOW_TICKET = NewTicket(
     {
@@ -337,20 +339,24 @@ LOW_TICKET = NewTicket(
         "subject": "Order confirmation email delayed",
         "description": "I placed order RS-482913 an hour ago and the confirmation email has not arrived yet.",
     },
-    {"event_time": 1_800_000_007_000, "ticket_id": "INC0041872", "true_severity": "LOW", "expected_action": None},
+    "LOW",
+    None,
 )
 
 
-def test_dry_run_writes_each_ticket_and_its_answer_key_and_a_console_line():
+def test_dry_run_writes_each_ticket_a_high_ones_answer_key_and_a_console_line():
+    # D-076: a LOW ticket has no answer-key record, but its console line still shows its truth.
     out, log = io.StringIO(), io.StringIO()
     DryRunSink(out=out, log=log).emit_tickets([HIGH_TICKET, LOW_TICKET])
+    assert LOW_TICKET.answer_key is None
     assert [json.loads(line) for line in out.getvalue().splitlines()] == [
         {"_stream": "support_tickets", **HIGH_TICKET.ticket},
-        {"_stream": "ticket_answer_key", **HIGH_TICKET.answer_key},
+        {"_stream": "answer_key", "event_time": 1_800_000_005_000, "trace_id": "ZD-48215",
+         "service_name": "checkout", "anomaly_type": "HIGH_TICKET", "expected_action": "SCALE_OUT",
+         "expected_trigger": None, "started_at": 1_800_000_005_000, "deadline": None, "ended_at": None},
         {"_stream": "support_tickets", **LOW_TICKET.ticket},
-        {"_stream": "ticket_answer_key", **LOW_TICKET.answer_key},
-    ]
-    # The answer key is set apart, so nobody takes it for part of the ticket.
+    ]  # fmt: skip
+    # The truth is set apart, so nobody takes it for part of the ticket.
     assert log.getvalue().splitlines() == [
         '[08:00:05] TICKET          P1  ZD-48215    Zendesk     "Checkout times out during the flash sale"'
         "  [truth: HIGH, SCALE_OUT]",
@@ -358,22 +364,30 @@ def test_dry_run_writes_each_ticket_and_its_answer_key_and_a_console_line():
     ]
 
 
+def _answer_keys(sent, anomaly_type):
+    return [r for r in sent if r.get("_stream") == "answer_key" and r["anomaly_type"] == anomaly_type]
+
+
 def test_a_live_or_dry_run_tick_sends_its_tickets_to_the_sink():
-    sent = _ticks(None, seconds=120)
+    sent = _ticks(None, seconds=240)
     tickets = [r for r in sent if r.get("_stream") == "support_tickets"]
-    keys = [r for r in sent if r.get("_stream") == "ticket_answer_key"]
-    assert len(tickets) >= 3
-    assert [r["ticket_id"] for r in tickets] == [r["ticket_id"] for r in keys]
+    keys = _answer_keys(sent, "HIGH_TICKET")
+    assert len(tickets) >= 3 and keys
+    # A HIGH ticket's answer key comes right after it (D-076): always a P1.
+    for key in keys:
+        t = sent[sent.index(key) - 1]
+        assert (t["_stream"], t["ticket_id"], t["priority"]) == ("support_tickets", key["trace_id"], "P1")
 
 
-def test_show_records_checkout_prints_each_ticket_and_its_answer_key_as_produced(capsys):
-    sent = _ticks("checkout", seconds=120)
+def test_show_records_checkout_prints_each_ticket_and_a_high_ones_answer_key_as_produced(capsys):
+    sent = _ticks("checkout", seconds=240)
     lines = capsys.readouterr().err.splitlines()
-    produced = [r for r in sent if r.get("_stream") in ("support_tickets", "ticket_answer_key")]
+    produced = [r for r in sent if r.get("_stream") == "support_tickets" or r in _answer_keys(sent, "HIGH_TICKET")]
     assert len(produced) >= 6 and len(lines) == len(produced)  # every one, not every 5 s
+    assert any(r["_stream"] == "answer_key" for r in produced)
     for record, line in zip(produced, lines, strict=True):
         topic = record.pop("_stream")
-        key = record["service_name"] if topic == "support_tickets" else record["ticket_id"]
+        key = record["service_name"] if topic == "support_tickets" else record["trace_id"]
         clock, rest = line.split("] ", 1)
         assert clock == "[" + datetime.fromtimestamp(record["event_time"] / 1000, tz=timezone.utc).strftime("%H:%M:%S")
         prefix = f"{topic} key={key} "
@@ -433,7 +447,7 @@ PATCH_FINDING = NewFinding(
         "cvss_score": 9.4,
         "finding": "urllib3 1.26.4 is a runtime dependency of checkout, which runs in production.",
     },
-    {"event_time": 1_800_000_005_000, "finding_id": "SCAN-000001", "expected_action": "PATCH"},
+    "PATCH",
 )
 ORDINARY_FINDING = NewFinding(
     {
@@ -447,20 +461,23 @@ ORDINARY_FINDING = NewFinding(
         "cvss_score": 5.1,
         "finding": "express 4.17.1 in storefront-legacy can send a user to another site.",
     },
-    {"event_time": 1_800_000_007_000, "finding_id": "SCAN-000002", "expected_action": None},
+    None,
 )
 
 
-def test_dry_run_writes_each_finding_and_its_answer_key_and_a_console_line():
+def test_dry_run_writes_each_finding_a_critical_ones_answer_key_and_a_console_line():
+    # D-076: an ordinary finding has no answer-key record, but its console line still says so.
     out, log = io.StringIO(), io.StringIO()
     DryRunSink(out=out, log=log).emit_findings([PATCH_FINDING, ORDINARY_FINDING])
+    assert ORDINARY_FINDING.answer_key is None
     assert [json.loads(line) for line in out.getvalue().splitlines()] == [
         {"_stream": "cve_scans", **PATCH_FINDING.scan},
-        {"_stream": "cve_answer_key", **PATCH_FINDING.answer_key},
+        {"_stream": "answer_key", "event_time": 1_800_000_005_000, "trace_id": "SCAN-000001",
+         "service_name": "code-security", "anomaly_type": "CRITICAL_FINDING", "expected_action": "PATCH",
+         "expected_trigger": None, "started_at": 1_800_000_005_000, "deadline": None, "ended_at": None},
         {"_stream": "cve_scans", **ORDINARY_FINDING.scan},
-        {"_stream": "cve_answer_key", **ORDINARY_FINDING.answer_key},
-    ]
-    # The answer key is set apart, so nobody takes it for part of the finding.
+    ]  # fmt: skip
+    # The truth is set apart, so nobody takes it for part of the finding.
     assert log.getvalue().splitlines() == [
         "[08:00:05] FINDING         SCAN-000001   9.4  checkout           CVE-2026-41234  "
         "urllib3 1.26.4 -> 1.26.18  [truth: PATCH]",
@@ -476,12 +493,14 @@ def _ddl_columns(table):
 
 
 def test_a_live_or_dry_run_tick_sends_its_findings_to_the_sink_with_the_ddls_columns():
-    sent = _ticks(None, seconds=120)
+    sent = _ticks(None, seconds=240)
     scans = [r for r in sent if r.get("_stream") == "cve_scans"]
-    keys = [r for r in sent if r.get("_stream") == "cve_answer_key"]
-    assert len(scans) >= 3
-    assert [r["finding_id"] for r in scans] == [r["finding_id"] for r in keys]
-    for stream, records in (("cve_scans", scans), ("cve_answer_key", keys)):
+    keys = _answer_keys(sent, "CRITICAL_FINDING")
+    assert len(scans) >= 3 and keys
+    # Only the critical findings have one (D-076), each right after its scan.
+    assert [r["finding_id"] for r in scans if r["cvss_score"] >= 9.0] == [r["trace_id"] for r in keys]
+    assert all(sent[sent.index(r) - 1]["finding_id"] == r["trace_id"] for r in keys)
+    for stream, records in (("cve_scans", scans), ("answer_key", keys)):
         assert all([k for k in r if k != "_stream"] == _ddl_columns(stream) for r in records), stream
 
 

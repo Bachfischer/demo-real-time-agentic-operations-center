@@ -12,22 +12,25 @@ the source of truth for `docs/data-flow.html`, the drawing, which
 | Amber rounded box, `agent` tag, actions underneath | A Streaming Agent on Confluent Cloud (`CREATE AGENT`), with the actions it can answer |
 | Purple dashed box, `external agent · A2A` tag | An agent outside Confluent Cloud, called over A2A |
 | Grey outlined box, `app` tag | A process outside Confluent Cloud: ops-sim, the ops wall, `evaluate` |
-| ○ outline circle | A Flink statement that joins two topics (and windows and detects, as its caption says) |
+| ○ outline circle | A Flink statement that joins topics (and windows and detects, or counts, as its caption says) |
 | ◇ outline diamond | A Flink statement that filters one topic into another |
 | Coloured dashed outline | A use case; it wraps everything that belongs to it, and two outlines overlap where a topic belongs to both |
+| Faint solid outline, label on its edge | A group that is not a use case: the ground truth, and the score |
 | Faint solid frame | Confluent Cloud: everything inside it runs there |
 
 The ops wall reads every topic, so it has no edges. `evaluate` scores the agents' outputs against
-the answer keys.
+`answer_key`.
 
 ## Outside Confluent Cloud
 
 - **ops-sim** writes the four inputs (`service_metrics`, `service_deployments`,
-  `support_tickets`, `cve_scans`) and the three answer keys. It reads `remediation_decisions`:
-  a correct decision resolves its incident. That loop is the self-healing.
+  `support_tickets`, `cve_scans`) and `answer_key`, the one answer key for every use case
+  (D-076). It reads `remediation_decisions`: a correct decision resolves its incident. That loop
+  is the self-healing.
 - **patch agent** (`uv run patch-agent`, on the participant's laptop) patches a CVE when the
   security agent asks, and replies with the commit.
-- **ops wall · evaluate** read the answer keys (and, for the wall, every other topic).
+- **ops wall · evaluate** read `answer_key`. The wall reads every other topic too, and `progress`
+  fills its score table.
 
 ## The four use cases
 
@@ -73,15 +76,37 @@ critical_cves ─→ security_agent [PATCH · DISMISS] ─→ patch_decisions
 security_agent ⇄ A2A ⇄ patch agent (external)
 ```
 
+## The score
+
+```
+answer_key ─────────────┐
+remediation_decisions ──┤
+ticket_decisions ───────┼─ ○ regular joins · counts per use case ─→ progress
+patch_decisions ────────┘
+```
+
+The progress statement is the platform's, not a lab's (D-076): the platform team's Terraform
+starts it in every environment, and it runs all the time. It matches each anomaly in
+`answer_key` with its decision (an incident with the earliest `remediation_decisions` window of
+its service that overlaps it before its deadline, in event time; a ticket or a finding by its
+id) and keeps four counts per use case in `progress`: anomalies, correct, wrong action and false
+alarms. The three decision tables are
+upsert tables, so when `uv run reset` writes a tombstone for every decision, the statement
+takes those decisions back out of the counts by itself. The ops wall reads `progress` for its
+score table.
+
 ## Shared topics
 
 - `service_metrics` and `service_deployments`: web-gateway and payments.
 - `remediation_decisions`: web-gateway and payments. Each use case has its own decisions table,
   shaped by its input (D-073); these two share one because both agents decide on a service
   window and answer in the same shape.
-- The answer keys belong to no use case's flow: no agent ever reads them. They sit in a
-  "ground truth" strip: `service_incidents` (web-gateway and payments), `ticket_answer_key`
-  (checkout), `cve_answer_key` (code security).
+- `answer_key` belongs to no use case's flow: no agent ever reads it. It holds the anomalies of
+  all four use cases, one record each (two for an incident, its start and its end), and sits in
+  a "ground truth" strip. It replaced `service_incidents`, `ticket_answer_key` and
+  `cve_answer_key` (D-076).
+- The progress statement and `progress` belong to no use case either: they sit in a "score"
+  group. The statement reads `answer_key` and every use case's decisions table.
 
 ## Layout
 
@@ -98,10 +123,11 @@ ops-sim ─┤ │ service_deployments ┄┄ (band shared by web-gateway and pa
          │ └payments──────○ ── service_health ── health_agent ──────→ remediation_decisions ┘
          │                                                                      (2 overlap)
          │  checkout:  support_tickets ◇ p1_tickets ▸ ticket_classifier ▸ ticket_triage ▸ ticket_responder ▸ ticket_decisions
-         │  code security:  cve_scans ◇ critical_cves ▸ security_agent ▸ patch_decisions
-         │  ground truth:  service_incidents · ticket_answer_key · cve_answer_key   ⇅ (tab down)
-         └──────────────────────────────────────────────────────────────────────────────┘
-               ops wall · evaluate                                       patch agent (external)
+         │  code security:  cve_scans ◇ critical_cves ▸ security_agent ▸ patch_decisions ─┐
+         │                                                                                │
+         │  ground truth:  answer_key ─┐     ⇅ (tab down)     score: the 3 decision tables ▸ ○ ▸ progress
+         └─────────────────────────────┼──────────────────────────────────────────────────▲─────────┘
+               ops wall · evaluate     └──── under the frame, past patch agent (external) ┘
 ```
 
 - The web-gateway and payments containers overlap in the horizontal band that holds
@@ -113,6 +139,11 @@ ops-sim ─┤ │ service_deployments ┄┄ (band shared by web-gateway and pa
 - The patch agent sits below the frame, under the security agent. The code security container
   dips through the frame's bottom edge to wrap it, passing beside the ground-truth strip.
 - ops wall · evaluate sits below the frame, under the ground-truth strip.
+- The score group sits bottom right, under `ticket_decisions`: the progress statement, then
+  `progress` in the decision tables' column. `patch_decisions` comes into the statement from the
+  left; `ticket_decisions` comes down out of its column, and `remediation_decisions` round the
+  frame's right edge, past it; the three merge above the circle. `answer_key` comes the long
+  way, under the frame and the patch agent, into the circle from below.
 - Container colours (outline, swatch and a faint tint; label text stays in the text colours):
   web-gateway blue `#338ced`, payments green `#0aac23`, checkout magenta `#e24d8b`, code
   security cyan `#1aa3c9`. They stay clear of the agents' amber `#F5B544` and the external

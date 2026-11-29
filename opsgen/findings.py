@@ -16,9 +16,11 @@ findings never move another service's schedule or checkout's tickets for a seed.
 `SCAN-000001`, `SCAN-000002`, ...: one counter, in the generator state file (D-046), so a
 restart never reuses an id.
 
-Each finding is two records on the same tick: the finding (`cve_scans`, what the scanner said)
-and its answer key (`cve_answer_key`: the expected action, or null when it isn't critical),
-which only the wall (and later `evaluate`) reads.
+Each finding is a `cve_scans` record: what the scanner said. A critical one also gets an
+`answer_key` record on the same tick (`CRITICAL_FINDING`, with PATCH or DISMISS, under the
+service name `code-security`), which the agents never read (D-076). One that isn't critical
+gets none, as its score in `cve_scans` already shows. The clock still keeps every finding's
+expected action, for ops-sim's console line and its `--simulate` counts.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from typing import NamedTuple
 
 from opsgen.distributions import poisson
 from opsgen.finding_templates import DISMISS, DISMISS_REASONS, PATCH, TEMPLATES, FindingTemplate, fill
+from opsgen.groundtruth import answer_key_record
 
 RATE = 1 / 15  # findings a second, the Poisson mean of each tick
 CRITICAL_SHARE = 0.30
@@ -37,14 +40,34 @@ CRITICAL_SCORES = (90, 100)  # tenths, both ends included: CVSS 9.0 to 10.0
 ORDINARY_SCORES = (40, 89)  # CVSS 4.0 to 8.9
 FIRST_NUMBER = 1  # the number of the first finding on a fresh start
 ID_FORMAT = "SCAN-{:06d}"
+# A finding's service_name and anomaly_type in answer_key (D-076). code-security is not a River
+# Shop service: it is the key the code security use case is scored under.
+SERVICE = "code-security"
+ANOMALY_TYPE = "CRITICAL_FINDING"
 
 
 class NewFinding(NamedTuple):
-    """One finding as the simulator writes it: its scan, the `cve_scans` record, and its
-    `cve_answer_key` record, both on the same tick."""
+    """One finding as the simulator draws it: its scan, the `cve_scans` record, and what it
+    calls for. The truth stays here, never read back from a published record, because only a
+    critical finding publishes it (D-076)."""
 
     scan: dict
-    answer_key: dict
+    expected_action: str | None  # PATCH | DISMISS for a critical finding, None for an ordinary one
+
+    @property
+    def answer_key(self) -> dict | None:
+        """Its `answer_key` record, on the finding's own tick: a critical finding's expected
+        action, keyed by its finding id. None for an ordinary one, which publishes nothing."""
+        if self.expected_action is None:
+            return None
+        return answer_key_record(
+            event_time=self.scan["event_time"],
+            trace_id=self.scan["finding_id"],
+            service_name=SERVICE,
+            anomaly_type=ANOMALY_TYPE,
+            expected_action=self.expected_action,
+            started_at=self.scan["event_time"],
+        )
 
 
 def _by_category() -> dict[tuple[str | None, str | None], tuple[FindingTemplate, ...]]:
@@ -94,5 +117,4 @@ class ScanClock:
             "cvss_score": score,
             "finding": filled["finding"],
         }
-        answer_key = {"event_time": event_time_ms, "finding_id": finding_id, "expected_action": action}
-        return NewFinding(scan, answer_key)
+        return NewFinding(scan, action)

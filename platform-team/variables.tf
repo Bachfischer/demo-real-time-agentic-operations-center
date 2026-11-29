@@ -40,7 +40,7 @@ variable "region" {
 }
 
 variable "flink_max_cfu" {
-  description = "Autoscaling ceiling for each developer's Flink compute pool; CFUs are consumed on demand, not reserved. Sized for the seven long-running statements of sections 2 to 5 (the INSERTs of labs 2.2 and 2.5, the two agent INSERTs of 4.3, one per use case, D-072, and 5.1, 5.2 and 5.3) and ad-hoc queries. Section 6 adds two more, 6.1 and 6.4, whose use against 10 is not checked yet (D-070)."
+  description = "Autoscaling ceiling for each developer's Flink compute pool; CFUs are consumed on demand, not reserved. Sized for the seven long-running statements of sections 2 to 5 (the INSERTs of labs 2.2 and 2.5, the two agent INSERTs of 4.3, one per use case, D-072, and 5.1, 5.2 and 5.3) and ad-hoc queries. Section 6 adds two more, 6.1 and 6.4, and the platform's progress INSERT runs all the time in every environment (D-076); their use against 10 is not checked yet (D-070, D-076)."
   type        = number
   default     = 10
 }

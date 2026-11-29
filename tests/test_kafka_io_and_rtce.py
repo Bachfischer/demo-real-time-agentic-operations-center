@@ -69,46 +69,56 @@ def _kafka_sink(monkeypatch):
     return kafka_io.KafkaSink(card), produced, serializer_conf
 
 
-def test_kafka_sink_produces_a_ticket_and_its_answer_key_keyed_by_raw_strings(monkeypatch):
-    # D-068: no key schemas. A ticket is keyed by its service name, like service_incidents; an
-    # answer-key record by its ticket id. Both value schemas are looked up, never registered.
+def test_kafka_sink_produces_tickets_and_a_high_ones_answer_key_keyed_by_raw_strings(monkeypatch):
+    # D-068: no key schemas. A ticket is keyed by its service name, like service_metrics; its
+    # answer-key record by its trace id, the ticket id. Both value schemas are looked up, never
+    # registered. D-076: a LOW ticket has no answer-key record.
     from opsgen.tickets import NewTicket
 
     sink, produced, serializer_conf = _kafka_sink(monkeypatch)
-    ticket = {"event_time": 1_800_000_005_000, "ticket_id": "INC0041872", "source": "SERVICENOW",
-              "service_name": "checkout", "priority": "P1", "subject": "s", "description": "d"}  # fmt: skip
-    key = {"event_time": 1_800_000_005_000, "ticket_id": "INC0041872", "true_severity": "LOW", "expected_action": None}
-    sink.emit_tickets([NewTicket(ticket, key)])
+    high = {"event_time": 1_800_000_005_000, "ticket_id": "INC0041872", "source": "SERVICENOW",
+            "service_name": "checkout", "priority": "P1", "subject": "s", "description": "d"}  # fmt: skip
+    low = {**high, "ticket_id": "ZD-48215", "source": "ZENDESK"}
+    sink.emit_tickets([NewTicket(high, "HIGH", "SCALE_OUT"), NewTicket(low, "LOW", None)])
+    key = NewTicket(high, "HIGH", "SCALE_OUT").answer_key
+    assert (key["trace_id"], key["anomaly_type"]) == ("INC0041872", "HIGH_TICKET")
     assert produced == [
-        ("support_tickets", b"checkout", ("support_tickets-value", ticket), 1_800_000_005_000),
-        ("ticket_answer_key", b"INC0041872", ("ticket_answer_key-value", key), 1_800_000_005_000),
+        ("support_tickets", b"checkout", ("support_tickets-value", high), 1_800_000_005_000),
+        ("answer_key", b"INC0041872", ("answer_key-value", key), 1_800_000_005_000),
+        ("support_tickets", b"checkout", ("support_tickets-value", low), 1_800_000_005_000),
         "poll",
     ]
     assert serializer_conf["auto.register.schemas"] is False
 
 
-def test_kafka_sink_produces_a_finding_and_its_answer_key_keyed_by_raw_strings(monkeypatch):
+def test_kafka_sink_produces_findings_and_a_critical_ones_answer_key_keyed_by_raw_strings(monkeypatch):
     # D-070: no key schemas. A finding is keyed by its repository, as support_tickets is by its
-    # service; an answer-key record by its finding id. Both value schemas are looked up.
+    # service; its answer-key record by its trace id, the finding id. Both value schemas are
+    # looked up. D-076: a finding that isn't critical has no answer-key record.
     from opsgen.findings import NewFinding
 
     sink, produced, serializer_conf = _kafka_sink(monkeypatch)
-    scan = {"event_time": 1_800_000_005_000, "finding_id": "SCAN-000007", "repository": "payments",
-            "cve_id": "CVE-2026-44052", "package": "pyyaml", "installed_version": "5.3.1",
-            "fixed_version": "5.4.1", "cvss_score": 9.7, "finding": "f"}  # fmt: skip
-    key = {"event_time": 1_800_000_005_000, "finding_id": "SCAN-000007", "expected_action": "DISMISS"}
-    sink.emit_findings([NewFinding(scan, key)])
+    critical = {"event_time": 1_800_000_005_000, "finding_id": "SCAN-000007", "repository": "payments",
+                "cve_id": "CVE-2026-44052", "package": "pyyaml", "installed_version": "5.3.1",
+                "fixed_version": "5.4.1", "cvss_score": 9.7, "finding": "f"}  # fmt: skip
+    ordinary = {**critical, "finding_id": "SCAN-000008", "cvss_score": 5.1}
+    sink.emit_findings([NewFinding(critical, "DISMISS"), NewFinding(ordinary, None)])
+    key = NewFinding(critical, "DISMISS").answer_key
+    assert (key["trace_id"], key["service_name"], key["anomaly_type"]) == (
+        "SCAN-000007", "code-security", "CRITICAL_FINDING")
     assert produced == [
-        ("cve_scans", b"payments", ("cve_scans-value", scan), 1_800_000_005_000),
-        ("cve_answer_key", b"SCAN-000007", ("cve_answer_key-value", key), 1_800_000_005_000),
+        ("cve_scans", b"payments", ("cve_scans-value", critical), 1_800_000_005_000),
+        ("answer_key", b"SCAN-000007", ("answer_key-value", key), 1_800_000_005_000),
+        ("cve_scans", b"payments", ("cve_scans-value", ordinary), 1_800_000_005_000),
         "poll",
     ]
     assert serializer_conf["auto.register.schemas"] is False
 
 
 def test_kafka_sink_produces_metrics_deployments_and_incidents_at_their_event_time(monkeypatch):
-    # service_metrics and service_incidents are keyed by the raw service name; service_deployments
-    # by the service name encoded against its registered key subject (a primitive one here).
+    # service_metrics is keyed by the raw service name, an incident's answer-key record by its
+    # raw trace id (D-076), and service_deployments by the service name encoded against its
+    # registered key subject (a primitive one here).
     sink, produced, _ = _kafka_sink(monkeypatch)
     metrics = [{"event_time": 1_800_000_001_000, "service_name": "payments", "traffic_count": 50,
                 "latency_ms": 35.0, "error_count": 0},
@@ -116,8 +126,8 @@ def test_kafka_sink_produces_metrics_deployments_and_incidents_at_their_event_ti
                 "latency_ms": 20.0, "error_count": 3}]  # fmt: skip
     deployment = {"event_time": 1_800_000_002_000, "service_name": "web-gateway", "version": "2.9.5",
                   "previous_version": "2.9.4", "deployed_at": 1_800_000_002_000, "last_change": "DEPLOY"}  # fmt: skip
-    incident = {"event_time": 1_800_000_003_000, "service_name": "payments", "incident_id": "INC0001",
-                "incident_type": "UPSTREAM_DROP"}  # fmt: skip
+    incident = {"event_time": 1_800_000_003_000, "trace_id": "INC0001", "service_name": "payments",
+                "anomaly_type": "UPSTREAM_DROP"}  # fmt: skip
     sink.emit_metrics(metrics)
     sink.emit_deployments([deployment])
     sink.emit_incident(incident)
@@ -128,7 +138,7 @@ def test_kafka_sink_produces_metrics_deployments_and_incidents_at_their_event_ti
         ("service_deployments", ("service_deployments-key", "web-gateway"),
          ("service_deployments-value", deployment), 1_800_000_002_000),
         "poll",
-        ("service_incidents", b"payments", ("service_incidents-value", incident), 1_800_000_003_000),
+        ("answer_key", b"INC0001", ("answer_key-value", incident), 1_800_000_003_000),
         "poll",
     ]
 

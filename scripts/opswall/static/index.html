@@ -15,15 +15,50 @@
         <span class="subtitle">Releases, incidents and live signals</span>
       </div>
       <div class="clock">
+        <a class="diagram-link" id="diagram-link" href="/data-flow" title="Data flow (/)" aria-keyshortcuts="/">Data flow</a>
         <span class="updated">Updated <time id="updated">—</time></span>
         <span id="conn" class="conn connecting"><span class="lamp" aria-hidden="true"></span><span class="conn-label">Connecting…</span></span>
       </div>
     </header>
 
     <main class="wall" id="rows"></main>
+
+    <section class="panel frame score" aria-labelledby="score-title">
+      <header class="score-head">
+        <h2 id="score-title">Score</h2>
+        <span>Running total, from the progress table</span>
+      </header>
+      <table class="score-table">
+        <thead>
+          <tr>
+            <th scope="col">Use case</th>
+            <th scope="col">Anomalies</th>
+            <th scope="col">Correct</th>
+            <th scope="col">Wrong action</th>
+            <th scope="col">False alarms</th>
+          </tr>
+        </thead>
+        <tbody id="score-rows"></tbody>
+        <tfoot>
+          <tr id="score-total">
+            <th scope="row">Total</th>
+            <td data-k="anomalies">0</td>
+            <td data-k="correct">0</td>
+            <td data-k="wrongAction">0</td>
+            <td data-k="falseAlarms">0</td>
+          </tr>
+        </tfoot>
+      </table>
+    </section>
   </div>
 
   <div class="tip" id="tip" role="tooltip"></div>
+
+  <dialog class="diagram" id="diagram" aria-label="Data flow">
+    <button class="diagram-close" id="diagram-close" type="button" title="Close (Esc)" aria-label="Close" autofocus>
+      <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M2 2 12 12M12 2 2 12" /></svg>
+    </button>
+  </dialog>
 
   <script src="/static/opswall.js"></script>
 </body>

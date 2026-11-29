@@ -1,11 +1,12 @@
 """`uv run deploy --track pre-provisioned` — mint the developer's keys, write the card,
 and check the environment is ready.
 
-The platform team already built the environment (cluster, Flink pool, the seven source
-tables, the eight output tables, the model). This deploy runs no Terraform: it mints a
+The platform team already built the environment (cluster, Flink pool, the five source
+tables, the eight output tables, `progress` and the INSERT that keeps the running score in it,
+the model). This deploy runs no Terraform: it mints a
 Global key with the Confluent CLI (as the logged-in developer), uses it to mint a Kafka
 and a Schema Registry key over REST, writes the credential card, and verifies that all
-fifteen tables and `llm_textgen_model` exist. Key IDs are recorded in deployment.env the moment
+fourteen tables and `llm_textgen_model` exist. Key IDs are recorded in deployment.env the moment
 each exists; a run that stops before the card is written deletes the keys it minted, so
 a premature run never burns a Global-key slot.
 """
@@ -24,19 +25,21 @@ from scripts.common import deployment_meta as meta
 from scripts.common.credentials import set_active_card
 from scripts.common.flink import FlinkSession, list_tables, model_exists
 from scripts.common.login_checks import confluent_logged_in
-from scripts.common.topics import OUTPUT_TOPICS, SOURCE_TOPICS
+from scripts.common.topics import OUTPUT_TOPICS, PROGRESS_TOPIC, SOURCE_TOPICS
 from scripts.common.ui import confirm
 from scripts.preprovisioned import keys, lookup
 
 PREFIX = "DEMO"
 KEY_LOCATION = "Console → API keys → My account"
 MODEL_NAME = "llm_textgen_model"
-# Each table is its topic's: the generator writes the sources, and the labs fill the outputs
-# with INSERT statements; the platform team's Terraform creates all fifteen (D-050, D-068,
-# D-070, D-073). The lists are `reset`'s (scripts/common/topics.py).
+# Each table is its topic's: the generator writes the sources, the labs fill the outputs with
+# INSERT statements, and the platform's own INSERT keeps the running score in progress (D-076);
+# the platform team's Terraform creates all fourteen (D-050, D-068, D-070, D-073, D-076). The
+# lists are `reset`'s (scripts/common/topics.py).
 SOURCE_TABLES = SOURCE_TOPICS
 OUTPUT_TABLES = OUTPUT_TOPICS
-PLATFORM_TABLES = SOURCE_TABLES + OUTPUT_TABLES
+PROGRESS_TABLE = PROGRESS_TOPIC
+PLATFORM_TABLES = (*SOURCE_TABLES, *OUTPUT_TABLES, PROGRESS_TABLE)
 
 CARD_FIELDS = {
     meta.KEY_GLOBAL_KEY_ID: ("AIOPS_FLINK_API_KEY", "AIOPS_FLINK_API_SECRET"),

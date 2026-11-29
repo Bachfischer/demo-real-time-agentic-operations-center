@@ -9,18 +9,30 @@ anything a failed checkpoint aborted). It stops when every partition reports EOF
 These topics are small (`service_health` is one row per 10 s for payments, 360 rows an hour),
 so reading from the beginning is cheap and gives callers the topic's head too, which
 `evaluate` needs for its fresh-start measurement.
+
+The three decision tables are upsert tables (D-076): each record has an Avro key (the table's
+primary key), a second record for a key replaces the first, and a tombstone (a record with no
+value, what `uv run reset` writes) deletes its key. A tombstone has no value to say which
+decision it deletes, so `read_topic(..., keys=True)` decodes every key and keeps tombstones as
+key-only records, and `latest_per_key` folds them into the rows Flink sees in the table.
 """
 
 from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import Any
 
 # The field `read_topic(..., timestamps=True)` adds to each record: its Kafka timestamp. Not a
 # column; `evaluate` times the ticket agents' hops with it (D-068).
 KAFKA_TIMESTAMP = "kafka_timestamp"
+# The fields `read_topic(..., keys=True)` adds: each record's decoded Kafka key, and True on a
+# tombstone, which comes back with its key and nothing of a value. Not columns either:
+# `latest_per_key` uses them and drops them (D-076).
+KAFKA_KEY = "kafka_key"
+TOMBSTONE = "tombstone"
 
 
 class TopicNotFound(Exception):
@@ -42,13 +54,18 @@ def read_topic(
     idle_seconds: float = 15.0,
     isolation: str = "read_committed",
     timestamps: bool = False,
+    keys: bool = False,
 ) -> list[dict]:
     """Every record value in `topic`, oldest first per partition, as plain dicts.
 
-    Raises TopicNotFound if the topic doesn't exist. Tombstones are skipped.
+    Raises TopicNotFound if the topic doesn't exist. Tombstones are skipped, unless `keys=True`.
     `isolation="read_uncommitted"` also shows rows of transactions Flink hasn't committed
     yet (useful to tell "slow" from "not committing"). `timestamps=True` adds each record's
     Kafka timestamp under `KAFKA_TIMESTAMP`, as a UTC datetime (None if the record has none).
+    `keys=True` is for an upsert table (D-076): each record also carries its key under
+    `KAFKA_KEY`, decoded with the topic's registered key schema (None for a record without a
+    key), and a tombstone comes back as a record holding only its key, `TOMBSTONE` True and,
+    with `timestamps`, its Kafka timestamp. `latest_per_key` turns that into the table's rows.
     """
     from confluent_kafka import OFFSET_BEGINNING, Consumer, KafkaError, KafkaException, TopicPartition
     from confluent_kafka.schema_registry import SchemaRegistryClient
@@ -74,8 +91,9 @@ def read_topic(
             "basic.auth.user.info": f"{_need(card, 'AIOPS_SR_API_KEY')}:{_need(card, 'AIOPS_SR_API_SECRET')}",
         }
     )
-    deserialize = AvroDeserializer(sr)
+    deserialize = AvroDeserializer(sr)  # the writer's schema by the id in each payload, key or value
     ctx = SerializationContext(topic, MessageField.VALUE)
+    key_ctx = SerializationContext(topic, MessageField.KEY)
     try:
         meta = consumer.list_topics(topic, timeout=30).topics.get(topic)
         if meta is None or meta.error is not None or not meta.partitions:
@@ -99,9 +117,14 @@ def read_topic(
                     continue
                 raise KafkaException(msg.error())
             if msg.value() is None:
-                continue
-            value = deserialize(msg.value(), ctx)
+                if not keys:
+                    continue
+                value = {TOMBSTONE: True}  # a delete of its key (D-076): only the key says which
+            else:
+                value = deserialize(msg.value(), ctx)
             if value is not None:
+                if keys:
+                    value[KAFKA_KEY] = deserialize(msg.key(), key_ctx) if msg.key() is not None else None
                 if timestamps:
                     _, ts_ms = msg.timestamp()
                     value[KAFKA_TIMESTAMP] = (
@@ -111,6 +134,35 @@ def read_topic(
         return rows
     finally:
         consumer.close()
+
+
+def latest_per_key(records: Iterable[dict]) -> list[dict]:
+    """An upsert table's rows, from its records as `read_topic(..., keys=True)` returns them: what
+    Flink reads from the table (D-076). The latest record for a key wins, and a key whose latest
+    record is a tombstone is dropped, so a key written again after its tombstone is back, with
+    the new value. Records come oldest first per partition, and Kafka keeps a key on one
+    partition, so the latest read is the latest written.
+
+    Each row is that record's value with its key's fields merged in, the value's own winning: the
+    decision tables keep their key columns in the value too ('value.fields-include' = 'all'), and
+    a table that didn't would still read whole. `KAFKA_KEY` and `TOMBSTONE` are gone; a
+    `KAFKA_TIMESTAMP` is the latest record's. The rows come in the order their latest records were
+    written. A record with no key can't be replaced or deleted, so it stays as it is, and a
+    tombstone with no key deletes nothing."""
+    latest: dict[Any, dict] = {}
+    for n, record in enumerate(records):
+        key = record.get(KAFKA_KEY)
+        ident = ("no key", n) if key is None else tuple(key.items()) if isinstance(key, dict) else key
+        latest.pop(ident, None)  # re-inserted at the end: the order of the latest writes
+        latest[ident] = record
+    rows = []
+    for record in latest.values():
+        if record.get(TOMBSTONE):
+            continue
+        key = record.get(KAFKA_KEY)
+        value = {k: v for k, v in record.items() if k not in (KAFKA_KEY, TOMBSTONE)}
+        rows.append({**key, **value} if isinstance(key, dict) else value)
+    return rows
 
 
 def epoch_seconds(value: Any) -> float | None:

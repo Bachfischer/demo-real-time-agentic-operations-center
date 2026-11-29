@@ -12,6 +12,12 @@ health agent's on payments (D-072). The ticket responder (lab 5.3) writes to its
 `ticket_decisions`, which ops-sim never reads: tickets are fire and forget for it, since
 checkout never has an incident to resolve (D-073).
 
+The table is an upsert table keyed by `(window_end, service_name)` (D-076), and its value
+keeps every column (`'value.fields-include' = 'all'`), so a decision decodes from the value
+alone, as before. `uv run reset` deletes decisions with tombstones, records with no value;
+ops-sim skips them before decoding. A deleted decision changes nothing here: whatever it did
+to the simulation, a rollback or an incident resolved, has already happened.
+
 Trouble never stops the generator: a missing topic, an unreachable broker or a record that
 won't decode is warned once per kind on stderr, and the feed keeps trying. Meanwhile
 incidents expire at their cap, as they did before. `--dry-run` and `--simulate` never build
@@ -182,7 +188,7 @@ class DecisionFeed:
             if err.code() not in IGNORED_ERROR_CODES:  # librdkafka keeps retrying; say so once
                 self._warn(f"poll {err.name()}", f"reading {DECISIONS_TOPIC}: {err.name()} ({err}). Still trying")
             return
-        if msg.value() is None:
+        if msg.value() is None:  # a tombstone from `uv run reset` (D-076): nothing to decide
             return
         try:
             decision = decode_decision(msg.value(), self._deserializer)

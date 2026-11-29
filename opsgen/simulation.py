@@ -36,8 +36,8 @@ class Tick(NamedTuple):
     metrics: list[dict]  # service_metrics records, one per metric service
     deployments: list[dict]  # service_deployments records: version changes and the 5 s re-emit
     events: list[Event]  # incident starts and ends, and deploys
-    tickets: list[NewTicket]  # each a support_tickets record and its ticket_answer_key record
-    findings: list[NewFinding]  # each a cve_scans record and its cve_answer_key record (D-070)
+    tickets: list[NewTicket]  # each a support_tickets record, and an answer_key record if truly HIGH
+    findings: list[NewFinding]  # each a cve_scans record (D-070), and an answer_key record if critical
 
 
 class Simulation:
@@ -163,8 +163,9 @@ class Simulation:
 
     def tick(self, now: float, decisions: Iterable[Decision] = ()) -> Tick:
         """Advance one tick. Each of the `Tick`'s tickets is its `support_tickets` record and
-        its `ticket_answer_key` record, and each of its findings its `cve_scans` record and its
-        `cve_answer_key` record, all stamped with the tick.
+        its truth, and each of its findings its `cve_scans` record and its truth, all stamped
+        with the tick; a truly HIGH ticket and a critical finding also carry their
+        `answer_key` record (D-076).
 
         `decisions` are the agent decisions read since the last tick. They are applied first
         (D-065), so a decision that resolves an incident ends it on this tick: this tick's

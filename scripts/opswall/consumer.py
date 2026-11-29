@@ -1,18 +1,23 @@
 """Kafka → OpsWallState consumer threads, one per topic.
 
-The dashboard reads fifteen topics with the keys on the attendee's credential card:
-``service_deployments`` (keyed upsert, from earliest), ``service_health``,
-``service_error_rate`` (lab 2.2, D-067), ``remediation_decisions`` and ``service_incidents``
+The dashboard reads fourteen topics with the keys on the attendee's credential card:
+``service_deployments`` and ``progress`` (keyed upserts, from earliest), ``service_health``,
+``service_error_rate`` (lab 2.2, D-067), ``remediation_decisions`` and ``answer_key``
 (from ~10 min ago by timestamp), ``service_metrics`` (from ~11 min ago by timestamp:
-the chart's 10 minutes plus the margin the state keeps, D-061), checkout's five ticket
-topics, ``support_tickets``, ``p1_tickets`` (lab 5.1), ``ticket_triage`` (lab 5.2),
-``ticket_decisions`` (lab 5.3, D-073) and ``ticket_answer_key`` (from ~10 min ago by
-timestamp, D-068), and the four topics of the code security incidents, ``cve_scans``,
-``critical_cves`` (lab 6.1), ``cve_answer_key`` and ``patch_decisions`` (lab 6.4), from
-~10 min ago by timestamp (D-070). Each use case's agent writes its own decisions table
-(D-073): ``remediation_decisions`` the section 4 agents', ``ticket_decisions`` the ticket
-responder's, ``patch_decisions`` the security agent's, so each goes to its own applier and
-none of them has to tell its records apart.
+the chart's 10 minutes plus the margin the state keeps, D-061), checkout's four ticket
+topics, ``support_tickets``, ``p1_tickets`` (lab 5.1), ``ticket_triage`` (lab 5.2) and
+``ticket_decisions`` (lab 5.3, D-073), from ~10 min ago by timestamp (D-068), and the three
+topics of the code security incidents, ``cve_scans``, ``critical_cves`` (lab 6.1) and
+``patch_decisions`` (lab 6.4), from ~10 min ago by timestamp (D-070). ``answer_key`` is the
+one answer key for every use case (D-076; it replaced ``service_incidents``,
+``ticket_answer_key`` and ``cve_answer_key``), so one thread and one applier take the ground
+truth of all three, and the state sends each record on by its ``service_name``. Each use
+case's agent writes its own decisions table (D-073): ``remediation_decisions`` the section 4
+agents', ``ticket_decisions`` the ticket responder's, ``patch_decisions`` the security
+agent's, so each goes to its own applier and none of them has to tell its records apart.
+``progress`` is the running score the platform's INSERT keeps per use case (D-076), read whole:
+the latest record per key is the score, and the score table counts everything in the topics,
+not the last 10 minutes.
 
 Each topic gets one thread with a dedicated consumer group id (so partitions
 aren't shared across threads and nothing is ever committed; we always tail). The
@@ -21,8 +26,14 @@ minute, and the wall shouldn't wait for that (D-063).
 Avro deserialization is per-topic, driven off the Schema Registry's latest
 version for each subject. ``service_deployments`` also decodes its key and merges
 ``service_name`` into the record, because Flink keeps the primary key out of the
-value (D-027, D-048). Timestamps arrive as ``datetime``s; OpsWallState converts
-them. A missing topic is NOT fatal — it stays
+value (D-027, D-048). The three decision tables are upsert tables (D-076), keyed by their
+leading columns: their values hold every column, but ``uv run reset`` deletes a decision with
+a tombstone, a record with a key and no value. So their threads decode keys too, and hand a
+tombstone's key to the state's delete applier for that table, which forgets the decision; the
+replay's record for the same key then counts like a first one. ``progress`` is an upsert table
+keyed by ``service_name`` too, so its thread does the same: a tombstone zeroes that use case's
+row. Every other topic still skips a record with no value. Timestamps arrive as
+``datetime``s; OpsWallState converts them. A missing topic is NOT fatal — it stays
 silent until Flink registers it; the connection banner on the page surfaces the
 reason so an empty wall never leaves the attendee guessing.
 """
@@ -47,17 +58,16 @@ DEPLOYMENTS_TOPIC = "service_deployments"
 HEALTH_TOPIC = "service_health"
 ERROR_RATE_TOPIC = "service_error_rate"
 DECISIONS_TOPIC = "remediation_decisions"
-INCIDENTS_TOPIC = "service_incidents"
+ANSWER_KEY_TOPIC = "answer_key"  # the ground truth of every use case (D-076)
 METRICS_TOPIC = "service_metrics"
 TICKETS_TOPIC = "support_tickets"
 P1_TICKETS_TOPIC = "p1_tickets"
 TRIAGE_TOPIC = "ticket_triage"
 TICKET_DECISIONS_TOPIC = "ticket_decisions"
-ANSWER_KEY_TOPIC = "ticket_answer_key"
 CVE_SCANS_TOPIC = "cve_scans"
 CRITICAL_CVES_TOPIC = "critical_cves"
-CVE_ANSWER_KEY_TOPIC = "cve_answer_key"
 PATCH_DECISIONS_TOPIC = "patch_decisions"
+PROGRESS_TOPIC = "progress"  # the running score, one row per use case (D-076)
 
 STARTUP_BACKREAD_SECONDS = HISTORY_SECONDS  # read ~10 minutes of history on connect
 METRICS_BACKREAD_SECONDS = HISTORY_SECONDS + RETAIN_MARGIN_SECONDS  # ~11 minutes
@@ -151,6 +161,19 @@ def make_deserializer(sr: SchemaRegistryClient) -> AvroDeserializer:
     return AvroDeserializer(sr, schema_str=None, conf={"use.latest.version": True})
 
 
+def decode_key(key: bytes | None, topic: str, key_deserializer: AvroDeserializer) -> dict | None:
+    """A message's Avro key as a dict of the table's primary-key columns, or None without one. A
+    primitive string key is a ``service_name`` (``service_deployments``, D-048)."""
+    if key is None:
+        return None
+    key_record = key_deserializer(key, SerializationContext(topic, MessageField.KEY))
+    if isinstance(key_record, dict):
+        return key_record
+    if isinstance(key_record, str):  # a primitive string key schema
+        return {"service_name": key_record}
+    return None
+
+
 def decode_record(
     value: bytes,
     key: bytes | None,
@@ -158,20 +181,18 @@ def decode_record(
     value_deserializer: AvroDeserializer,
     key_deserializer: AvroDeserializer | None = None,
 ) -> dict | None:
-    """One Kafka message as the dict OpsWallState.apply_* expects.
+    """One Kafka message as the dict OpsWallState.apply_* expects. None for a message with no
+    value: a tombstone is a delete, which only ``decode_key`` can say anything about.
 
     With a `key_deserializer`, the key's fields are merged in: Flink keeps a table's
     primary key out of the value, so a `service_deployments` value has no `service_name`
-    (D-027, D-048). Fields already in the value win."""
+    (D-027, D-048). Fields already in the value win, so the decision tables, whose values keep
+    their key columns too ('value.fields-include' = 'all', D-076), read the same either way."""
     record = value_deserializer(value, SerializationContext(topic, MessageField.VALUE))
-    if record is None or key_deserializer is None or key is None:
+    if record is None or key_deserializer is None:
         return record
-    key_record = key_deserializer(key, SerializationContext(topic, MessageField.KEY))
-    if isinstance(key_record, dict):
-        return {**key_record, **record}
-    if isinstance(key_record, str):  # a primitive string key schema
-        return {"service_name": key_record, **record}
-    return record
+    key_record = decode_key(key, topic, key_deserializer)
+    return {**key_record, **record} if key_record else record
 
 
 def _tail(
@@ -184,8 +205,11 @@ def _tail(
     deserializer: AvroDeserializer,
     key_deserializer: AvroDeserializer | None = None,
     use_kafka_ts: bool = False,
+    delete: callable | None = None,
 ) -> None:
-    """One consumer thread: wait for topic, assign, poll, deserialize, apply, repeat."""
+    """One consumer thread: wait for topic, assign, poll, deserialize, apply, repeat. With
+    `delete` (an upsert table's, D-076, which needs `key_deserializer` too), a tombstone's
+    decoded key goes to it; without, a record with no value is skipped."""
     consumer = _build_consumer(card, topic)
     assigned = False
     try:
@@ -213,19 +237,27 @@ def _tail(
                 state.record_error(topic, err.name(), err.str() or str(err))
                 continue
             value = msg.value()
-            if value is None:
-                continue  # tombstones never happen on these topics, but belt-and-braces
+            if value is None and delete is None:
+                continue  # a tombstone on a topic nothing is deleted from: nothing to undo
             try:
                 # One bad record must not kill the tail: catch anything the
                 # deserializer raises and surface it in /healthz, continue polling.
-                record = decode_record(value, msg.key(), topic, deserializer, key_deserializer)
+                if value is None:  # a tombstone: only its key says which row it deletes
+                    record = decode_key(msg.key(), topic, key_deserializer)
+                else:
+                    record = decode_record(value, msg.key(), topic, deserializer, key_deserializer)
             except Exception as exc:
                 logger.warning("[%s] deserialize failed: %s", topic, exc)
                 state.record_error(topic, "DESERIALIZE_FAILED", str(exc))
                 continue
             if record is None:
                 continue
-            if use_kafka_ts:
+            if value is None:
+                # An upsert table deleted this key (D-076). On a decision table it is `uv run
+                # reset`'s: forget the decision, so the replay's record for the same key counts
+                # like a first one. On progress, Flink deleted a use case's row: zero its score.
+                delete(record)
+            elif use_kafka_ts:
                 _, ts_ms = msg.timestamp()
                 apply(record, kafka_ts=(ts_ms / 1000.0 if ts_ms else None))
             else:
@@ -237,60 +269,65 @@ def _tail(
 
 
 def start_threads(state: OpsWallState, card: dict[str, str], stop: threading.Event) -> list[threading.Thread]:
-    """Start fifteen daemon consumer threads and return them, each attached from its usual
+    """Start fourteen daemon consumer threads and return them, each attached from its usual
     starting point."""
     sr = _schema_registry(card)
 
-    # (topic, apply, assign, decode the key?, use the Kafka timestamp?). Only
-    # service_deployments needs its key: it is the only topic whose value lacks
-    # service_name. The keys of service_incidents and the ticket and finding topics are raw
-    # strings or none, not Avro. A decision's Kafka timestamp is when the agent answered; a
-    # p1_tickets record's is when the classifier's run starts, and a ticket_triage record's when
-    # it ends (D-068), as a ticket_decisions record's is when the responder's run ends (D-073:
-    # without it the responder's answer falls back to the ticket's creation, and its bar and the
-    # time to remediate break); a critical_cves record's is when the security agent's run
-    # starts, and a patch_decisions record's when it ends (D-070).
+    # (topic, apply, assign, decode the key?, use the Kafka timestamp?, delete applier). Five
+    # topics decode their Avro keys: service_deployments, because its value lacks service_name,
+    # and the three decision tables and progress, because they are upsert tables (D-076): a
+    # tombstone has only its key to say which decision `uv run reset` deleted, or which use
+    # case's score Flink deleted, and their delete appliers take it. progress is read from the
+    # earliest offset, as service_deployments is: its latest record per key is the score.
+    # The keys of answer_key and the other ticket and finding topics are raw strings or none, not
+    # Avro, and nothing deletes their records. A decision's Kafka timestamp is when the agent
+    # answered; a p1_tickets record's is when the classifier's run starts, and a ticket_triage
+    # record's when it ends (D-068), as a ticket_decisions record's is when the responder's run
+    # ends (D-073: without it the responder's answer falls back to the ticket's creation, and its
+    # bar and the time to remediate break); a critical_cves record's is when the security agent's
+    # run starts, and a patch_decisions record's when it ends (D-070).
     topics = [
         (DEPLOYMENTS_TOPIC, state.apply_deployment,
-         lambda c: _assign_from_earliest(c, DEPLOYMENTS_TOPIC), True, False),
+         lambda c: _assign_from_earliest(c, DEPLOYMENTS_TOPIC), True, False, None),
         (HEALTH_TOPIC, state.apply_health,
-         lambda c: _assign_from_timestamp(c, HEALTH_TOPIC, STARTUP_BACKREAD_SECONDS), False, False),
+         lambda c: _assign_from_timestamp(c, HEALTH_TOPIC, STARTUP_BACKREAD_SECONDS), False, False, None),
         (ERROR_RATE_TOPIC, state.apply_error_rate,
-         lambda c: _assign_from_timestamp(c, ERROR_RATE_TOPIC, STARTUP_BACKREAD_SECONDS), False, False),
+         lambda c: _assign_from_timestamp(c, ERROR_RATE_TOPIC, STARTUP_BACKREAD_SECONDS), False, False, None),
         (DECISIONS_TOPIC, state.apply_decision,
-         lambda c: _assign_from_timestamp(c, DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS), False, True),
-        (INCIDENTS_TOPIC, state.apply_incident,
-         lambda c: _assign_from_timestamp(c, INCIDENTS_TOPIC, STARTUP_BACKREAD_SECONDS), False, False),
-        (METRICS_TOPIC, state.apply_metric,
-         lambda c: _assign_from_timestamp(c, METRICS_TOPIC, METRICS_BACKREAD_SECONDS), False, False),
-        (TICKETS_TOPIC, state.apply_ticket,
-         lambda c: _assign_from_timestamp(c, TICKETS_TOPIC, STARTUP_BACKREAD_SECONDS), False, False),
-        (P1_TICKETS_TOPIC, state.apply_p1_ticket,
-         lambda c: _assign_from_timestamp(c, P1_TICKETS_TOPIC, STARTUP_BACKREAD_SECONDS), False, True),
-        (TRIAGE_TOPIC, state.apply_triage,
-         lambda c: _assign_from_timestamp(c, TRIAGE_TOPIC, STARTUP_BACKREAD_SECONDS), False, True),
-        (TICKET_DECISIONS_TOPIC, state.apply_ticket_decision,
-         lambda c: _assign_from_timestamp(c, TICKET_DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS), False, True),
+         lambda c: _assign_from_timestamp(c, DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS), True, True,
+         state.delete_decision),
         (ANSWER_KEY_TOPIC, state.apply_answer_key,
-         lambda c: _assign_from_timestamp(c, ANSWER_KEY_TOPIC, STARTUP_BACKREAD_SECONDS), False, False),
+         lambda c: _assign_from_timestamp(c, ANSWER_KEY_TOPIC, STARTUP_BACKREAD_SECONDS), False, False, None),
+        (METRICS_TOPIC, state.apply_metric,
+         lambda c: _assign_from_timestamp(c, METRICS_TOPIC, METRICS_BACKREAD_SECONDS), False, False, None),
+        (TICKETS_TOPIC, state.apply_ticket,
+         lambda c: _assign_from_timestamp(c, TICKETS_TOPIC, STARTUP_BACKREAD_SECONDS), False, False, None),
+        (P1_TICKETS_TOPIC, state.apply_p1_ticket,
+         lambda c: _assign_from_timestamp(c, P1_TICKETS_TOPIC, STARTUP_BACKREAD_SECONDS), False, True, None),
+        (TRIAGE_TOPIC, state.apply_triage,
+         lambda c: _assign_from_timestamp(c, TRIAGE_TOPIC, STARTUP_BACKREAD_SECONDS), False, True, None),
+        (TICKET_DECISIONS_TOPIC, state.apply_ticket_decision,
+         lambda c: _assign_from_timestamp(c, TICKET_DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS), True, True,
+         state.delete_ticket_decision),
         (CVE_SCANS_TOPIC, state.apply_finding,
-         lambda c: _assign_from_timestamp(c, CVE_SCANS_TOPIC, STARTUP_BACKREAD_SECONDS), False, False),
+         lambda c: _assign_from_timestamp(c, CVE_SCANS_TOPIC, STARTUP_BACKREAD_SECONDS), False, False, None),
         (CRITICAL_CVES_TOPIC, state.apply_critical_cve,
-         lambda c: _assign_from_timestamp(c, CRITICAL_CVES_TOPIC, STARTUP_BACKREAD_SECONDS), False, True),
-        (CVE_ANSWER_KEY_TOPIC, state.apply_cve_answer_key,
-         lambda c: _assign_from_timestamp(c, CVE_ANSWER_KEY_TOPIC, STARTUP_BACKREAD_SECONDS), False, False),
+         lambda c: _assign_from_timestamp(c, CRITICAL_CVES_TOPIC, STARTUP_BACKREAD_SECONDS), False, True, None),
         (PATCH_DECISIONS_TOPIC, state.apply_patch_decision,
-         lambda c: _assign_from_timestamp(c, PATCH_DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS), False, True),
+         lambda c: _assign_from_timestamp(c, PATCH_DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS), True, True,
+         state.delete_patch_decision),
+        (PROGRESS_TOPIC, state.apply_progress,
+         lambda c: _assign_from_earliest(c, PROGRESS_TOPIC), True, False, state.delete_progress),
     ]
     threads = []
-    for topic, apply, assign, uses_key, uses_ts in topics:
+    for topic, apply, assign, uses_key, uses_ts, delete in topics:
         deser = make_deserializer(sr)
         t = threading.Thread(
             target=_tail,
             kwargs=dict(state=state, card=card, topic=topic, apply=apply,
                          stop=stop, assign=assign, deserializer=deser,
                          key_deserializer=deser if uses_key else None,
-                         use_kafka_ts=uses_ts),
+                         use_kafka_ts=uses_ts, delete=delete),
             name=f"ops-wall-{topic}", daemon=True,
         )
         t.start()

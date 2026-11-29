@@ -147,7 +147,7 @@ def test_the_start_record_expects_an_error_rate_trigger():
         eng.tick(float(k), deployments)
         k += 1
     record = start_record(eng.active[GATEWAY], float(k - 1))
-    assert record["incident_type"] == BAD_DEPLOY_ERRORS
+    assert (record["service_name"], record["anomaly_type"]) == (GATEWAY, BAD_DEPLOY_ERRORS)
     assert (record["expected_trigger"], record["expected_action"]) == ("ERROR_RATE_HIGH", "ROLLBACK")
 
 

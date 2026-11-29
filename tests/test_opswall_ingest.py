@@ -13,15 +13,21 @@ Cloud in the Phase 4 live run (the payments bad deploy, 2026-11-12 09:45-09:47),
 the columns dropped since (D-043, D-044, D-058), with the two count columns renamed
 traffic_count and expected_traffic_count (D-058). The dump stored the decoder's datetimes
 as ISO text; `_as_decoded` turns them back. The real rows predate `detected_at` (D-054), so
-`_fixture` adds a synthetic one to each health row. The other three topics go through the
-real AvroSerializer/AvroDeserializer pair against the repo's schemas in an in-memory Schema
-Registry, keys included. The last section checks which topics the consumer tails, and from
-when, without a broker.
+`_fixture` adds a synthetic one to each health row. The other topics go through the real
+AvroSerializer/AvroDeserializer pair against the repo's schemas, or the ones Flink registers
+for the lab tables, in an in-memory Schema Registry, keys included. ``answer_key``, the one
+answer key for every use case (D-076), goes through ``schemas/answer_key.avsc`` with what
+ops-sim writes for an incident, a ticket and a finding. The three decision tables are upsert
+tables (D-076): their records carry an Avro key, and a tombstone (a key and no value) deletes a
+decision; those go through a consumer thread over a fake consumer, and so does ``progress``, the
+running score, an upsert table keyed by ``service_name``. The last section checks which topics
+the consumer tails, and from when, without a broker.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,12 +37,16 @@ from confluent_kafka.schema_registry import Schema, SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroSerializer
 from confluent_kafka.serialization import MessageField, SerializationContext
 
+from scripts.common import topics
 from scripts.opswall import consumer
 from scripts.opswall.consumer import (
+    ANSWER_KEY_TOPIC,
     DECISIONS_TOPIC,
     DEPLOYMENTS_TOPIC,
-    INCIDENTS_TOPIC,
     METRICS_TOPIC,
+    PATCH_DECISIONS_TOPIC,
+    PROGRESS_TOPIC,
+    TICKET_DECISIONS_TOPIC,
     decode_record,
     make_deserializer,
 )
@@ -149,7 +159,7 @@ def test_the_first_rollback_closes_the_real_detection():
     assert first["decisions"]["ROLLBACK"] + second["decisions"]["ROLLBACK"] == len(DECISIONS) == 5
 
 
-# --- service_deployments, service_incidents and service_metrics through the real Avro path
+# --- service_deployments, answer_key and service_metrics through the real Avro path
 
 
 @pytest.fixture
@@ -160,11 +170,16 @@ def registry() -> SchemaRegistryClient:
     for subject, avsc in (
         ("service_deployments-key", "service_deployments_key.avsc"),
         ("service_deployments-value", "service_deployments.avsc"),
-        ("service_incidents-value", "service_incidents.avsc"),
         ("service_metrics-value", "service_metrics.avsc"),
+        ("answer_key-value", "answer_key.avsc"),  # D-076
     ):
         sr.register_schema(subject, Schema((ROOT / "schemas" / avsc).read_text(), "AVRO"))
     return sr
+
+
+def _ddl_columns(path: str) -> list[str]:
+    """A table's column names, in the order its DDL declares them."""
+    return re.findall(r"^\s+`(\w+)`\s+[A-Z]", (ROOT / path).read_text(), re.MULTILINE)
 
 
 def _produce(sr, topic: str, field: MessageField, record: dict) -> bytes:
@@ -208,16 +223,20 @@ def test_a_live_incident_record_draws_its_ground_truth(registry):
     deser = make_deserializer(registry)
     st = OpsWallState()
     for rec in (start_record(inc, 1_800_000_000.0), end_record(inc, 1_800_000_040.0)):
-        value = _produce(registry, INCIDENTS_TOPIC, MessageField.VALUE, rec)
-        # service_incidents keys are raw strings, not Avro: the value carries service_name.
-        decoded = decode_record(value, b"payments", INCIDENTS_TOPIC, deser)
-        st.apply_incident(decoded)
+        value = _produce(registry, ANSWER_KEY_TOPIC, MessageField.VALUE, rec)
+        # answer_key's key is the raw trace_id string, not Avro: the value carries every column.
+        decoded = decode_record(value, b"INC0001", ANSWER_KEY_TOPIC, deser)
+        # The wall reads the columns sql/source_answer_key.sql declares, in its order.
+        assert list(decoded) == _ddl_columns("sql/source_answer_key.sql")
+        st.apply_answer_key(decoded)
     now = 1_800_000_060.0
     [truth] = _service(st, "payments", now)["groundTruth"]
     axis_left = now - CHART_SECONDS
     assert truth["start"] == pytest.approx(1_800_000_000.0 - axis_left)
     assert truth["end"] == pytest.approx(1_800_000_040.0 - axis_left)
     assert truth["open"] is False
+    # trace_id is the incident's id and anomaly_type its type
+    assert (truth["incidentId"], truth["type"], truth["metric"]) == ("INC0001", BAD_DEPLOY, "latency")
 
 
 def test_live_metrics_records_reach_the_charts_and_the_rail(registry):
@@ -248,7 +267,9 @@ def test_live_metrics_records_reach_the_charts_and_the_rail(registry):
 # The tables the labs write have no repo .avsc: their value schemas as Confluent Cloud
 # registers them from sql/sink_p1_tickets.sql, sink_ticket_triage.sql and
 # sink_ticket_decisions.sql (TIMESTAMP(3) as local-timestamp-millis, D-027; NOT NULL
-# columns bare, the rest nullable).
+# columns bare, the rest nullable). A primary-key column is NOT NULL even where the DDL doesn't
+# say so (D-076, issue 04), so ticket_decisions' event_time and ticket_id are bare; not seen live
+# yet, and the decoder reads with the writer's schema either way.
 _TS = {"type": "long", "logicalType": "local-timestamp-millis"}
 _TICKET_FIELDS = [
     {"name": "event_time", "type": ["null", _TS], "default": None},
@@ -272,8 +293,9 @@ TRIAGE_SCHEMA = _flink_schema([
 # The responder's own table since D-073 (it wrote remediation_decisions under D-068): the ticket
 # first, copied from ticket_triage, then the decision.
 TICKET_DECISIONS_SCHEMA = _flink_schema([
-    {"name": "event_time", "type": ["null", _TS], "default": None},
-    *({"name": n, "type": ["null", "string"], "default": None} for n in ("ticket_id", "source", "subject")),
+    {"name": "event_time", "type": _TS},
+    {"name": "ticket_id", "type": "string"},
+    *({"name": n, "type": ["null", "string"], "default": None} for n in ("source", "subject")),
     {"name": "action", "type": "string"},
     {"name": "reason", "type": ["null", "string"], "default": None},
     {"name": "raw_response", "type": ["null", "string"], "default": None},
@@ -283,9 +305,8 @@ TICKET_DECISIONS_SCHEMA = _flink_schema([
 def test_a_record_from_each_ticket_topic_reaches_checkouts_row(registry):
     from opsgen.simulation import Simulation
 
-    for subject, avsc in (("support_tickets-value", "support_tickets.avsc"),
-                          ("ticket_answer_key-value", "ticket_answer_key.avsc")):
-        registry.register_schema(subject, Schema((ROOT / "schemas" / avsc).read_text(), "AVRO"))
+    tickets_avsc = (ROOT / "schemas/support_tickets.avsc").read_text()
+    registry.register_schema("support_tickets-value", Schema(tickets_avsc, "AVRO"))
     registry.register_schema("p1_tickets-value", P1_TICKETS_SCHEMA)
     registry.register_schema("ticket_triage-value", TRIAGE_SCHEMA)
     registry.register_schema("ticket_decisions-value", TICKET_DECISIONS_SCHEMA)
@@ -294,7 +315,7 @@ def test_a_record_from_each_ticket_topic_reaches_checkouts_row(registry):
     start = 1_800_000_000.0
     sim = Simulation(1, start=start)
     new = next(n for k in range(3600) for n in sim.tick(start + k).tickets
-               if n.ticket["priority"] == "P1" and n.answer_key["true_severity"] == "HIGH")
+               if n.ticket["priority"] == "P1" and n.true_severity == "HIGH")
     created = new.ticket["event_time"] / 1000
 
     deser = make_deserializer(registry)
@@ -305,14 +326,14 @@ def test_a_record_from_each_ticket_topic_reaches_checkouts_row(registry):
 
     ticket = through("support_tickets", new.ticket)  # what ops-sim produces
     st.apply_ticket(ticket)
-    st.apply_answer_key(through("ticket_answer_key", new.answer_key))
+    st.apply_answer_key(through(ANSWER_KEY_TOPIC, new.answer_key))  # a truly HIGH ticket has one (D-076)
     # what labs 5.1-5.3 write, with each record's Kafka timestamp
     st.apply_p1_ticket(through("p1_tickets", ticket), kafka_ts=created + 1)
     st.apply_triage(through("ticket_triage", {**ticket, "severity": "HIGH", "reason": "Everyone is affected.",
                                               "raw_response": "Severity: HIGH"}), kafka_ts=created + 4)
     st.apply_ticket_decision(through("ticket_decisions", {
         **{k: ticket[k] for k in ("event_time", "ticket_id", "source", "subject")},
-        "action": new.answer_key["expected_action"], "reason": "It matches the cue.", "raw_response": "Action: ..."}),
+        "action": new.expected_action, "reason": "It matches the cue.", "raw_response": "Action: ..."}),
         kafka_ts=created + 9)
 
     row = _service(st, "checkout", created + 30)
@@ -330,7 +351,8 @@ def test_a_record_from_each_ticket_topic_reaches_checkouts_row(registry):
 
 # --- the code security incidents through the real Avro path (D-070) ------------------
 
-# As Confluent Cloud registers them from sql/sink_critical_cves.sql and sink_patch_decisions.sql.
+# As Confluent Cloud registers them from sql/sink_critical_cves.sql and sink_patch_decisions.sql,
+# patch_decisions' primary-key columns, event_time and finding_id, NOT NULL (D-076).
 _FINDING_FIELDS = [
     {"name": "event_time", "type": ["null", _TS], "default": None},
     *({"name": n, "type": ["null", "string"], "default": None}
@@ -340,8 +362,9 @@ _FINDING_FIELDS = [
 ]
 CRITICAL_CVES_SCHEMA = _flink_schema(_FINDING_FIELDS)
 PATCH_DECISIONS_SCHEMA = _flink_schema([
-    {"name": "event_time", "type": ["null", _TS], "default": None},
-    *({"name": n, "type": ["null", "string"], "default": None} for n in ("finding_id", "repository", "cve_id")),
+    {"name": "event_time", "type": _TS},
+    {"name": "finding_id", "type": "string"},
+    *({"name": n, "type": ["null", "string"], "default": None} for n in ("repository", "cve_id")),
     {"name": "cvss_score", "type": ["null", "double"], "default": None},
     {"name": "action", "type": "string"},
     {"name": "reason", "type": ["null", "string"], "default": None},
@@ -357,8 +380,7 @@ def test_a_record_from_each_finding_topic_reaches_the_security_row(registry):
     from opsgen.simulation import Simulation
     from scripts.patchagent.reply import commit_for, format_reply
 
-    for subject, avsc in (("cve_scans-value", "cve_scans.avsc"), ("cve_answer_key-value", "cve_answer_key.avsc")):
-        registry.register_schema(subject, Schema((ROOT / "schemas" / avsc).read_text(), "AVRO"))
+    registry.register_schema("cve_scans-value", Schema((ROOT / "schemas/cve_scans.avsc").read_text(), "AVRO"))
     registry.register_schema("critical_cves-value", CRITICAL_CVES_SCHEMA)
     registry.register_schema("patch_decisions-value", PATCH_DECISIONS_SCHEMA)
 
@@ -366,7 +388,7 @@ def test_a_record_from_each_finding_topic_reaches_the_security_row(registry):
     start = 1_800_000_000.0
     sim = Simulation(1, start=start)
     new = next(n for k in range(3600) for n in sim.tick(start + k).findings
-               if n.answer_key["expected_action"] == "PATCH")
+               if n.expected_action == "PATCH")
     reported = new.scan["event_time"] / 1000
 
     deser = make_deserializer(registry)
@@ -378,7 +400,7 @@ def test_a_record_from_each_finding_topic_reaches_the_security_row(registry):
     scan = through("cve_scans", new.scan)  # what ops-sim produces
     assert isinstance(scan["event_time"], datetime) and scan["cvss_score"] >= 9.0
     st.apply_finding(scan)
-    st.apply_cve_answer_key(through("cve_answer_key", new.answer_key))
+    st.apply_answer_key(through(ANSWER_KEY_TOPIC, new.answer_key))  # a critical finding has one (D-076)
     # what labs 6.1 and 6.4 write, with each record's Kafka timestamp
     st.apply_critical_cve(through("critical_cves", scan), kafka_ts=reported + 1)
     f = new.scan
@@ -411,25 +433,29 @@ def test_a_record_from_each_finding_topic_reaches_the_security_row(registry):
 
 def test_the_consumer_tails_its_topics_from_where_the_chart_starts(monkeypatch):
     """start_threads is what a new wall calls."""
-    tails, seeks = [], []
+    tails, seeks, earliest = [], [], []
     monkeypatch.setattr(consumer, "_schema_registry", lambda card: object())
     monkeypatch.setattr(consumer, "make_deserializer", lambda sr: object())
     monkeypatch.setattr(consumer, "_tail", lambda **kw: tails.append(kw))
     monkeypatch.setattr(consumer, "_assign_from_timestamp",
                         lambda c, topic, since: seeks.append((topic, since)) or True)
+    monkeypatch.setattr(consumer, "_assign_from_earliest", lambda c, topic: earliest.append(topic) or True)
     st = OpsWallState()
     for t in consumer.start_threads(st, card={}, stop=threading.Event()):
         t.join()
 
     by_topic = {kw["topic"]: kw for kw in tails}
     assert set(by_topic) == {"service_deployments", "service_health", "service_error_rate",
-                             "remediation_decisions", "service_incidents", "service_metrics",
+                             "remediation_decisions", "service_metrics",
+                             # the one answer key for every use case (D-076)
+                             "answer_key",
                              # checkout's tickets (D-068), the responder's decisions their own (D-073)
                              "support_tickets", "p1_tickets", "ticket_triage", "ticket_decisions",
-                             "ticket_answer_key",
                              # the code security incidents (D-070)
-                             "cve_scans", "critical_cves", "cve_answer_key", "patch_decisions"}
-    assert len(tails) == 15
+                             "cve_scans", "critical_cves", "patch_decisions",
+                             # the running score, under the rows (D-076)
+                             "progress"}
+    assert len(tails) == 14
     metrics = by_topic[METRICS_TOPIC]
     assert metrics["apply"] == st.apply_metric
     assert metrics["key_deserializer"] is None and metrics["use_kafka_ts"] is False
@@ -441,28 +467,50 @@ def test_the_consumer_tails_its_topics_from_where_the_chart_starts(monkeypatch):
     assert errors["key_deserializer"] is None and errors["use_kafka_ts"] is False
     assert errors["assign"](object()) is True
     assert seeks[-1] == ("service_error_rate", 600)
+    # The answer key, from the same 10 minutes back, its key a raw string and its records' own
+    # times what counts: one thread and one applier for every use case's ground truth (D-076).
+    truth = by_topic[ANSWER_KEY_TOPIC]
+    assert (truth["apply"], truth["key_deserializer"], truth["use_kafka_ts"]) == (st.apply_answer_key, None, False)
+    assert truth["assign"](object()) is True
+    assert seeks[-1] == (ANSWER_KEY_TOPIC, 600)
     # The ticket topics, from the same 10 minutes back. The three the labs write are read with
     # their Kafka timestamps, as decisions are: they are when the classifier started, and when
     # each agent answered (D-068, D-073).
     for topic, apply, uses_ts in (("support_tickets", st.apply_ticket, False),
                                   ("p1_tickets", st.apply_p1_ticket, True),
                                   ("ticket_triage", st.apply_triage, True),
-                                  ("ticket_decisions", st.apply_ticket_decision, True),
-                                  ("ticket_answer_key", st.apply_answer_key, False)):
+                                  ("ticket_decisions", st.apply_ticket_decision, True)):
         tail = by_topic[topic]
-        assert (tail["apply"], tail["key_deserializer"], tail["use_kafka_ts"]) == (apply, None, uses_ts), topic
+        assert (tail["apply"], tail["use_kafka_ts"]) == (apply, uses_ts), topic
         assert tail["assign"](object()) is True
         assert seeks[-1] == (topic, 600)
     # The finding topics, from the same 10 minutes back. The two the labs write are read with
     # their Kafka timestamps: when the security agent's run starts, and when it answered (D-070).
     for topic, apply, uses_ts in (("cve_scans", st.apply_finding, False),
                                   ("critical_cves", st.apply_critical_cve, True),
-                                  ("cve_answer_key", st.apply_cve_answer_key, False),
                                   ("patch_decisions", st.apply_patch_decision, True)):
         tail = by_topic[topic]
-        assert (tail["apply"], tail["key_deserializer"], tail["use_kafka_ts"]) == (apply, None, uses_ts), topic
+        assert (tail["apply"], tail["use_kafka_ts"]) == (apply, uses_ts), topic
         assert tail["assign"](object()) is True
         assert seeks[-1] == (topic, 600)
+    # The three decision tables are upsert tables (D-076): they decode their Avro keys, and a
+    # tombstone's key goes to their delete applier. service_deployments decodes its key for its
+    # service_name, and nothing is deleted from it or any other topic.
+    deletes = {DECISIONS_TOPIC: st.delete_decision, TICKET_DECISIONS_TOPIC: st.delete_ticket_decision,
+               PATCH_DECISIONS_TOPIC: st.delete_patch_decision, PROGRESS_TOPIC: st.delete_progress}
+    # progress, the running score (D-076), is an upsert table too, and read whole: from the
+    # earliest offset, as service_deployments is, its latest record per key the score, with no
+    # Kafka timestamp. Its name is the one reset and provision use.
+    progress = by_topic[PROGRESS_TOPIC]
+    assert (progress["apply"], progress["use_kafka_ts"]) == (st.apply_progress, False)
+    assert progress["assign"](object()) is True
+    assert earliest == [PROGRESS_TOPIC]
+    assert PROGRESS_TOPIC == topics.PROGRESS_TOPIC
+    for topic, tail in by_topic.items():
+        keyed = topic in deletes or topic == DEPLOYMENTS_TOPIC
+        assert (tail["key_deserializer"] is tail["deserializer"]) is keyed, topic
+        assert (tail["key_deserializer"] is None) is not keyed, topic
+        assert tail["delete"] == deletes.get(topic), topic
 
 
 def test_the_consumer_reads_uncommitted_records(monkeypatch):
@@ -517,3 +565,204 @@ def test_detected_at_is_read_as_an_instant_through_the_avro_path():
     [block] = _service(st, "payments", now)["blocks"]
     assert block["start"] == pytest.approx(detected - (now - CHART_SECONDS))
     assert block["open"] is True
+
+
+# --- the decision tables are upsert tables: keys and tombstones (D-076) ----------------------
+
+# remediation_decisions' value as Confluent Cloud registers it from sql/sink_remediation_decisions.sql
+# (every column, 'value.fields-include' = 'all'), and the three key schemas: the primary key's
+# columns, in order, NOT NULL.
+DECISIONS_SCHEMA = _flink_schema([
+    {"name": "window_end", "type": _TS},
+    *({"name": n, "type": "string"} for n in ("service_name", "agent_name", "trigger", "action")),
+    *({"name": n, "type": ["null", "string"], "default": None} for n in ("target", "reason", "raw_response")),
+])
+DECISION_KEYS = {
+    DECISIONS_TOPIC: ("window_end", "service_name"),
+    TICKET_DECISIONS_TOPIC: ("event_time", "ticket_id"),
+    PATCH_DECISIONS_TOPIC: ("event_time", "finding_id"),
+}
+
+
+@pytest.fixture
+def keyed_registry(registry) -> SchemaRegistryClient:
+    for topic, value in ((DECISIONS_TOPIC, DECISIONS_SCHEMA), (TICKET_DECISIONS_TOPIC, TICKET_DECISIONS_SCHEMA),
+                         (PATCH_DECISIONS_TOPIC, PATCH_DECISIONS_SCHEMA)):  # fmt: skip
+        time_column, id_column = DECISION_KEYS[topic]
+        key = _flink_schema([{"name": time_column, "type": _TS}, {"name": id_column, "type": "string"}])
+        registry.register_schema(f"{topic}-key", key)
+        registry.register_schema(f"{topic}-value", value)
+    return registry
+
+
+class _Msg:
+    """A Kafka message as the consumer polls it: key and value bytes (None for a tombstone's value)
+    and its Kafka timestamp in ms."""
+
+    def __init__(self, key: bytes | None, value: bytes | None, ts_ms: int):
+        self._key, self._value, self._ts = key, value, ts_ms
+
+    def error(self):
+        return None
+
+    def key(self):
+        return self._key
+
+    def value(self):
+        return self._value
+
+    def timestamp(self):
+        return (1, self._ts)
+
+
+def _run_tail(monkeypatch, topic: str, messages: list[_Msg], st: OpsWallState, deser, **kw) -> None:
+    """One consumer thread over a fake consumer: it polls `messages` in order, then stops."""
+    stop = threading.Event()
+
+    class FakeConsumer:
+        def poll(self, timeout):
+            if not messages:
+                stop.set()
+                return None
+            return messages.pop(0)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(consumer, "_build_consumer", lambda card, t: FakeConsumer())
+    consumer._tail(state=st, card={}, topic=topic, stop=stop, assign=lambda c: True, deserializer=deser, **kw)
+
+
+def _decision_messages(sr, topic: str, value: dict, replay: dict, at: float) -> list[_Msg]:
+    """A decision written at `at`, `uv run reset`'s tombstone for its key 20 s later, and the
+    replay's decision for the same key 40 s after the first."""
+    key = {column: value[column] for column in DECISION_KEYS[topic]}
+    key_bytes = _produce(sr, topic, MessageField.KEY, key)
+    return [
+        _Msg(key_bytes, _produce(sr, topic, MessageField.VALUE, value), int(at * 1000)),
+        _Msg(key_bytes, None, int((at + 20) * 1000)),
+        _Msg(key_bytes, _produce(sr, topic, MessageField.VALUE, replay), int((at + 40) * 1000)),
+    ]
+
+
+AT = 1_800_000_000.0  # when the decision is written
+DECISION_VALUES = {
+    DECISIONS_TOPIC: {"window_end": _naive(AT - 8), "service_name": "payments", "agent_name": "health_agent",
+                      "trigger": "LATENCY_HIGH", "action": "ROLLBACK", "target": "2.9.4", "reason": "r",
+                      "raw_response": "Action: ROLLBACK"},
+    TICKET_DECISIONS_TOPIC: {"event_time": _naive(AT - 10), "ticket_id": "ZD-48215", "source": "ZENDESK",
+                             "subject": "s", "action": "SCALE_OUT", "reason": "r", "raw_response": ""},
+    PATCH_DECISIONS_TOPIC: {"event_time": _naive(AT - 12), "finding_id": "SCAN-000180", "repository": "checkout",
+                            "cve_id": "CVE-2026-41234", "cvss_score": 9.8, "action": "DISMISS", "reason": "r",
+                            "patch_status": "N/A", "commit_sha": None, "patch_started_at": None,
+                            "patch_finished_at": None, "raw_response": ""},
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("topic", list(DECISION_VALUES))
+def test_a_keyed_decision_decodes_and_its_tombstone_reaches_the_delete_applier(monkeypatch, keyed_registry, topic):
+    """Each decision table's thread: the record comes through with its key merged in (the value's
+    columns win, and are the same), the tombstone's key comes to the delete applier decoded, and
+    the replay is applied after it, each with its Kafka timestamp."""
+    value = DECISION_VALUES[topic]
+    replay = {**value, "reason": "the replay"}
+    deser = make_deserializer(keyed_registry)
+    calls = []
+    _run_tail(monkeypatch, topic, _decision_messages(keyed_registry, topic, value, replay, AT), OpsWallState(),
+              deser, key_deserializer=deser, use_kafka_ts=True,
+              apply=lambda record, kafka_ts: calls.append(("apply", record, kafka_ts)),
+              delete=lambda key: calls.append(("delete", key)))  # fmt: skip
+    key = {column: value[column] for column in DECISION_KEYS[topic]}
+    assert calls == [("apply", value, pytest.approx(AT)), ("delete", key), ("apply", replay, pytest.approx(AT + 40))]
+    assert isinstance(calls[1][1][DECISION_KEYS[topic][0]], datetime), "the key's time decodes as the value's"
+
+
+def test_a_reset_tombstone_reopens_the_block_and_the_replay_closes_it_afresh(monkeypatch, keyed_registry):
+    """remediation_decisions through the thread into the state: the health agent's ROLLBACK closes
+    payments' latency block; the reset's tombstone opens it again; the replay closes it at its own
+    write time, not the deleted decision's."""
+    window_end = 1_800_000_000.0
+    st = OpsWallState()
+    detected = datetime.fromtimestamp(window_end + 1, tz=timezone.utc)
+    st.apply_health({"service_name": "payments", "window_end": _naive(window_end), "latency_status": "HIGH",
+                     "traffic_status": "NORMAL", "detected_at": detected})
+    value = {"window_end": _naive(window_end), "service_name": "payments", "agent_name": "health_agent",
+             "trigger": "LATENCY_HIGH", "action": "ROLLBACK", "target": "2.9.4", "reason": "r", "raw_response": ""}
+    messages = _decision_messages(keyed_registry, DECISIONS_TOPIC, value, value, window_end + 9)
+    deser = make_deserializer(keyed_registry)
+
+    def block(now):
+        [b] = _service(st, "payments", now)["blocks"]
+        return b["open"], b["end"] - (CHART_SECONDS - (now - window_end))  # its end, from window_end
+
+    def tail(n):
+        _run_tail(monkeypatch, DECISIONS_TOPIC, messages[:n], st, deser, key_deserializer=deser,
+                  use_kafka_ts=True, apply=st.apply_decision, delete=st.delete_decision)  # fmt: skip
+        del messages[:n]
+
+    tail(1)
+    assert block(window_end + 25) == (False, pytest.approx(9.0))
+    tail(1)  # the tombstone
+    assert block(window_end + 25)[0] is True
+    tail(1)  # the replay
+    assert block(window_end + 60) == (False, pytest.approx(49.0))
+
+
+def test_a_tombstone_on_a_topic_nothing_is_deleted_from_is_skipped(monkeypatch, registry):
+    calls = []
+    deser = make_deserializer(registry)
+    _run_tail(monkeypatch, ANSWER_KEY_TOPIC, [_Msg(b"INC0001", None, 1)], OpsWallState(), deser,
+              apply=lambda record: calls.append(record))  # fmt: skip
+    assert calls == []
+
+
+# --- progress, the running score (D-076) ------------------------------------------------------
+
+# progress's value as Confluent Cloud would register it from sql/sink_progress.sql (every column,
+# 'value.fields-include' = 'all'; NOT NULL columns bare). Not seen live yet: no ops-sim writes it,
+# so there is no repo .avsc, and the test below holds it to the DDL.
+PROGRESS_SCHEMA = _flink_schema([
+    {"name": "service_name", "type": "string"},
+    *({"name": n, "type": "int"} for n in ("anomalies", "correct", "wrong_action", "false_alarms")),
+])
+# Its key, the primary key: an Avro record of service_name, as service_deployments' is
+# (schemas/service_deployments_key.avsc), or a primitive string, which decode_key also reads.
+PROGRESS_KEYS = {"record": _flink_schema([{"name": "service_name", "type": "string"}]),
+                 "string": Schema(json.dumps("string"), "AVRO")}
+AVRO_TYPES = {"STRING": "string", "INT": "int"}
+
+
+def test_the_progress_schema_is_sql_sink_progress_sqls_columns():
+    ddl = re.findall(r"^\s+`(\w+)`\s+(\w+)( NOT NULL)?", (ROOT / "sql/sink_progress.sql").read_text(), re.MULTILINE)
+    expected = [(name, AVRO_TYPES[sql_type] if not_null else ["null", AVRO_TYPES[sql_type]])
+                for name, sql_type, not_null in ddl]
+    fields = json.loads(PROGRESS_SCHEMA.schema_str)["fields"]
+    assert [(f["name"], f["type"]) for f in fields] == expected
+
+
+@pytest.mark.parametrize("key_kind", list(PROGRESS_KEYS))
+def test_a_progress_record_and_its_tombstone_reach_the_score_through_the_thread(monkeypatch, registry, key_kind):
+    """The progress thread: each record's counts replace its use case's, the latest winning, and a
+    tombstone, a key and no value, zeroes that use case."""
+    registry.register_schema(f"{PROGRESS_TOPIC}-key", PROGRESS_KEYS[key_kind])
+    registry.register_schema(f"{PROGRESS_TOPIC}-value", PROGRESS_SCHEMA)
+
+    def key(service):
+        return _produce(registry, PROGRESS_TOPIC, MessageField.KEY,
+                        {"service_name": service} if key_kind == "record" else service)
+
+    def row(service, *counts):
+        value = dict(zip(_ddl_columns("sql/sink_progress.sql"), (service, *counts), strict=True))
+        return _Msg(key(service), _produce(registry, PROGRESS_TOPIC, MessageField.VALUE, value), 1)
+
+    st = OpsWallState()
+    deser = make_deserializer(registry)
+    messages = [row("web-gateway", 3, 2, 1, 0), row("payments", 2, 2, 0, 1), row("code-security", 1, 1, 0, 0),
+                row("web-gateway", 4, 3, 1, 0), _Msg(key("payments"), None, 2)]
+    _run_tail(monkeypatch, PROGRESS_TOPIC, messages, st, deser, key_deserializer=deser,
+              apply=st.apply_progress, delete=st.delete_progress)  # fmt: skip
+    score = st.snapshot(now=NOW)["score"]
+    assert [(r["name"], r["anomalies"], r["correct"], r["wrongAction"], r["falseAlarms"]) for r in score["rows"]] == [
+        ("web-gateway", 4, 3, 1, 0), ("payments", 0, 0, 0, 0), ("checkout", 0, 0, 0, 0),
+        ("Code security incidents", 1, 1, 0, 0)]
+    assert score["total"] == {"anomalies": 5, "correct": 4, "wrongAction": 1, "falseAlarms": 0}

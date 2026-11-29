@@ -861,7 +861,7 @@ the page used to count.
 **Amended by D-066.** The mirror is gone: one chart per metric, the incident a translucent box
 behind the raw line, the detection and the answer marks under the plot.
 
-### D-037 · DECISION · New `service_incidents` topic, two records per incident
+### D-037 · DECISION · New `service_incidents` topic, two records per incident (superseded by D-076)
 **What.** Simulator ground truth is published to a Kafka topic (`service_incidents`),
 not just the `incidents.jsonl` file. One record at `degradation_start` (`ended_at` null)
 and one at `degradation_end` (both timestamps set), tied by `incident_id`. Append-only,
@@ -881,6 +881,11 @@ service_incidents.avsc`, `platform-team/modules/developer/statements.tf` (third
 CREATE TABLE heredoc, model statement's `depends_on` moves to it so the chain stays
 linear). Generator emits via `opsgen/kafka_io.py::emit_incident`. `reset.py` purges it on
 every reset. **Pending: `terraform apply` on your environment to register the subject.**
+
+**Superseded by D-076.** One topic, `answer_key`, holds the ground truth of every use case and
+replaced `service_incidents`. An incident still gets two records tied by its id, now
+`trace_id`, with its type in `anomaly_type` and a fixed `deadline`. `uv run reset` leaves it
+alone, and only `uv run reset-all` empties it (D-071).
 
 ### D-038 · DECISION · `evaluate` keeps reading `incidents.jsonl` (superseded by D-046)
 **What.** The decision scorer in `scripts/evaluate.py` stays on the file, not the topic.
@@ -1071,7 +1076,7 @@ versions; `IncidentResult.version_mismatches` and its report column are gone.
 `instance_id`). Version attribution is now checked per window only
 (`sql/checks/service_health_deploy_windows.sql`).
 
-### D-046 · DECISION · `service_incidents` is the only answer key; `incidents.jsonl` removed
+### D-046 · DECISION · `service_incidents` is the only answer key; `incidents.jsonl` removed (partly superseded by D-076)
 **What.** The generator wrote the ground truth twice: the `service_incidents` topic
 (ops wall) and `runs/pre-provisioned/incidents.jsonl` (`evaluate`, and the generator's
 own incident numbering across restarts). D-038 kept the file only because `evaluate`
@@ -1088,7 +1093,9 @@ two side jobs a new home.
 - **Offline**: `--dump-incidents FILE` saves the records read, and `--incidents FILE`
   scores against such a dump, like `--dump`/`--rows` and
   `--dump-decisions`/`--decision-rows`. `--rows` without `--incidents` exits with a
-  message: offline there is no other ground truth.
+  message: offline there is no other ground truth. **Superseded by D-076:** the dump is of
+  `answer_key`, with `--dump-answer-key` and `--answer-key-rows`, which `--rows` and
+  `--ticket-rows` both need offline.
 - **Incident numbering** moves into the generator state file, which `ops-sim` already
   saves every 5 s and `reset` already deletes: `{"services": {...}, "incident_counter": n}`.
   Ids must not repeat because the ops wall pairs start and end records by `incident_id`.
@@ -1108,6 +1115,10 @@ D-038.
 with its true severity and expected action, read only by the wall and `evaluate`.
 `service_incidents` stays the only answer key for metric incidents. The generator state file
 also keeps the two ticket-id counters.
+
+**Superseded in part by D-076.** One answer key again, but for every use case: `answer_key`
+replaced `service_incidents`, `ticket_answer_key` and `cve_answer_key`, and `evaluate` reads it
+once for both halves. The incident numbering in the generator state file stays.
 
 ### D-047 · DECISION · The ops-wall mock follows the simplified rules
 **What.** `uv run ops-wall --mock` scripted 8 scenes in a 12-minute loop, with 60 s
@@ -2027,6 +2038,11 @@ after the fact and its 100 s tail covers the lag (D-021).
 **Impact.** `scripts/opswall/consumer.py` (`_build_consumer`). Tests:
 `tests/test_opswall_ingest.py` (the consumer reads uncommitted records).
 
+**Amended by D-076.** The wall keeps a decision per window and service, the key of
+`remediation_decisions` now that it is an upsert table, no longer per window and agent. A
+tombstone from `uv run reset` makes it forget that decision, so the replayed one is taken like
+a first.
+
 ### D-064 · DECISION · Shorter source watermarks: a window closes on the tick at its end
 **What.** Every incident was detected 15 s after it started. Incidents start on a window
 boundary and are flagged in their first window (D-059), so 10 s of that is the window. The
@@ -2605,7 +2621,7 @@ pipeline. The shared scheduler serves payments alone (about 19 incidents an hour
 examples are an `INVESTIGATE_UPSTREAM` and an `OBSERVE` on payments. The release agent's
 latency ROLLBACK example is on payments too.
 
-### D-068 · DECISION · checkout becomes a ticket pipeline; payments alone keeps ARIMA (partly superseded by D-072 and D-073)
+### D-068 · DECISION · checkout becomes a ticket pipeline; payments alone keeps ARIMA (partly superseded by D-072, D-073 and D-076)
 **What.** checkout and payments were detected the same way: the simulator produced per-second
 metrics, labs 2.3–2.5 windowed them, and `ML_DETECT_ANOMALIES` (ARIMA) flagged latency and
 traffic spikes and lows for the release and capacity agents. Two services told one story. The
@@ -2619,7 +2635,8 @@ Flink, and handled by a chain of agents.
   `service_incidents`); (b) a stream of their own.
 - What the Flink filter routes on: (a) the real severity; (b) the priority the reporter set,
   with an agent recovering the real severity.
-- The tickets' answer key: (a) columns of the ticket; (b) a topic of its own.
+- The tickets' answer key: (a) columns of the ticket; (b) a topic of its own. **Superseded in
+  part by D-076:** a topic of its own still, but one for every use case, `answer_key`.
 - Where the second agent writes: (a) a new table; (b) `remediation_decisions`, with a
   `ticket_id`. **Superseded in part by D-073:** (a) after all, `ticket_decisions`.
 - The wall: (a) add checkout's row to today's cards; (b) take the frame of the target design
@@ -2670,7 +2687,9 @@ the **verdict** is the classifier's (`INVALID` when its answer can't be parsed).
   `ticket_id` as its last column, so the table is dropped and recreated. Terraform creates
   all four new tables, sources first, then the outputs in lab order: 17 resources per
   person. `flink_max_cfu` stays 10. **Superseded in part by D-073:** the column is gone
-  again, and the ticket decisions are in their own `ticket_decisions`.
+  again, and the ticket decisions are in their own `ticket_decisions`. **Superseded in part
+  by D-076:** `ticket_answer_key` is gone. A truly HIGH ticket has a record in `answer_key`,
+  with its expected action, and a LOW one has none.
 - **Section 5, "A second architecture: support tickets".** 5.1 routes the P1s into
   `p1_tickets`. 5.2 is the `ticket_classifier` agent and its INSERT into `ticket_triage`
   (latest offset; `Severity:` and `Reason:`). 5.3 is the `ticket_responder` agent and its
@@ -2718,7 +2737,8 @@ the **verdict** is the classifier's (`INVALID` when its answer can't be parsed).
 - **The answer key is its own topic** so that nothing an agent reads carries the answer:
   `p1_tickets` and `ticket_triage` copy the ticket's columns, and they are the agents' input.
   Only the wall and `evaluate` read it, as with `service_incidents` for metric incidents
-  (D-046).
+  (D-046). **Superseded in part by D-076:** still true of `answer_key`, the one answer key,
+  which the progress statement reads too.
 - **The responder writes to `remediation_decisions`**, so there is one decisions table for
   ops-sim, the wall and `evaluate`. **Superseded in part by D-073:** it didn't hold. Each use
   case has its own decisions table, and the responder writes `ticket_decisions`.
@@ -3346,6 +3366,11 @@ security row's timeline, one SVG renderer for both rows: the lane names and thei
 gutter, a diamond and a two-line pill per P1 ticket, a tick per P2 or P3, both lanes accent, one
 arrow down for the handoff, and no labels in the bars or words above the chart.
 
+**Partly superseded by D-076.** `ticket_answer_key` is gone: `answer_key` holds a record for
+each truly HIGH ticket, always a P1, with its expected action, and a ticket with no record is
+LOW. The wall reads that one topic, and `evaluate` scores every P1 ticket in range, LOW without
+a record. `ticket_decisions` is an upsert table keyed by `(event_time, ticket_id)`.
+
 ### D-069 · DECISION · A demo environment: the platform team's Terraform starts the labs' statements behind `deploy_labs`
 **What.** Showing the finished pipeline meant starting the labs' twelve statements by hand,
 as in the live checks (`.scratch/checkout-tickets/issues/12-live-check.md`, "Start the
@@ -3403,6 +3428,11 @@ the one place a copy differs from its file; a plan with `deploy_labs` and no URL
 stack has 39 resources, and starting over replaces seven statements: the five agents, the
 connection and the tool.
 
+**Amended by D-076.** Terraform runs one INSERT in every environment, `deploy_labs` or not: the
+platform's progress INSERT, which keeps the running score in `progress`. Starting over still
+replaces the same seven statements; the progress INSERT, which `reset-all` deletes, comes back
+with the apply like the labs' INSERTs, so the plan adds 17 (not checked live).
+
 ### D-070 · DECISION · Code security incidents: a Streaming Agent that calls an external agent over A2A
 **What.** The workshop shows Streaming Agents that only reason over their input. It should
 also show one that calls an agent running somewhere else and waits for its answer: the
@@ -3436,7 +3466,10 @@ branches that mattered:
   answers `PATCH` or `DISMISS`. On `PATCH` it calls `patch_agent_tool` (lab 6.2) with one
   fixed line, `PATCH <repository> <cve_id> <package> <installed_version> -> <fixed_version>`,
   waits, and copies the reply into a `Patch:` line. Lab 6.4 writes `patch_decisions`, with
-  the commit and the patch's start and finish parsed out of that line.
+  the commit and the patch's start and finish parsed out of that line. **Superseded in part by
+  D-076:** `cve_answer_key` is gone; each critical finding has a record in `answer_key`, with
+  `service_name` `code-security`, and `patch_decisions` is an upsert table keyed by
+  `(event_time, finding_id)`.
 - **`patch_agent`** is started with `uv run patch-agent --public-url <tunnel URL>`: a
   LangGraph graph with no model, served over A2A by `a2a-sdk` (the latest release), in the
   main dependencies. It waits 4–10 s, then answers "Patched … in commit <7 hex digits of the
@@ -3464,7 +3497,8 @@ branches that mattered:
   scores against `cve_answer_key`, in spec decision 26's words: critical findings, right
   decisions, missed ones (wrong, `INVALID`, the unreachable ones among them, or none within 60 s
   of lab 6.1's record, so a right one that comes later too), and the median times to decide and
-  to patch.
+  to patch. **Superseded in part by D-076:** it scores against the code-security records of
+  `answer_key`.
 - **Terraform** creates the four tables and turns RTCE on for `patch_decisions`
   (`confluent_rtce_topic`). `remediation_decisions` stays a Console step for attendees, as in
   the reference workshop. Section 6 joins `deploy_labs`, with a `patch_agent_url` variable.
@@ -4085,6 +4119,14 @@ Since D-074 this timeline's renderer is shared with checkout's row: `drawSecurit
 helpers became `drawTimeline`, which each row configures, and the `sc-` classes of the timeline
 became `tl-`, with the security row drawn as before.
 
+**Superseded in part by D-076.** `cve_answer_key` is gone: `answer_key` holds a record for each
+critical finding, PATCH and DISMISS alike, with its expected action and `service_name`
+`code-security`, and a finding with no record is not critical. The wall's `apply_cve_answer_key`
+became part of `apply_answer_key`, which dispatches on `service_name`. `patch_decisions` is an
+upsert table keyed by `(event_time, finding_id)`: a second run of 6.4 overwrites its decisions,
+and `uv run reset` deletes them with a tombstone per key instead of emptying the topic.
+`evaluate` still has no CVE half, but the progress statement scores the findings.
+
 ### D-071 · DECISION · `uv run reset` empties the output topics for another try; every INSERT reads from the earliest offset
 **What.** Participants should be able to reset again and again while they improve their
 algorithms: the output topics emptied, the topics ops-sim writes left alone, and every
@@ -4121,7 +4163,8 @@ branches that mattered:
   2. prints each target statement's SQL, then deletes it;
   3. waits up to 60 s for them to go;
   4. drops the five agents, then the tool, then the connection;
-  5. empties the seven output topics;
+  5. empties the seven output topics (**superseded in part by D-076:** it writes a tombstone
+     for every key of the three decision topics instead, and empties the others);
   6. ends with the rebuild steps (CREATE before INSERT, `uv run patch-agent` and its tunnel
      before 6.2) and a warning about the catch-up.
 
@@ -4178,6 +4221,14 @@ statement it can no longer find from the state, instead of failing.
 
 **Amended by D-073.** Eight output topics, `ticket_decisions` among them, and the
 `remediation_decisions` DDL names two agents in its column comments.
+
+**Superseded in part by D-076.** `uv run reset` no longer empties the three decision topics,
+`remediation_decisions`, `ticket_decisions` and `patch_decisions`: they are upsert tables, and it
+writes a tombstone for every key, which Flink reads as a DELETE, so the progress statement takes
+those decisions back out of the score. It empties the other five output topics as before, and
+never touches the progress INSERT or `progress`. The ops-sim topics it never touches are five:
+`answer_key` replaced `service_incidents`, `ticket_answer_key` and `cve_answer_key`. A rebuilt
+agent INSERT now overwrites its decisions.
 
 ### D-072 · DECISION · One agent per use case: the release agent for web-gateway, a health agent for payments
 **What.** Section 4 has two use cases, each with its own detector and table: web-gateway's
@@ -4369,6 +4420,12 @@ agents).
 **Amended by D-073.** The 4.3 INSERTs write no `ticket_id`, `remediation_decisions`'
 `agent_name` is `release_agent` or `health_agent`, and `remediation_routing.sql` checks two
 problems: the ticket routing went with the ticket rows.
+
+**Amended by D-076.** `remediation_decisions` is an upsert table keyed by `(window_end,
+service_name)`, so a window keeps one decision, the last written. A window that reached two
+agents can no longer be seen: `two_agents`, "One agent per window" in `evaluate`'s report and in
+Acceptance, and `remediation_routing.sql`'s second problem are gone. The wrong agent for a
+trigger is still checked, on the decision that is left.
 
 ### D-073 · DECISION · One decisions table per use case: the ticket responder writes `ticket_decisions`
 **What.** D-068 put the ticket responder's decisions (lab 5.3) into `remediation_decisions`,
@@ -4598,6 +4655,13 @@ D-069 (23 resources per developer; 32 statements and 39 resources with `deploy_l
 `agent_name` comment, the routing check's ticket leg). Partly supersedes D-068 (where the ticket
 responder writes, `remediation_decisions.ticket_id`, and what was built on the shared table).
 
+**Amended by D-076.** `ticket_decisions` is an upsert table keyed by `(event_time, ticket_id)`:
+`evaluate` scores a ticket's row, the latest value, no longer its first answer by Kafka
+timestamp, and `uv run reset` writes a tombstone for every key instead of emptying the topic.
+14 tables (5 source, 8 output and `progress`), 16 statements and 23 resources per developer, 32
+statements and 39 resources with `deploy_labs`, and 14 topics on the wall, where this entry has
+15 tables and 15 topics.
+
 ### D-074 · DECISION · checkout's timeline redrawn on the security row's design, one renderer for both rows
 **What.** checkout's "Tickets and agent runs" (spec decision 34) was still the div timeline of
 D-068. Its lane chips sat inside the plot and covered its left edge; a P1 was a full-height line
@@ -4700,3 +4764,424 @@ HEAD's own rows shows. Docs: this entry, D-068's "Amended by D-074", a line in D
 paragraph, and `.scratch/checkout-tickets/spec.md` (decision 34's "Redrawn by issue 13", and item 13
 in its Issues list). `docs/data-flow.md` doesn't change: no data moves differently. Amends D-068
 (spec decision 34's timeline) and D-070 (its issue 13 renderer is now shared).
+
+### D-075 · DECISION · The ops wall opens the data-flow diagram over itself
+**What.** A way to show `docs/data-flow.html`, the data-flow diagram, from the ops wall without
+leaving it: the wall's websocket and its drawing keep running while the diagram is up.
+**Options.** Settled with the user in a grilling session on 2026-11-28. The branches that mattered:
+- Over the browser window, or the Fullscreen API. → The window. The Fullscreen API takes Esc for
+  itself, so Esc would leave fullscreen and the overlay open.
+- How the wall gets the diagram: a route that reads `docs/data-flow.html`, or a copy in
+  `static/`. → The route: one file, and a rebuild shows on the next open.
+- The diagram in an iframe, or its SVG pulled into the page in a shadow DOM. → The iframe: the
+  diagram's page-wide CSS (`html`, `body`, `svg`, `text`) stays out of the wall's, at the cost of
+  one Esc listener on the iframe's window.
+- A `#data-flow` in the URL, so Back closes it and a reload reopens it. → No: `/data-flow` alone
+  is the direct link.
+**Choice.**
+- **`GET /data-flow`** serves `docs/data-flow.html`, read on every request, with the index's
+  no-cache headers.
+- **A "Data flow" link** in the header, before "Updated", in the connection label's type. It is a
+  real `<a href="/data-flow">`: a plain click opens the overlay, a click with a modifier opens the
+  diagram in a new tab. "Data flow (/)" on hover.
+- **`/` opens it too**, from anywhere on the wall, with Shift (some layouts need it for `/`) but
+  not Cmd, Ctrl or Alt, and does nothing while it is open. The session had settled on no key; the
+  user asked for this one after it.
+- **The overlay** is a modal `<dialog>` over the whole window with the diagram in an iframe,
+  loaded on the first open and kept. It opens and closes at once, with no zoom or pan: the
+  diagram fits the window. While it is open the wall behind keeps taking and drawing snapshots,
+  but is inert and doesn't scroll; the wall's tooltip hides as it opens.
+- **It closes** on a 32 px × in the top-right corner (the tooltip's colours, "Close (Esc)" on
+  hover) or Esc, from the wall's page or, after a click in the diagram, from the iframe's. Focus
+  goes back to what had it before the overlay opened, the link after a click, and the wall is
+  where it was. Opened with `/` from no element in particular, there is nothing to give focus back
+  to: a click in the diagram would leave it in the hidden iframe, with every key going there, so
+  closing takes focus off anything inside the dialog.
+**Why.** The diagram explains what the wall shows, and a presenter switches between the two in
+front of the room: a new tab or a navigation would drop the wall's connection and its place.
+**Impact.** `scripts/opswall/server.py` (`DATA_FLOW` and the `/data-flow` route),
+`scripts/opswall/static/index.html` (the link and the dialog), `opswall.css` (`.diagram-link`,
+`.diagram`, `.diagram-close`, `html.diagram-open`), `opswall.js` (the "Data flow" section).
+Tests: `tests/test_opswall_server.py` (the route serves the diagram with no-cache), written first;
+`uv run pytest`: 982 passed before, 983 after. The page has no tests; a throwaway CDP harness
+passed 34 of 34 checks in headless Chrome at 1440 × 900: open on a click, on Enter and on `/`
+(and Shift+7 sending `/`), not on Cmd, Ctrl or Alt with `/`; focus on the ×, the dialog over the
+whole window, the wall still updating and not scrolling, Esc from the page and from inside the
+diagram, the ×, focus back on the link at the same scroll, focus not left in the iframe after
+`/`, a click in the diagram and Esc, the iframe kept, Cmd-click to a new tab. A CDP Escape hides the page in headless Chrome (no animation
+frames, so the dialog's `close` event waits); the harness brings it back to the front after
+each Esc. `docs/data-flow.md` doesn't change: no data moves differently.
+
+### D-076 · DECISION · One answer key, upsert decision tables and a running score per use case
+**What.** Each use case was scored by different code, in different places, over different time
+ranges. The ground truth was split over three topics, each with its own shape:
+`service_incidents` (D-037, D-046), `ticket_answer_key` (D-068) and `cve_answer_key` (D-070).
+The wall matched a detection block to an incident by overlap in time with a 30 s grace, while
+tickets and findings were matched by id, and its Issues panels counted over the last 10 minutes.
+`uv run evaluate` ran on demand and had no CVE half. Nothing scored inside Confluent Cloud.
+D-071 made every INSERT read from the earliest offset, so that a participant can reset, redeploy
+and have the whole history decided again, but no score followed them through that: nothing said
+"web-gateway: 212 anomalies, 209 correct, 1 wrong action, 0 false alarms" over everything in the
+topics. Spec: `.scratch/scoring/spec.md`.
+**Options.** Decided with the user in a grilling session on 2026-11-28 (six rounds). The
+branches that mattered:
+- How a metric decision is tied to its incident: (A) natural keys, the `service_name` and an
+  event-time overlap between the decision's window and the incident; (B) a window trace id that
+  ops-sim stamps on the metrics and the labs carry through; (C) per-sample ids collected into
+  each window with `ARRAY_AGG`. → (A). Tickets and findings were already matched by their own
+  ids.
+- Interval joins or regular joins in the statement that keeps the score. → Regular joins. The
+  research for the session ruled interval joins out on Confluent Cloud: a lab started late
+  writes its decisions behind the watermark, so they arrive late, turn into false alarms and
+  leave the anomalies they answer unanswered; a plain `deadline` column can't be a time bound,
+  so the planner silently falls back to a regular join; and a deduplication after the join may
+  produce updates anyway.
+- How a reset reaches the score: a reset input topic that `uv run reset` writes and the score
+  reads, or tombstones in the decision topics. → Tombstones, on decision tables made upsert
+  tables.
+- Compaction or delete cleanup on those upsert topics. → Delete cleanup with 24 h retention, as
+  on `service_deployments`.
+- A missed column or none. → None.
+
+Two more points came up while writing the spec, and the user agreed to both on 2026-11-28: a
+PATCH whose patch failed counts as a wrong action, and `progress` has no `updated_at` column.
+**Choice.**
+- **One answer key, `answer_key`**, replaces the three (`sql/source_answer_key.sql`,
+  `schemas/answer_key.avsc`). It holds the anomalies only, one record each: every injected
+  incident (web-gateway and payments), every truly HIGH ticket (always a P1) and every critical
+  finding, PATCH and DISMISS alike, since each one reaches `patch_decisions`. The rule is:
+  everything that should reach its use case's decisions table, with the action it should get
+  there. A record's absence says the item is a negative: a P1 ticket with no record is LOW, and
+  a finding with no record is not critical. ops-sim still knows every ticket's severity, for its
+  console lines and summaries; it just stops publishing the LOW ones, and it writes a ticket's or
+  finding's record on the same tick as its `support_tickets` or `cve_scans` record.
+  - Nine columns, in this order: `event_time`; `trace_id`, the anomaly's own id (`incident_id`,
+    `ticket_id` or `finding_id`); `service_name`, the score's key (`web-gateway`, `payments`,
+    `checkout`, or `code-security` for a finding); `anomaly_type` (`BAD_DEPLOY`,
+    `UPSTREAM_DROP`, `BAD_DEPLOY_ERRORS`, `HIGH_TICKET` or `CRITICAL_FINDING`);
+    `expected_action`; `expected_trigger`, for incidents only; `started_at`, when an incident's
+    degradation began or a ticket's or finding's `event_time`; `deadline`, for incidents only;
+    `ended_at`. The old answer keys' options, a 5 s watermark, no key columns, and the raw
+    `trace_id` as the Kafka key.
+  - Two records per incident, tied by `trace_id`, as in `service_incidents`, so the wall can
+    still draw an incident that a correct answer ended early (D-065). `deadline` is
+    `started_at` plus the engine's cap, set when the incident starts (`inc.scheduled_end`, 35 s
+    today, in whole seconds) and never moved by an early answer. Tickets and findings get one
+    record.
+  - Incident ids and ServiceNow ticket ids share the `INC` prefix (`INC0042`, `INC0041872`);
+    every reader matches within a `service_name`, so they never meet.
+  - ops-sim writes it (`ANSWER_KEY_TOPIC`; `emit_incident` kept its name). The progress
+    statement, the wall and `evaluate` read it; no lab and no agent does.
+- **"On time" is measured in event time, never wall-clock time.** A metric decision counts
+  toward an incident only if its window overlaps `[started_at, deadline)`; ticket and finding
+  decisions have no time condition.
+- **The three decision tables are upsert tables**, keyed by their leading columns:
+  `remediation_decisions` by `(window_end, service_name)`, unique because each service has one
+  agent (D-072); `ticket_decisions` by `(event_time, ticket_id)`; `patch_decisions` by
+  `(event_time, finding_id)`. The two time keys are the item's own `event_time`, fixed per item.
+  Confluent Cloud wants key columns first, so no column moved and no lab's SQL changed.
+  - Each gets `PRIMARY KEY (...) NOT ENFORCED`, `DISTRIBUTED BY` the key `INTO 1 BUCKETS`,
+    `'changelog.mode' = 'upsert'` and `'value.fields-include' = 'all'`, which keeps every column
+    in the value, so readers parse a decision as before. Every other option and the watermarks
+    stay; the tests hold each table to its old options plus exactly these four.
+  - The key columns' NOT NULL is left implicit, as on `service_deployments` (D-016): Flink adds
+    it to every primary-key column. `ticket_triage` and `critical_cves` always carry the two
+    columns; a null one would fail the INSERT.
+  - A second run of an agent INSERT now overwrites its decisions instead of writing them twice,
+    and 6.4's header says so.
+- **The readers.** A tombstone has no value, so a reader that acts on one decodes the key.
+  - ops-sim already skipped a tombstone before decoding: only a comment, the docstring and a
+    test changed.
+  - The wall decodes a tombstone's key and forgets that decision (`delete_decision`,
+    `delete_ticket_decision`, `delete_patch_decision`), so the replayed decision for the key is
+    accepted like a first one. Keep-first still holds between two live records (D-063). It keeps
+    one metric decision per window and service, the table's key, no longer per window and
+    agent.
+  - `evaluate` reads `remediation_decisions` and `ticket_decisions` with upsert semantics, the
+    latest value per key with tombstoned keys dropped (`read_topic(keys=True)` and
+    `latest_per_key` in `scripts/common/topic_reader.py`), and their dumps hold those rows.
+    "One agent per window" (`two_agents`) and the duplicate-decision count are gone, since the
+    key rules them out. A ticket's answer is its row, the latest value, no longer its first
+    answer by Kafka timestamp.
+- **The wall and `evaluate` read `answer_key`.**
+  - The wall has one consumer for it in place of three, and dispatches on `service_name`:
+    web-gateway and payments to the incidents, checkout to the tickets (a ticket with no record
+    is LOW), code-security to the findings. The Issues panels keep their wall-clock rules, 30 s
+    and 60 s over the last 10 minutes: they are the live view, and `progress` is the score.
+  - `evaluate` reads it once, for both halves. `--answer-key-topic`, `--answer-key-rows` and
+    `--dump-answer-key` replace `--incidents`, `--dump-incidents` and the ticket answer key's
+    options, and an offline run needs `--answer-key-rows` for `--rows` and `--ticket-rows`
+    alike. Every P1 ticket created in range is scored, LOW when it has no record. Still no CVE
+    half.
+- **The progress statement.** Terraform creates the `progress` table and its INSERT in every
+  environment, not behind `deploy_labs`: the score belongs to the platform, like the tables, and
+  no lab writes it. The DDL is `sql/sink_progress.sql` and the INSERT `sql/insert_progress.sql`,
+  both copied into `statements.tf` (`tests/test_platform_team_sync.py` checks the table with
+  whitespace normalized and the INSERT character for character). The chain is
+  `create_patch_decisions_table` → `create_progress_table` → `llm_textgen_model` →
+  `insert_progress` → the labs' statements.
+  - `progress`: `service_name` STRING NOT NULL, then `anomalies`, `correct`, `wrong_action` and
+    `false_alarms`, INT NOT NULL, the type SUM gives over the INSERT's 0s and 1s. Keyed by
+    `service_name`, upsert, `'value.fields-include' = 'all'`, delete cleanup with 24 h,
+    read-uncommitted, earliest-offset, one bucket, no watermark. Four rows, one per
+    `service_name` of `answer_key`; the wall adds up the Total. A row is rewritten whenever its
+    counts change, so retention never expires a live one.
+  - Per `service_name`, over everything the topics hold: **`anomalies`**, each anomaly counted
+    once by its first record (`ended_at IS NULL`), those in flight included; **`correct`**,
+    anomalies whose decision has the expected action, the trigger ignored, and for a PATCH only
+    if the patch didn't fail; **`wrong_action`**, anomalies whose decision has another action,
+    INVALID, OBSERVE on an incident and a PATCH with `patch_status = 'FAILED'` among them;
+    **`false_alarms`**, decisions that match no anomaly and do something (ROLLBACK,
+    INVESTIGATE_UPSTREAM, SCALE_OUT or PATCH). OBSERVE and DISMISS are no action, and OBSERVE
+    is the right answer to the detector's own false alarm (D-032); INVALID is a failed call.
+  - Matching: an anomaly gets at most one decision, and a later decision on it counts nowhere,
+    neither as an answer nor as a false alarm. An incident's decision is its service's
+    `remediation_decisions` row on the earliest window, by `window_end`, that overlaps
+    `[started_at, deadline)`. The table has no `window_start`, so the test is `window_end >
+    started_at AND window_end - INTERVAL '10' SECOND < deadline`, the 10 s being labs 2.2 and
+    2.5's window size, written in by hand. A ticket's or finding's decision is the row with its
+    id.
+  - The shape: regular joins, a retracting rank (partitioned by `(service_name, trace_id)`),
+    anti joins for the false alarms, and an aggregation that retracts, into the upsert sink. No
+    offset hints, since the four tables default to the earliest offset; no state time-to-live,
+    so the joins remember every row a tombstone may take back out; and it names no lab agent,
+    tool or connection, so `uv run reset` never matches it.
+- **Reset.** `uv run reset` deletes the lab statements and waits for them to go, as before,
+  then writes a tombstone for every live key of `remediation_decisions`, `ticket_decisions` and
+  `patch_decisions` (`DECISION_TOPICS`, `tombstone_topics` in `scripts/common/topics.py`)
+  instead of emptying them:
+  - it reads each topic from the beginning to the high watermarks taken just before, with a
+    fresh group and no commits, and read-uncommitted: a deleted statement may leave an open
+    transaction, and a read-committed consumer would wait at the last stable offset until that
+    transaction timed out;
+  - it keeps the latest record per (partition, raw key bytes), and for every key whose latest
+    record isn't a tombstone already writes one with the same key bytes into the same
+    partition, since librdkafka's partitioner is not Flink's;
+  - it checks delivery from each topic's own delivery reports;
+  - a read that doesn't reach the end within 120 s tombstones nothing for that topic and is a
+    problem, keyless records are skipped, and a second reset in a row writes nothing.
+
+  It empties the other five output topics with delete-records and drops the agents, the tool
+  and the connection, as before. It never deletes the progress statement and never empties
+  `progress`: `PROGRESS_TOPIC` is in none of reset's lists. The progress statement retracts by
+  itself. `uv run reset-all` is unchanged in kind: it deletes every running statement, the
+  progress INSERT among them, empties fourteen topics, `progress` included even with
+  `--keep-source`, and says to ask the platform team to re-apply.
+- **The score on the wall.** A fourteenth consumer reads `progress` from the earliest offset
+  and decodes its key; the latest record per service wins, with no first write time kept, and a
+  tombstone zeroes that use case. The snapshot's `score` key carries four rows (web-gateway,
+  payments, checkout and Code security incidents) and their Total, which `trim` leaves alone. A
+  plain table under `<main id="rows">`, headed Use case, Anomalies, Correct, Wrong action and
+  False alarms, until it is redesigned.
+- **Counts.** 14 tables (5 source, 8 lab output and `progress`), 16 statements and 23
+  resources per developer; 32 statements and 39 resources with `deploy_labs`; 14 topics on the
+  wall. `SOURCE_TOPICS` has five, `OUTPUT_TOPICS` stays the eight lab tables, `DECISION_TOPICS`
+  names the three decision topics, and `PROGRESS_TOPIC` stands apart.
+- **Out of scope**: a per-service reset (the design allows one), a CVE half in `evaluate`, the
+  score table's design, a missed or late count or a trend over time; the attendee walkthrough
+  `docs/tracks/PRE-PROVISIONED.md`, which is not in this repo and which the user carries over by
+  hand (any query on the three old answer keys, a `SELECT *` on a decision table now showing a
+  changelog, the `progress` table, the counts); and `CLAUDE.md` pointing at a `GLOSSARY.md` and
+  a `docs/adr/` that don't exist. Historical records stay as they were: older entries here, which
+  get pointers, `checkpoints/` and the other `.scratch` features.
+**Why.**
+- **One answer key, one rule.** One record per anomaly, named by the anomaly's own id and its
+  use case, lets one statement score all four use cases, and the absence of a record makes the
+  negatives free. The three shapes had each needed a reader of their own in the wall and
+  `evaluate`.
+- **Event time** because a replay writes every decision again with today's Kafka timestamp
+  (D-071), and it must still be able to score perfectly. A window that starts at or after the
+  deadline holds data from after the incident would have ended by itself: detecting it from
+  there is of little use.
+- **Natural keys (A)** because `remediation_decisions` already has `window_end` and
+  `service_name`, and `answer_key` the incident's span, so the match needs no change to any lab.
+  (B) and (C) would put a new column into every metric lab, all the way to
+  `remediation_decisions`.
+- **Tombstones on upsert tables** because Flink reads a tombstone on an upsert table as a DELETE
+  of its key, and every join and aggregation downstream retracts the deleted row: a reset brings
+  the score down with no extra machinery, where a reset input topic would have had the score
+  itself tell old decisions from new. Delete-records can't do it: it takes the records out of
+  the log, but a statement that has already read them never hears of it. The same key makes a
+  redeploy without a reset overwrite its decisions instead of writing them twice.
+- **Delete cleanup** because the upsert behaviour comes from the changelog mode and the key, not
+  from compaction, and Kafka rejects delete-records on a compact-only topic, which would break
+  `reset-all`.
+- **Regular joins** because, with an aggregation that retracts, they handle a late lab and a
+  tombstone alike, where an interval join drops a late lab's decisions (above).
+- **No missed column** because a regular join has no clock, so Flink can't tell "missed" from
+  "not answered yet". A perfect score is `correct = anomalies`, with zeros elsewhere.
+- **A failed PATCH is a wrong action**, since the patch agent was unreachable and the wall's
+  Issues panel already counts it as missed. **No `updated_at`**, since Flink has no value for it
+  that stays correct under retractions (`CURRENT_TIMESTAMP` is non-deterministic in an updating
+  pipeline), and the record's Kafka timestamp already says when the row was last written.
+**Not checked live.** Everything was tested offline: `uv run pytest`, and `terraform test` with
+every provider mocked. After the migration in `platform-team/README.md` and an apply, check:
+- whether Confluent Cloud accepts `'value.fields-include' = 'all'` on the three decision tables
+  and `progress`. If not, the fallback is to merge the decoded key into the record, which
+  `latest_per_key` and the wall's `decode_record` already do;
+- whether it accepts the key columns first, for the three primary keys and for `progress`; with
+  `event_time`, also the watermark column, in the keys of `ticket_decisions` and
+  `patch_decisions`; with the implicit NOT NULL, so that the registered schemas show
+  `event_time`, `ticket_id` and `finding_id` as non-null; and with the nullable `ticket_triage`
+  and `critical_cves` columns, and `answer_key.service_name`, inserted into NOT NULL keys;
+- `EXPLAIN` on the progress INSERT: a ChangelogNormalize on each decision table, regular joins,
+  a retracting Rank with `rn` not output, three anti joins and a GroupAggregate into the upsert
+  sink, with no IntervalJoin, no OverAggregate and no SinkUpsertMaterializer; and the counts as
+  INT NOT NULL;
+- Confluent Cloud's default `sql.state-ttl`. The INSERT assumes none: a TTL would let old
+  anomalies and decisions fall out of the counts, and a tombstone for an expired row would do
+  nothing;
+- that a tombstone from `uv run reset` reaches the progress statement as a DELETE, so each row
+  drops to its anomalies with zeros elsewhere and climbs back with the replay; and that
+  `ticket_decisions` and `patch_decisions`, whose watermark is on a key column, accept the
+  DELETEs, though a tombstone carries the producer's time as its Kafka timestamp. The first reset
+  prints `N key(s) tombstoned` per topic, a second `0 key(s) tombstoned, N already were`;
+- whether the progress INSERT needs `-replace` after `reset-all`. A plain apply should create it
+  again, on D-071's assumption that the provider drops a statement it can no longer find from
+  the state; a FAILED one, which `reset-all` leaves alone, does need `-replace`;
+- what the Real-Time Context Engine serves from `patch_decisions` now that it is an upsert topic
+  with an Avro key and tombstones: every record or the latest per key, what it does with a
+  tombstone, whether it reads the key (`uv run setup-rtce --lightning patch_decisions` after a
+  second run of 6.4, and again after a reset); and whether its RTCE topic survives the
+  migration's `DROP TABLE` of `patch_decisions`;
+- the `progress-key` schema's shape, a record holding `service_name` or a plain string (the wall
+  reads both), and whether the counts register as plain `int`; and that `SELECT * FROM
+  progress` shows exactly four keys;
+- the CFU cost of the always-on INSERT: every environment now runs one statement all the time,
+  even with no labs, against `flink_max_cfu`.
+**Impact.** Nine issues under `.scratch/scoring/issues/`. `uv run pytest`: 983 passed before,
+979 after issue 01, 981 after 02, 990 after 03, 995 after 04, 1028 after 05 and 06, which ran in
+parallel, 1095 after 07, 1104 after 08 and 1104 after 09. `terraform test`: 24 passed after 01,
+25 after 04 and 26 after 07; `fmt`, `init -backend=false` and `validate` offline; no apply.
+
+Issue 01 (`answer_key`): `sql/source_answer_key.sql` and `schemas/answer_key.avsc` (new);
+`sql/source_service_incidents.sql`, `source_ticket_answer_key.sql`, `source_cve_answer_key.sql`
+and their three `.avsc` (deleted); the headers of `source_support_tickets.sql`,
+`source_cve_scans.sql`, `sink_ticket_triage.sql`, `sink_ticket_decisions.sql` and
+`sink_patch_decisions.sql`. ops-sim: `opsgen/groundtruth.py` (`answer_key_record`, which
+`start_record` and `end_record` use), `tickets.py` (`NewTicket(ticket, true_severity,
+expected_action)` with an `answer_key` property, `ANOMALY_TYPE`), `findings.py` (`NewFinding`,
+`SERVICE`, `ANOMALY_TYPE`), `kafka_io.py`, `sinks.py`, `driver.py`, `cli.py`, `simulation.py`
+and `__init__.py`. Terraform: `create_answer_key_table` in `statements.tf`, third in the chain;
+the headers of `modules/developer/main.tf`, root `main.tf` and `outputs.tf`; both tftest files.
+`scripts/common/topics.py` (`SOURCE_TOPICS`), and the docstrings of `reset.py`, `reset_all.py` and
+`preprovisioned/provision.py`; `platform-team/README.md` (the tables paragraph and the counts).
+Tests: `opsgen/tests/test_incident_records.py` (the deadline follows `Config`), `test_tickets.py`,
+`test_findings.py`, `test_output.py`, `test_decisions.py`, `test_deploy_clock.py`;
+`tests/test_schema_vs_ddl.py`, `test_platform_team_sync.py`, `test_kafka_io_and_rtce.py`,
+`test_preprovisioned_readiness.py`, `test_reset_all.py`, `test_reset.py`; and bridges in
+`test_opswall_ingest.py` and `test_evaluate_detection.py`, which issues 02 and 03 removed.
+
+Issue 02 (the wall reads it): `scripts/opswall/consumer.py` (one `ANSWER_KEY_TOPIC` thread in
+place of three), `app.py`, `state.py` (`apply_answer_key`, dispatching to `_incident_truth`,
+`_ticket_truth` and `_finding_truth`; `Ticket.true_severity` LOW until a record says HIGH).
+Tests: `tests/test_opswall_state.py` (+2: a P1 is LOW until its record comes; each record
+reaches its item by `service_name`, with an incident and a ServiceNow ticket sharing
+`INC0041872`), `tests/test_opswall_ingest.py` (records as ops-sim writes them, through
+`schemas/answer_key.avsc`).
+
+Issue 03 (`evaluate` reads it): `scripts/evaluate.py` (`ANSWER_KEY`, `_load_answer_key` read
+once after `support_tickets`, `_load_filed_tickets`, the options), `scripts/evaluation/detection.py`
+(`INCIDENT_SERVICES`, `Incident.from_record`), `tickets.py` (`AnswerKey(ticket_id,
+expected_action)`, `answer_keys_from_records`, `TicketResult.truth` the severity string),
+`decisions.py` (docstring). Tests: `tests/test_evaluate_detection.py`, `test_evaluate_tickets.py`
+(+7), `test_evaluate_decisions.py` (+1).
+
+Issue 04 (upsert decision tables): `sql/sink_remediation_decisions.sql`,
+`sink_ticket_decisions.sql` and `sink_patch_decisions.sql` (the key, the options and the
+headers), `sql/6.4_insert_security_agent.sql` (header only: a second run overwrites); the three
+heredocs in `statements.tf`; `platform-team/tests/developer_module.tftest.hcl`
+(`the_decision_tables_are_upsert_tables`); `opsgen/decisions.py` (comment and docstring). Tests:
+`opsgen/tests/test_decisions.py` (a keyed tombstone is skipped before decoding),
+`tests/test_schema_vs_ddl.py` (`DECISION_KEYS`, `_without_the_key`, the key test),
+`tests/test_agent_sql.py`.
+
+Issue 05 (the readers apply tombstones): `scripts/common/topic_reader.py` (`read_topic(keys=)`,
+`latest_per_key`), `scripts/evaluate.py` (`_read_table(upsert=)`, the report without "One agent
+per window" and the duplicates), `scripts/evaluation/decisions.py` (`two_agents` and
+`Coverage.duplicates` gone), `tickets.py`, `scripts/opswall/consumer.py` (`decode_key`,
+`_tail(delete=)`), `state.py` (the three delete appliers). Tests: `tests/test_topic_reader.py`
+(new), `test_evaluate_decisions.py`, `test_evaluate_tickets.py`, `test_opswall_ingest.py`,
+`test_opswall_state.py`.
+
+Issue 06 (reset tombstones): `scripts/common/topics.py` (`DECISION_TOPICS`, `_kafka_config`,
+`kafka_consumer`, `kafka_producer`, `tombstone_topics`), `scripts/reset.py` (`EMPTIED_TOPICS`, the
+new steps 3 and 4, the help and closing text). Tests: `tests/conftest.py` (`FakeKafka` and its
+consumer, producer and messages), `tests/test_reset.py` (+13), `test_reset_all.py`.
+
+Issue 07 (the progress statement): `sql/sink_progress.sql` and `sql/insert_progress.sql` (new);
+`statements.tf` (`create_progress_table`, `insert_progress`), `modules/developer/outputs.tf`,
+`modules/developer/main.tf`, root `main.tf` and `outputs.tf`, both tftest files
+(`the_progress_table_and_its_insert_are_created`; 16 and 32 statements);
+`scripts/common/topics.py` (`PROGRESS_TOPIC`), `reset_all.py` (fourteen topics, the closing
+line), `preprovisioned/provision.py` (`PROGRESS_TABLE`), `reset.py` (docstring). Tests:
+`tests/test_progress_sql.py` (new: the columns, the key and options, the service names against
+opsgen, the matching, the false-alarm lists against the lab INSERTs, the CASE expressions run
+through a small evaluator), `test_platform_team_sync.py`, `test_reset.py` (reset never matches
+the progress INSERT), `test_reset_all.py`, `test_preprovisioned_readiness.py`.
+
+Issue 08 (the score table): `scripts/opswall/consumer.py` (the fourteenth thread), `app.py`,
+`state.py` (`apply_progress`, `delete_progress`, the snapshot's `score`, `SCORE_SERVICES`,
+`SCORE_NAMES`), `static/index.html`, `opswall.js` (`renderScore`), `opswall.css` (`.score*`).
+Tests: `tests/test_opswall_state.py` (+6), `test_opswall_ingest.py` (+3),
+`test_opswall_server.py`.
+
+Issue 09 (this entry and the docs): `DECISIONS.md` (this entry, and pointers in D-037, D-046,
+D-063, D-068, D-069, D-070, D-071, D-072 and D-073), `docs/data-flow.md` (one `answer_key` in the
+ground-truth strip; the progress statement and `progress` in a score group; ops-sim writes four
+inputs and `answer_key`; the wall reads `progress` for its score table) and `docs/data-flow.html`,
+regenerated with the gitignored `.scratch/data-flow/build.py`, whose drawing now has the one
+answer key and the score group, with the edges into the progress statement;
+`platform-team/README.md` (the tables paragraph, the 23 resources, sixteen statements with the
+progress INSERT running, fourteen tables, 39 and 23 in the demo, ten INSERTs running, fourteen
+topics, `17 to add` on starting over, `-replace` only for a FAILED progress INSERT, the migration
+steps, a row for `reset-all`'s re-apply message, the cost) and `platform-team/variables.tf`
+(`flink_max_cfu`'s description); `sql/checks/remediation_routing.sql` (the "a window reached two
+agents" leg deleted, since the key rules it out), `remediation_call_rate.sql` (the decision totals
+count the latest decision per key, not calls), `sql/checks/README.md`; and
+`sql/4.3_insert_release_agent.sql` (its header says reset empties `service_error_rate`).
+
+Supersedes D-037 and D-046 (`service_incidents` as the answer key), the answer-key parts of D-068
+and D-070, and D-071's emptying of the three decision topics by `uv run reset`. Amends D-063 (one
+decision per window and service on the wall), D-069 (Terraform runs one INSERT in every
+environment), D-072 (no `two_agents`, no "One agent per window", no two-agent check) and D-073
+(a ticket's answer is its row; fourteen tables and fourteen topics on the wall).
+
+### D-077 · DECISION · Every Terraform statement has a fixed name: its resource name with hyphens
+**What.** The platform team's Terraform left `statement_name` unset, so the provider gave each
+statement a generated `tf-…` name. The Console, `confluent flink statement list` and `uv run
+reset` (which prints every statement it deletes) showed ids instead of what each statement does.
+The user asked for real names on 2026-11-28.
+**Options.**
+- (a) The resource name with hyphens (`create-service-metrics-table`, `llm-textgen-model`,
+  `insert-progress`, `create-release-agent`).
+- (b) The `sql/` file name (`source-service-metrics`, `lab-2-2-…`).
+- (c) Either with a prefix per owner (platform, demo).
+**Choice.** (a). All 32 `confluent_flink_statement` resources set `statement_name`: the 16 of
+every stack and the 16 behind `deploy_labs`. A lab resource keeps `count` as its first line.
+`tests/test_platform_team_sync.py` checks that each name is its resource name with hyphens,
+that the names are unique, and that each follows Confluent's rule: lowercase letters, digits
+and hyphens, starting and ending with a letter or digit, at most 100 characters.
+**Why.** A name in the Console maps to its Terraform address at a glance, with nothing to keep
+in step: one name per resource, in the same words. Names are unique within an environment, and
+every developer has their own (D-050), so fixed names can't collide between developers. Nothing
+matches statements by name: `uv run reset` matches their SQL (D-071), and `reset-all` deletes
+every running statement.
+**Consequences.**
+- **The provider can't rename a statement.** `statement_name` isn't ForceNew, and an update
+  accepts only `stopped`, the principal and the compute pool. A stack applied before this
+  change therefore needs `-replace` on its statements once (README, "Updating stacks you built
+  earlier"). Every statement is `IF NOT EXISTS` or an INSERT, so replacing them leaves the
+  tables and the model, and restarts the progress INSERT from the earliest offset. A demo stack
+  runs `uv run reset` first, because its `CREATE AGENT`, `CREATE TOOL` and `CREATE CONNECTION`
+  fail while their objects exist (D-069).
+- **A taken name doesn't clear itself.** When the provider's double POST answers 409 ("already
+  exists"), the statement the first POST created holds the name, outside the state. With
+  generated names a re-run created a second statement beside it. Now that statement has to be
+  deleted before the re-run (README, "If the apply stops").
+**Not checked live.** The one-time `-replace` on an existing stack, and the 409 recovery.
+**Impact.** `platform-team/modules/developer/statements.tf` (32 `statement_name`s and the
+header); `platform-team/README.md` (the statements' names, "If the apply stops", and the
+one-time `-replace`); `tests/test_platform_team_sync.py`
+(`test_each_statement_is_named_after_its_resource`); the fake statement names in
+`tests/test_reset.py` and `tests/test_reset_all.py`.

@@ -1,6 +1,7 @@
 """evaluate's ticket scoring (D-068): the classifier's verdicts against the answer key, the
 responder's actions, filter leaks and the two hops' times. The responder's answers are
-`ticket_decisions` rows, its own table since D-073."""
+`ticket_decisions` rows, its own table since D-073. The answer key is the checkout records of
+`answer_key`, which holds the truly HIGH tickets only: a ticket without a record is LOW (D-076)."""
 
 import pytest
 
@@ -13,6 +14,7 @@ from scripts.evaluation.tickets import (
     TicketDecision,
     TicketTables,
     Triage,
+    answer_keys_from_records,
     score_tickets,
 )
 
@@ -28,8 +30,9 @@ def _ticket(n: int, priority: str = "P1") -> Ticket:
     return Ticket(ticket_id=_id(n), event_time=T0 + 10 * n, priority=priority, subject=f"subject {n}")
 
 
-def _truth(n: int, severity: str, action: str | None = None) -> AnswerKey:
-    return AnswerKey(ticket_id=_id(n), true_severity=severity, expected_action=action)
+def _truth(n: int, severity: str, action: str | None = None) -> list[AnswerKey]:
+    """Ticket n's answer key: one record for a HIGH ticket, none for a LOW one (D-076)."""
+    return [AnswerKey(ticket_id=_id(n), expected_action=action)] if severity == HIGH else []
 
 
 def _triage(n: int, severity: str, after: float | None = 4.0, priority: str = "P1") -> Triage:
@@ -51,7 +54,7 @@ def _score(cases, extra_tickets=(), p1=(), triage=(), decisions=(), frm=T0, to=T
     for n, case in enumerate(cases):
         truth, verdict, expected, action = (*case, None, None)[:4]
         tickets.append(_ticket(n))
-        keys.append(_truth(n, truth, expected if truth == HIGH else None))
+        keys += _truth(n, truth, expected)
         if verdict is not None:
             rows.append(_triage(n, verdict))
         if action is not None:
@@ -70,6 +73,45 @@ def test_the_two_by_two_counts_true_severity_against_the_verdict():
     assert rep.matrix[(LOW, HIGH)] == 1
     assert rep.matrix[(LOW, LOW)] == 3
     assert (rep.classified_right, len(rep.results)) == (5, 7)
+
+
+def test_a_p1_ticket_with_no_answer_key_record_is_scored_as_low():
+    """D-076: the answer key holds the HIGH tickets only. A P1 ticket in range with no record is
+    still scored, as LOW, which is how the classifier is judged on the LOW tickets."""
+    tickets = [_ticket(0), _ticket(1), _ticket(2)]
+    rep = score_tickets(
+        TicketTables(tickets, _truth(1, HIGH, ROLLBACK), tickets, [_triage(0, LOW), _triage(1, HIGH)], []),
+        T0, T0 + 10_000,
+    )  # fmt: skip
+    assert [(r.ticket.ticket_id, r.truth, r.verdict) for r in rep.results] == [
+        (_id(0), LOW, LOW), (_id(1), HIGH, HIGH), (_id(2), LOW, None),
+    ]  # fmt: skip
+    assert rep.results[1].expected_action == ROLLBACK and rep.results[0].expected_action is None
+    assert rep.classified_right == 2
+    no_key = score_tickets(TicketTables(tickets, [], tickets, [_triage(n, LOW) for n in range(3)], []), T0, T0 + 10_000)
+    assert no_key.classifier_accuracy == 1.0  # no HIGH ticket at all: every ticket is LOW, and right
+
+
+def test_the_answer_key_for_tickets_is_its_checkout_records():
+    """D-076: one topic for every use case. A ServiceNow ticket's id shares the INC prefix with an
+    incident's, so the service, not the id, says a record is a ticket's. Records written the way
+    ops-sim writes them."""
+    from opsgen.findings import SERVICE as FINDING_SERVICE
+    from opsgen.groundtruth import answer_key_record
+    from opsgen.tickets import ANOMALY_TYPE, SERVICE, NewTicket
+
+    ms = int(T0 * 1000)
+    high = NewTicket({"event_time": ms, "ticket_id": "INC0041872", "source": "SERVICENOW", "service_name": SERVICE,
+                      "priority": "P1", "subject": "s", "description": "d"}, HIGH, SCALE_OUT)  # fmt: skip
+    low = NewTicket({**high.ticket, "ticket_id": "ZD-48215"}, LOW, None)
+    incident = answer_key_record(event_time=ms, trace_id="INC0041872", service_name="payments",
+                                 anomaly_type="BAD_DEPLOY", expected_action=ROLLBACK, started_at=ms,
+                                 expected_trigger="LATENCY_HIGH", deadline=ms + 35_000)  # fmt: skip
+    finding = answer_key_record(event_time=ms, trace_id="SCAN-000123", service_name=FINDING_SERVICE,
+                                anomaly_type="CRITICAL_FINDING", expected_action="PATCH", started_at=ms)  # fmt: skip
+    assert low.answer_key is None and high.answer_key["anomaly_type"] == ANOMALY_TYPE
+    keys = answer_keys_from_records([incident, finding, high.answer_key, {**incident, "ended_at": ms + 20_000}])
+    assert keys == [AnswerKey(ticket_id="INC0041872", expected_action=SCALE_OUT)]
 
 
 def test_invalid_and_never_classified_count_as_wrong():
@@ -109,15 +151,22 @@ def test_response_accuracy_is_right_actions_over_answered_high_tickets():
     assert rep.responder_accuracy == 0.5
 
 
-def test_a_tickets_answer_is_its_first_decision_by_kafka_timestamp():
-    """A ticket can get two answers: a 5.3 INSERT started again without `uv run reset` replays
-    ticket_triage from the earliest offset (D-071). The first answer written is the one scored,
-    whatever order the records were read in; file order for records read without a timestamp."""
+def test_a_tickets_answer_is_its_row_and_its_timing_that_rows_kafka_timestamp():
+    """D-076: ticket_decisions is an upsert table keyed by (event_time, ticket_id), read with upsert
+    semantics, so a ticket has one row: the latest value written for it (the upsert tests at the
+    end read one from records). Its Kafka timestamp is when the responder answered."""
+    rep = _score([(HIGH, HIGH, ROLLBACK)], decisions=[_answer(0, ROLLBACK, after=30.0)])
+    assert rep.results[0].decision.action == ROLLBACK and rep.right_actions == 1
+    assert rep.median_to_action == 26.0  # the verdict 4 s after the ticket, the answer 30 s after it
+
+
+def test_were_a_ticket_to_have_two_rows_the_latest_written_would_count():
+    """Only a dump made before D-076 holds two rows for one ticket. The latest written wins, as
+    upsert would have it, whatever order they were read in; file order without timestamps."""
     second, first = _answer(0, SCALE_OUT, after=30.0), _answer(0, ROLLBACK, after=8.0)
-    rep = _score([(HIGH, HIGH, ROLLBACK)], decisions=[second, first])
-    assert rep.results[0].decision == first and rep.right_actions == 1
+    assert _score([(HIGH, HIGH, ROLLBACK)], decisions=[second, first]).results[0].decision == second
     unstamped = [_answer(0, SCALE_OUT, after=None), _answer(0, ROLLBACK, after=None)]
-    assert _score([(HIGH, HIGH, ROLLBACK)], decisions=unstamped).results[0].decision == unstamped[0]  # file order
+    assert _score([(HIGH, HIGH, ROLLBACK)], decisions=unstamped).results[0].decision == unstamped[1]
 
 
 def test_from_record_reads_a_ticket_decisions_row_and_its_kafka_timestamp():
@@ -232,13 +281,20 @@ def test_one_leak_fails():
 # --- reading: evaluate's options, hints and report --------------------------------------------
 
 
+def _answer_key_record(at: float, ticket_id: str, expected: str) -> dict:
+    """A truly HIGH ticket's answer_key record, all nine columns as read over Kafka (D-076)."""
+    return {"event_time": iso(at), "trace_id": ticket_id, "service_name": "checkout", "anomaly_type": "HIGH_TICKET",
+            "expected_action": expected, "expected_trigger": None, "started_at": iso(at), "deadline": None,
+            "ended_at": None}  # fmt: skip
+
+
 def _run_tables():
     """Kafka-shaped records of a short run: 20 P1 tickets, the first ten really HIGH, then a P2
     and a P3. The classifier calls ticket 0 LOW (one wrong verdict in twenty); the responder
     answers the other nine HIGH tickets with the expected action. Verdicts are written 4 s
     after the ticket, answers 6 s after the verdict."""
     actions = (ROLLBACK, SCALE_OUT, INVESTIGATE_UPSTREAM)
-    tables = {name: [] for name in ("support_tickets", "ticket_answer_key", "p1_tickets", "ticket_triage",
+    tables = {name: [] for name in ("support_tickets", "answer_key", "p1_tickets", "ticket_triage",
                                     "ticket_decisions")}  # fmt: skip
     for n in range(22):
         at = T0 + 10 * n
@@ -248,8 +304,8 @@ def _run_tables():
         ticket = {"event_time": iso(at), "ticket_id": _id(n), "source": "ZENDESK", "service_name": "checkout",
                   "priority": priority, "subject": f"subject {n}", "description": f"description {n}"}  # fmt: skip
         tables["support_tickets"].append(ticket)
-        tables["ticket_answer_key"].append({"event_time": iso(at), "ticket_id": _id(n), "true_severity": severity,
-                                            "expected_action": expected})  # fmt: skip
+        if severity == HIGH:  # D-076: a LOW ticket has no answer_key record
+            tables["answer_key"].append(_answer_key_record(at, _id(n), expected))
         if priority != "P1":
             continue
         tables["p1_tickets"].append({**ticket, "kafka_timestamp": iso(at + 1)})
@@ -277,7 +333,7 @@ def _main(monkeypatch, capsys, tables, argv=()):
     """Run `evaluate` against fake Kafka reads; a table not in `tables` doesn't exist."""
     from scripts import evaluate
 
-    monkeypatch.setattr(evaluate, "_read_table", lambda topic, creds, root: tables.get(topic))
+    monkeypatch.setattr(evaluate, "_read_table", lambda topic, creds, root, upsert=False: tables.get(topic))
     evaluate.main(["--to", iso(T0 + 1000), *argv])
     return " ".join(capsys.readouterr().out.split())  # rich wraps long lines
 
@@ -341,8 +397,8 @@ def test_read_topic_can_add_each_records_kafka_timestamp(monkeypatch):
     [
         ("support_tickets", "`support_tickets` doesn't exist yet. Ask your platform team to re-apply, then run "
          "ops-sim.", False),
-        ("ticket_answer_key", "`ticket_answer_key` doesn't exist yet. Ask your platform team to re-apply, then run "
-         "ops-sim.", False),
+        ("answer_key", "`answer_key` doesn't exist yet. Ask your platform team to re-apply, then run ops-sim.",
+         False),
         ("p1_tickets", "`p1_tickets` doesn't exist yet. Ask your platform team to re-apply, then run the INSERT in "
          "sql/5.1_p1_tickets.sql.", True),
         ("ticket_triage", "`ticket_triage` doesn't exist yet. Ask your platform team to re-apply, then run the "
@@ -353,7 +409,7 @@ def test_read_topic_can_add_each_records_kafka_timestamp(monkeypatch):
     ],
 )  # fmt: skip
 def test_a_missing_ticket_table_names_what_fills_it(monkeypatch, capsys, table, hint, scored):
-    tables = {**_run_tables(), "service_health": _health(100), "service_incidents": []}
+    tables = {**_run_tables(), "service_health": _health(100)}
     del tables[table]
     out = _main(monkeypatch, capsys, tables)
     assert hint in out
@@ -386,7 +442,7 @@ def _metric_tables():
     decision = {"window_end": health[30]["window_end"], "service_name": "payments", "agent_name": "health_agent",
                 "trigger": "LATENCY_HIGH", "action": "OBSERVE", "target": None, "reason": "r",
                 "raw_response": "Action: OBSERVE"}  # fmt: skip
-    return {"service_health": health, "service_incidents": [], "remediation_decisions": [decision]}
+    return {"service_health": health, "answer_key": [], "remediation_decisions": [decision]}
 
 
 def test_the_metric_half_reads_the_same_with_or_without_the_ticket_tables(monkeypatch, capsys):
@@ -396,7 +452,7 @@ def test_the_metric_half_reads_the_same_with_or_without_the_ticket_tables(monkey
 
     alone = _main(monkeypatch, capsys, _metric_tables())
     assert "`support_tickets` doesn't exist yet" in alone and "Acceptance (D-068)" not in alone
-    both = _main(monkeypatch, capsys, {**_run_tables(), **_metric_tables()})
+    both = _main(monkeypatch, capsys, {**_metric_tables(), **_run_tables()})  # the tickets' answer key
     assert "1 decisions in the scored range (1 read in total)" in metric_half(both)
     assert metric_half(both) == metric_half(alone)
     assert "Classifier: 19/20 right" in both
@@ -404,7 +460,7 @@ def test_the_metric_half_reads_the_same_with_or_without_the_ticket_tables(monkey
 
 def test_the_ticket_tables_dump_and_score_the_same_offline(monkeypatch, capsys, tmp_path):
     dumps = {flag: str(tmp_path / f"{name}.jsonl") for flag, name in (
-        ("tickets", "support_tickets"), ("answer-key", "ticket_answer_key"), ("p1-tickets", "p1_tickets"),
+        ("tickets", "support_tickets"), ("answer-key", "answer_key"), ("p1-tickets", "p1_tickets"),
         ("triage", "ticket_triage"), ("ticket-decisions", "ticket_decisions"))}  # fmt: skip
     online = _main(monkeypatch, capsys, _run_tables(), [arg for flag, path in dumps.items()
                                                         for arg in (f"--dump-{flag}", path)])  # fmt: skip
@@ -414,6 +470,7 @@ def test_the_ticket_tables_dump_and_score_the_same_offline(monkeypatch, capsys, 
         "--ticket-decision-rows", dumps["ticket-decisions"],
     ])  # fmt: skip
     assert "Wrote 22 rows" in online and "Wrote 20 rows" in online and "Wrote 9 rows" in online
+    assert "Wrote 10 rows" in online  # answer_key: the ten HIGH tickets, and nothing for the LOW ones
     assert f"Tickets ({dumps['tickets']})".replace(" ", "") in offline.replace(" ", "")  # rich may wrap the path
     assert online[online.index("Classification:") :] == offline[offline.index("Classification:") :]
     assert "ticket → verdict 4.0 s" in offline  # the Kafka timestamps survive the dump
@@ -440,7 +497,7 @@ def test_evaluate_reports_no_data_when_no_p1_ticket_was_created_in_the_span(monk
     from scripts import evaluate
 
     tables = _run_tables()
-    monkeypatch.setattr(evaluate, "_read_table", lambda topic, creds, root: tables.get(topic))
+    monkeypatch.setattr(evaluate, "_read_table", lambda topic, creds, root, upsert=False: tables.get(topic))
     evaluate.main(["--to", iso(T0 - 100)])
     out = " ".join(capsys.readouterr().out.split())
     assert "0 P1 tickets created in the scored range" in out
@@ -457,3 +514,163 @@ def test_unexpected_answers_and_routing_errors_are_listed_by_ticket(monkeypatch,
     out = _main(monkeypatch, capsys, tables)
     assert f"Unexpected answers (to really-LOW tickets the classifier called HIGH): 1 ({_id(10)})" in out
     assert f"Routing errors (answers to tickets with no HIGH verdict): 1 ({_id(11)})" in out
+
+
+# --- one answer key for both halves (D-076) ----------------------------------------------------
+
+
+def test_one_read_of_the_answer_key_serves_both_halves(monkeypatch, capsys):
+    """The metric half's incidents and the ticket half's HIGH tickets come from one read of
+    answer_key, made after support_tickets, so every ticket read already has its record. Here a
+    payments bad deploy at window 30 sits next to the tickets' records; the health agent's
+    OBSERVE on it is the wrong action."""
+    from scripts import evaluate
+
+    start = T0 + 300
+    incident = {"event_time": iso(start), "trace_id": "INC0001", "service_name": "payments",
+                "anomaly_type": "BAD_DEPLOY", "expected_action": ROLLBACK, "expected_trigger": "LATENCY_HIGH",
+                "started_at": iso(start), "deadline": iso(start + 35), "ended_at": None}  # fmt: skip
+    tables = {**_metric_tables(), **_run_tables()}
+    tables["answer_key"] += [incident, {**incident, "event_time": iso(start + 20), "ended_at": iso(start + 20)}]
+    reads = []
+
+    def read(topic, creds, root, upsert=False):
+        reads.append(topic)
+        return tables.get(topic)
+
+    monkeypatch.setattr(evaluate, "_read_table", read)
+    evaluate.main(["--to", iso(T0 + 1000)])
+    out = " ".join(capsys.readouterr().out.split())
+    assert reads.count("answer_key") == 1 and reads.index("support_tickets") < reads.index("answer_key")
+    assert "Ground truth: answer_key (1 ended incidents)" in out
+    assert "BAD_DEPLOY: 1/1 detected within 3 windows" in out
+    assert "Action matches ground truth: 0/1 incidents" in out
+    assert "Classifier: 19/20 right" in out and "Responder: 9/9 answers right" in out
+
+
+def test_an_answer_key_with_no_checkout_record_scores_every_ticket_as_low(monkeypatch, capsys):
+    """All LOW is a possible run, not a missing table: the topic has rows (an incident's here),
+    just none for a ticket. Ticket 0 and the ten LOW verdicts are right; the responder's nine
+    answers went to tickets that are now really LOW."""
+    tables = _run_tables()
+    tables["answer_key"] = [{**_answer_key_record(T0, "INC0001", ROLLBACK), "service_name": "web-gateway",
+                             "anomaly_type": "BAD_DEPLOY_ERRORS", "expected_trigger": "ERROR_RATE_HIGH"}]  # fmt: skip
+    out = _main(monkeypatch, capsys, tables)
+    assert "answer_key` has no rows yet" not in out
+    assert "20 P1 tickets created in the scored range" in out
+    assert "Classifier: 11/20 right" in out and "Responder: NO_DATA" in out
+    assert "Unexpected answers (to really-LOW tickets the classifier called HIGH): 9" in out
+
+
+def test_an_empty_answer_key_skips_the_ticket_half(monkeypatch, capsys):
+    out = _main(monkeypatch, capsys, {**_run_tables(), "answer_key": [], "service_health": _health(100)})
+    assert "`answer_key` has no rows yet. Run ops-sim to fill it." in out
+    assert "Pipeline checks" in out and "Ground truth: answer_key (0 ended incidents)" in out
+    assert "Acceptance (D-068)" not in out
+
+
+def test_scoring_a_dump_offline_needs_the_answer_key_dump(monkeypatch, tmp_path):
+    """Offline, nothing else holds the ground truth, for the metric half or the ticket half."""
+    import json
+
+    from scripts import evaluate
+
+    def no_kafka(topic, creds, root, upsert=False):
+        raise AssertionError(f"read {topic} over Kafka offline")
+
+    monkeypatch.setattr(evaluate, "_read_table", no_kafka)
+    files = {}
+    for flag, records in (("--rows", _health(100)), ("--ticket-rows", _run_tables()["support_tickets"])):
+        files[flag] = tmp_path / f"{flag[2:]}.jsonl"
+        files[flag].write_text("".join(json.dumps(r) + "\n" for r in records))
+        with pytest.raises(SystemExit, match="needs --answer-key-rows FILE as well: a dump of `answer_key` made with "
+                                             "--dump-answer-key"):  # fmt: skip
+            evaluate.main([flag, str(files[flag])])
+
+
+def test_help_lists_the_answer_key_options_and_no_incident_options(capsys):
+    from scripts import evaluate
+
+    with pytest.raises(SystemExit):
+        evaluate.main(["--help"])
+    text = capsys.readouterr().out
+    assert all(flag in text for flag in ("--answer-key-topic", "--answer-key-rows", "--dump-answer-key"))
+    assert "--incidents" not in text and "--dump-incidents" not in text
+
+
+# --- ticket_decisions is an upsert table (D-076) ----------------------------------------------
+
+
+def _kafka(monkeypatch, topics):
+    """Fake what `evaluate._read_table` reads over Kafka (the network boundary, below the upsert
+    semantics): `topics` maps a topic to its records as `read_topic(..., keys=True)` returns them,
+    keys and tombstones included. Read without keys, a topic gives its values and no tombstone. A
+    topic not listed doesn't exist. Returns the (topic, keys) of every read."""
+    from scripts.common import credentials, topic_reader
+    from scripts.common.topic_reader import KAFKA_KEY, TOMBSTONE
+
+    reads = []
+
+    def read_topic(card, topic, *, timestamps=False, keys=False):
+        reads.append((topic, keys))
+        if topic not in topics:
+            raise topic_reader.TopicNotFound(topic)
+        if keys:
+            return [dict(r) for r in topics[topic]]
+        return [{k: v for k, v in r.items() if k != KAFKA_KEY} for r in topics[topic] if not r.get(TOMBSTONE)]
+
+    monkeypatch.setattr(topic_reader, "read_topic", read_topic)
+    monkeypatch.setattr(credentials, "load_card", lambda creds, root: (None, {}))
+    return reads
+
+
+def _keyed(record: dict) -> dict:
+    """A ticket_decisions record as read_topic(keys=True) hands it over: the value (every column,
+    'value.fields-include' = 'all') and its Avro key, (event_time, ticket_id)."""
+    from scripts.common.topic_reader import KAFKA_KEY
+
+    return {**record, KAFKA_KEY: {"event_time": record["event_time"], "ticket_id": record["ticket_id"]}}
+
+
+def _tombstone(record: dict) -> dict:
+    """`uv run reset`'s tombstone for a ticket_decisions record's key."""
+    from scripts.common.topic_reader import KAFKA_KEY, TOMBSTONE
+
+    return {TOMBSTONE: True, KAFKA_KEY: {"event_time": record["event_time"], "ticket_id": record["ticket_id"]}}
+
+
+def test_ticket_decisions_is_read_as_an_upsert_table_and_its_dump_holds_the_rows(monkeypatch, capsys, tmp_path):
+    """The short run's nine answers, then: ticket 1's answer overwritten with a wrong one by a 5.3
+    INSERT started again without a reset; ticket 2's tombstoned by a reset and never written
+    again; ticket 3's tombstoned and written again by the replay, 20 s later. Each ticket is
+    scored on its row: the latest value, and its Kafka timestamp."""
+    import json
+
+    from scripts import evaluate
+
+    tables = _run_tables()
+    first = {r["ticket_id"]: r for r in tables["ticket_decisions"]}
+    again = {**first[_id(1)], "action": ROLLBACK, "kafka_timestamp": iso(T0 + 400)}
+    replay = {**first[_id(3)], "kafka_timestamp": iso(T0 + 30 + 30)}
+    records = [_keyed(r) for r in tables["ticket_decisions"]]
+    records += [_keyed(again), _tombstone(first[_id(2)]), _tombstone(first[_id(3)]), _keyed(replay)]
+    reads = _kafka(monkeypatch, {**tables, "ticket_decisions": records})
+    dump = tmp_path / "ticket_decisions.jsonl"
+    online = _main_over(evaluate, capsys, ["--dump-ticket-decisions", str(dump)])
+    assert {topic for topic, keys in reads if keys} == {"ticket_decisions"}
+    assert "Wrote 8 rows to" in online  # nine answers, one deleted for good
+    assert "9 to answer: 8 answered, 7 with the expected action" in online
+    assert f"Not answered: {_id(2)}" in online
+    assert f"{_id(1)} expected SCALE_OUT, got ROLLBACK" in online
+    assert "verdict → action 6.0 s" in online  # the median: ticket 1's overwrite and 3's replay took longer
+
+    rows = [json.loads(line) for line in dump.read_text().splitlines()]
+    assert [r["ticket_id"] for r in rows] == [_id(n) for n in (4, 5, 6, 7, 8, 9, 1, 3)]  # as last written
+    assert {k for r in rows for k in r} == {*first[_id(1)]}  # the columns and the Kafka timestamp, no key
+    assert rows[-2]["action"] == ROLLBACK and rows[-1]["kafka_timestamp"] == iso(T0 + 60)
+
+
+def _main_over(evaluate, capsys, argv=()):
+    """Run `evaluate` over the faked Kafka reads, the short run's range."""
+    evaluate.main(["--to", iso(T0 + 1000), *argv])
+    return " ".join(capsys.readouterr().out.split())

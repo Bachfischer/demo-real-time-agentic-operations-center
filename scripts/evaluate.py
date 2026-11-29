@@ -1,9 +1,15 @@
 """`uv run evaluate` — developer tool (not part of the walkthrough) that compares the
-pipeline's output against the generator's incident ground truth.
+pipeline's output against the generator's ground truth, `answer_key`.
+
+The ground truth for both halves is `answer_key` (D-076), which ops-sim writes, read once: its
+web-gateway and payments records are the incidents the detection and decision halves score
+against, and its checkout records the truly HIGH tickets the ticket half scores against. It
+replaced `service_incidents` (D-046) and `ticket_answer_key` (D-068). It has findings too, but
+`evaluate` has no CVE half.
 
 Detection half (Phase 3): reads `service_health` and `service_error_rate` (lab 2.2,
 web-gateway, D-067) over Kafka (no Flink statement, no cost), compares them with the
-generator's ground truth in `service_incidents` (D-046), and prints:
+incidents, and prints:
 
 - pipeline checks per service: rows, duplicate or missing windows, warm-up rows;
 - per incident: whether and when it was detected (window number after onset), with
@@ -17,14 +23,16 @@ agent INSERTs run), it also reads that and prints:
 
 - per agent: how many decisions, how many carry a valid action, routing errors;
 - per incident: the recommended action against the expected one, with the target;
-- routing and coverage: one agent per window, and agent calls against anomalous rows, each
-  answered by its table's agent with the trigger its 4.3 INSERT works out (D-072).
+- coverage: agent calls against anomalous rows, each answered by its table's agent with the
+  trigger its 4.3 INSERT works out (D-072).
 
-Ticket half (D-068): if `support_tickets` and `ticket_answer_key` have rows (ops-sim writes
-both), it also reads `p1_tickets` (lab 5.1), `ticket_triage` (lab 5.2) and `ticket_decisions`
-(lab 5.3), and prints a "Tickets" section for the P1 tickets created in the scored range:
+Ticket half (D-068): if `support_tickets` and `answer_key` have rows (ops-sim writes both), it
+also reads `p1_tickets` (lab 5.1), `ticket_triage` (lab 5.2) and `ticket_decisions` (lab 5.3),
+and prints a "Tickets" section for the P1 tickets created in the scored range:
 
-- classification: true severity by verdict, with INVALID and never-classified counts;
+- classification: true severity by verdict, with INVALID and never-classified counts. A ticket
+  is really HIGH when `answer_key` has a record for it and really LOW when it has none (D-076),
+  so an answer key with no checkout record in range is no error: every ticket is LOW;
 - response: for really-HIGH tickets classified HIGH, answered or not and the expected action or
   not; answers to really-LOW tickets (unexpected) and to tickets with no HIGH verdict (routing
   errors);
@@ -35,24 +43,29 @@ both), it also reads `p1_tickets` (lab 5.1), `ticket_triage` (lab 5.2) and `tick
 
 Each use case has its own decisions table (D-073), so the metric decision half reads only the
 4.3 agents' answers and the ticket half only the responder's: neither has to sort out the
-other's rows. A missing or empty ticket table gets a hint naming what fills it. Each half runs
-without the other's tables: with no metric rows, the tickets set the scored range by the same
-rule (the last `--minutes`, ending 100 s before the newest).
+other's rows. Both tables are upsert tables (D-076), read as Flink reads them: the latest value
+per key (`remediation_decisions` by window and service, `ticket_decisions` by ticket), with the
+keys `uv run reset` tombstoned dropped. So a window or a ticket has one decision at most, and an
+INSERT started again without a reset has overwritten its first answers rather than added more.
+A missing or empty ticket table gets a hint naming what fills it. Each half runs without the
+other's tables: with no metric rows, the tickets set the scored range by the same rule (the
+last `--minutes`, ending 100 s before the newest).
 
 Offline: `--dump FILE` saves the rows it read as JSONL; `--rows FILE` evaluates such a
 file without connecting (so a run can be shared and re-scored without credentials).
 `--dump-error-rate` / `--error-rate-rows` do the same for `service_error_rate`,
-`--dump-decisions` / `--decision-rows` for `remediation_decisions`,
-`--dump-incidents` / `--incidents` for `service_incidents`, and `--dump-tickets` /
-`--ticket-rows`, `--dump-answer-key` / `--answer-key-rows`, `--dump-p1-tickets` /
-`--p1-ticket-rows`, `--dump-triage` / `--triage-rows` and `--dump-ticket-decisions` /
-`--ticket-decision-rows` for the five ticket tables (each also has a `--…-topic` override).
-`--rows` or `--ticket-rows` means offline: nothing is read over Kafka. Offline, metric rows
-need `--incidents`: there is no other ground truth. Either detection table may be missing (the
-other is scored alone); with neither and no tickets, there is nothing to score. Records read
-over Kafka carry their Kafka timestamp (`kafka_timestamp`), and a dump keeps it. Definitions
-are in `scripts/evaluation/detection.py` (D-021), `scripts/evaluation/decisions.py` (D-032) and
-`scripts/evaluation/tickets.py` (D-068, D-073).
+`--dump-decisions` / `--decision-rows` for `remediation_decisions`, `--dump-answer-key` /
+`--answer-key-rows` for `answer_key` (every record, for both halves), and `--dump-tickets` /
+`--ticket-rows`, `--dump-p1-tickets` / `--p1-ticket-rows`, `--dump-triage` / `--triage-rows`
+and `--dump-ticket-decisions` / `--ticket-decision-rows` for the four ticket tables (each also
+has a `--…-topic` override, `answer_key` too). A dump of a decision table holds its rows after
+upsert semantics, so reading it back needs no keys. `--rows` or `--ticket-rows` means offline:
+nothing is read over Kafka. Offline, either needs `--answer-key-rows`: there is no other ground
+truth. Either detection table may be missing (the other is scored alone); with neither and no
+tickets, there is nothing to score. Records read over Kafka carry their Kafka timestamp
+(`kafka_timestamp`), and a dump keeps it. Definitions are in `scripts/evaluation/detection.py`
+(D-021), `scripts/evaluation/decisions.py` (D-032) and `scripts/evaluation/tickets.py` (D-068,
+D-073).
 """
 
 from __future__ import annotations
@@ -85,7 +98,6 @@ from scripts.evaluation.detection import (
     UNLOGGED_TAIL_SECONDS,
     DetectionReport,
     HealthRow,
-    Incident,
     default_range,
     incidents_from_records,
     merge_rows,
@@ -102,12 +114,12 @@ from scripts.evaluation.tickets import (
     RESPONDER_TARGET,
     TICKET_DECISIONS,
     TICKET_TRIAGE,
-    AnswerKey,
     Ticket,
     TicketDecision,
     TicketReport,
     TicketTables,
     Triage,
+    answer_keys_from_records,
     score_tickets,
 )
 from scripts.evaluation.tickets import default_range as ticket_default_range
@@ -115,9 +127,8 @@ from scripts.evaluation.tickets import default_range as ticket_default_range
 SERVICE_HEALTH = "service_health"
 SERVICE_ERROR_RATE = "service_error_rate"
 REMEDIATION_DECISIONS = "remediation_decisions"
-SERVICE_INCIDENTS = "service_incidents"
+ANSWER_KEY = "answer_key"  # D-076: the ground truth for both halves
 SUPPORT_TICKETS = "support_tickets"
-TICKET_ANSWER_KEY = "ticket_answer_key"
 OPS_SIM = "Run ops-sim"
 FILL_P1_TICKETS = "Run the INSERT in sql/5.1_p1_tickets.sql"
 FILL_TICKET_TRIAGE = "Run the INSERT in sql/5.2_insert_ticket_classifier.sql"
@@ -145,8 +156,17 @@ def _parse_args(argv):
     p.add_argument("--to", dest="range_to", help="range end, ISO-8601 UTC (default: 100 s before the newest row)")
     p.add_argument("--topic", default=SERVICE_HEALTH, help="table to score (default: service_health)")
     p.add_argument("--creds", help="credential card (default: the active card)")
-    p.add_argument("--incidents", help="score against this JSONL dump of service_incidents instead of reading Kafka")
-    p.add_argument("--dump-incidents", help="also write the incident records read to this JSONL file")
+    # One answer key for both halves (D-076): the incidents and the truly HIGH tickets.
+    p.add_argument(
+        "--answer-key-topic",
+        default=ANSWER_KEY,
+        help=f"the ground truth: incidents and truly HIGH tickets (default: {ANSWER_KEY})",
+    )
+    p.add_argument(
+        "--answer-key-rows",
+        help=f"score against this JSONL dump of {ANSWER_KEY} instead of reading Kafka (needed offline)",
+    )
+    p.add_argument("--dump-answer-key", help=f"also write the {ANSWER_KEY} records read to this JSONL file")
     p.add_argument("--dump", help="also write the rows read to this JSONL file")
     p.add_argument("--rows", help="evaluate this JSONL dump instead of reading Kafka")
     p.add_argument(
@@ -163,18 +183,23 @@ def _parse_args(argv):
         help=f"the metric agents' table of decisions (default: {REMEDIATION_DECISIONS})",
     )
     p.add_argument("--decision-rows", help="score this JSONL dump of metric decisions instead of reading Kafka")
-    p.add_argument("--dump-decisions", help="also write the metric decisions read to this JSONL file")
+    p.add_argument(
+        "--dump-decisions",
+        help="also write the metric decisions to this JSONL file: the table's rows after upsert semantics "
+        "(the latest value per key, tombstoned keys left out, D-076)",
+    )
     p.add_argument("--no-decisions", action="store_true", help="skip the metric decision half")
-    for name, topic, rows, dump in (
-        ("tickets", SUPPORT_TICKETS, "--ticket-rows", "--dump-tickets"),
-        ("answer-key", TICKET_ANSWER_KEY, "--answer-key-rows", "--dump-answer-key"),
-        ("p1-tickets", P1_TICKETS, "--p1-ticket-rows", "--dump-p1-tickets"),
-        ("triage", TICKET_TRIAGE, "--triage-rows", "--dump-triage"),
-        ("ticket-decisions", TICKET_DECISIONS, "--ticket-decision-rows", "--dump-ticket-decisions"),
+    # The responder's table is an upsert table (D-076): its dump holds its rows, not every record read.
+    upserted = "rows after upsert semantics (the latest value per key, tombstoned keys left out, D-076)"
+    for name, topic, rows, dump, kept in (
+        ("tickets", SUPPORT_TICKETS, "--ticket-rows", "--dump-tickets", "records read"),
+        ("p1-tickets", P1_TICKETS, "--p1-ticket-rows", "--dump-p1-tickets", "records read"),
+        ("triage", TICKET_TRIAGE, "--triage-rows", "--dump-triage", "records read"),
+        ("ticket-decisions", TICKET_DECISIONS, "--ticket-decision-rows", "--dump-ticket-decisions", upserted),
     ):
         p.add_argument(f"--{name}-topic", default=topic, help=f"ticket table (default: {topic})")
         p.add_argument(rows, help=f"score this JSONL dump of {topic} instead of reading Kafka")
-        p.add_argument(dump, help=f"also write the {topic} records read to this JSONL file")
+        p.add_argument(dump, help=f"also write the {topic} {kept} to this JSONL file")
     p.add_argument(
         "--details",
         action="store_true",
@@ -200,17 +225,25 @@ def _dump(records: list[dict], path: str) -> None:
     console.print(f"Wrote {len(records)} rows to {path}")
 
 
-def _read_table(topic: str, creds, root: Path) -> list[dict] | None:
-    """Read a table over Kafka. None when it doesn't exist yet."""
+def _read_table(topic: str, creds, root: Path, upsert: bool = False) -> list[dict] | None:
+    """Read a table over Kafka. None when it doesn't exist yet.
+
+    With `upsert`, the table is an upsert table, one of the decision tables (D-076), and what
+    comes back is its rows as Flink reads them: the latest value per key, and no row for a key
+    whose latest record is a tombstone (`latest_per_key`). Each row keeps the Kafka timestamp of
+    the record that wrote it."""
     from scripts.common.credentials import load_card
-    from scripts.common.topic_reader import TopicNotFound, read_topic
+    from scripts.common.topic_reader import TopicNotFound, latest_per_key, read_topic
 
     _, card = load_card(creds, root)
     with console.status(f"Reading {topic} …"):
         try:
-            records = read_topic(card, topic, timestamps=True)  # the ticket timings need them (D-068)
+            # The ticket timings need the Kafka timestamps (D-068); an upsert table needs its keys.
+            records = read_topic(card, topic, timestamps=True, keys=upsert)
         except TopicNotFound:
             return None
+    if upsert:
+        records = latest_per_key(records)
     return [jsonable(r) for r in records]
 
 
@@ -258,22 +291,26 @@ def _load_error_rate_rows(args, root: Path) -> list[dict]:
     return records
 
 
-def _load_incidents(args, root: Path) -> tuple[list[Incident], str]:
-    """The ended incidents to score against, and where they came from (D-046)."""
-    if args.incidents:
-        return incidents_from_records(_read_jsonl(args.incidents)), args.incidents
-    if _offline(args):
+def _load_answer_key(args, root: Path) -> list[dict] | None:
+    """Every `answer_key` record (D-076), read once and given to both halves: the metric half
+    takes its incidents (`incidents_from_records`), the ticket half its truly HIGH tickets
+    (`answer_keys_from_records`). None when the topic doesn't exist; a missing or empty topic is
+    warned once here, and leaves the metric half with no incidents and the ticket half skipped.
+
+    Offline it needs --answer-key-rows, whichever half runs: nothing else holds the ground truth."""
+    if args.answer_key_rows:
+        records = _read_jsonl(args.answer_key_rows)
+    elif _offline(args):
         raise SystemExit(
-            "Scoring a dump is offline, so it needs --incidents FILE as well: a dump of "
-            f"`{SERVICE_INCIDENTS}` made with --dump-incidents."
+            "Scoring a dump is offline, so it needs --answer-key-rows FILE as well: a dump of "
+            f"`{args.answer_key_topic}` made with --dump-answer-key."
         )
-    records = _read_table(SERVICE_INCIDENTS, args.creds, root)
-    if records is None:
-        console.print(f"[yellow]`{SERVICE_INCIDENTS}` doesn't exist yet, so there is no ground truth.[/yellow]")
-        return [], SERVICE_INCIDENTS
-    if args.dump_incidents:
-        _dump(records, args.dump_incidents)
-    return incidents_from_records(records), SERVICE_INCIDENTS
+    else:
+        records = _read_table(args.answer_key_topic, args.creds, root)
+        if records is not None and args.dump_answer_key:
+            _dump(records, args.dump_answer_key)
+    _has_rows(args.answer_key_topic, records, OPS_SIM)
+    return records
 
 
 def _load_decisions(args, root: Path) -> list[dict] | None:
@@ -281,27 +318,32 @@ def _load_decisions(args, root: Path) -> list[dict] | None:
     half doesn't apply.
 
     The table always exists (the platform team creates it, D-050), so an empty topic means
-    "the agents haven't answered yet" and is treated like a missing one."""
+    "the agents haven't answered yet" and is treated like a missing one. It is an upsert table
+    (D-076), so it is read as one, and its dump holds those rows: a topic whose every key was
+    tombstoned by a reset has none, and counts as empty too."""
     if args.no_decisions:
         return None
     if args.decision_rows:
         return _read_jsonl(args.decision_rows) or None
     if _offline(args):
         return None
-    records = _read_table(args.decisions_topic, args.creds, root)
+    records = _read_table(args.decisions_topic, args.creds, root, upsert=True)
     if records and args.dump_decisions:
         _dump(records, args.dump_decisions)
     return records or None
 
 
-def _load_ticket_table(args, root: Path, topic: str, rows: str | None, dump: str | None) -> list[dict] | None:
+def _load_ticket_table(
+    args, root: Path, topic: str, rows: str | None, dump: str | None, upsert: bool = False
+) -> list[dict] | None:
     """One ticket table's records; None when the topic doesn't exist, and [] offline without
-    its dump."""
+    its dump. With `upsert` (`ticket_decisions`, D-076), the table's rows after upsert semantics,
+    which its dump holds too."""
     if rows:
         return _read_jsonl(rows)
     if _offline(args):
         return []
-    records = _read_table(topic, args.creds, root)
+    records = _read_table(topic, args.creds, root, upsert=upsert)
     if records is not None and dump:
         _dump(records, dump)
     return records
@@ -319,32 +361,36 @@ def _has_rows(topic: str, records: list[dict] | None, fill: str) -> bool:
     return bool(records)
 
 
-def _load_tickets(args, root: Path) -> TicketTables | None:
-    """The ticket tables, or None when the ticket half can't run: it needs the tickets and
-    their answer key, as the detection half needs `service_incidents`. `p1_tickets`,
-    `ticket_triage` and `ticket_decisions` may be missing or empty (each warned): the tickets
-    are then unrouted, never classified or never answered. A stack applied before D-073 has no
-    `ticket_decisions` yet, and gets the re-apply hint."""
+def _load_filed_tickets(args, root: Path) -> list[dict] | None:
+    """The `support_tickets` records, what ops-sim filed; None when the ticket half can't run
+    (warned)."""
     if _offline(args) and not args.ticket_rows:
         console.print("[dim]No --ticket-rows dump of support_tickets: the ticket half is skipped.[/dim]")
         return None
     tickets = _load_ticket_table(args, root, args.tickets_topic, args.ticket_rows, args.dump_tickets)
-    if not _has_rows(args.tickets_topic, tickets, OPS_SIM):
-        return None
-    keys = _load_ticket_table(args, root, args.answer_key_topic, args.answer_key_rows, args.dump_answer_key)
-    if not _has_rows(args.answer_key_topic, keys, OPS_SIM):
+    return tickets if _has_rows(args.tickets_topic, tickets, OPS_SIM) else None
+
+
+def _load_tickets(args, root: Path, filed: list[dict] | None, answer_key: list[dict] | None) -> TicketTables | None:
+    """The ticket tables, or None when the ticket half can't run: it needs the filed tickets and
+    an answer key with rows. The answer key may hold no checkout record at all: every ticket is
+    then LOW (D-076), which is a run to score, not a missing table. `p1_tickets`,
+    `ticket_triage` and `ticket_decisions` may be missing or empty (each warned): the tickets
+    are then unrouted, never classified or never answered. A stack applied before D-073 has no
+    `ticket_decisions` yet, and gets the re-apply hint."""
+    if filed is None or not answer_key:
         return None
     p1 = _load_ticket_table(args, root, args.p1_tickets_topic, args.p1_ticket_rows, args.dump_p1_tickets)
     _has_rows(args.p1_tickets_topic, p1, FILL_P1_TICKETS)
     triage = _load_ticket_table(args, root, args.triage_topic, args.triage_rows, args.dump_triage)
     _has_rows(args.triage_topic, triage, FILL_TICKET_TRIAGE)
     decisions = _load_ticket_table(
-        args, root, args.ticket_decisions_topic, args.ticket_decision_rows, args.dump_ticket_decisions
+        args, root, args.ticket_decisions_topic, args.ticket_decision_rows, args.dump_ticket_decisions, upsert=True
     )
     _has_rows(args.ticket_decisions_topic, decisions, FILL_TICKET_DECISIONS)
     return TicketTables(
-        tickets=[Ticket.from_record(r) for r in tickets],
-        answer_keys=[AnswerKey.from_record(r) for r in keys],
+        tickets=[Ticket.from_record(r) for r in filed],
+        answer_keys=answer_keys_from_records(answer_key),
         p1_rows=[Ticket.from_record(r) for r in p1 or []],
         triage=[Triage.from_record(r) for r in triage or []],
         decisions=[TicketDecision.from_record(r) for r in decisions or []],
@@ -355,7 +401,12 @@ def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     root = get_project_root()
     records, error_records = _load_rows(args, root), _load_error_rate_rows(args, root)
-    tickets = _load_tickets(args, root)
+    # The answer key is read after the tickets it judges: ops-sim writes a HIGH ticket's record on
+    # the ticket's own tick, so every ticket read already has its record, and a missing one means
+    # LOW (D-076).
+    filed = _load_filed_tickets(args, root)
+    answer_key = _load_answer_key(args, root)
+    tickets = _load_tickets(args, root, filed, answer_key)
     if not records and not error_records and tickets is None:
         raise SystemExit(f"Neither `{args.topic}`, `{args.error_rate_topic}` nor `{args.tickets_topic}` has rows yet.")
     rows = merge_rows([HealthRow.from_record(r) for r in records], [HealthRow.from_record(r) for r in error_records])
@@ -375,7 +426,7 @@ def main(argv: list[str] | None = None) -> None:
         range_from = epoch_seconds(args.range_from)
 
     if rows:
-        incidents, gt_source = _load_incidents(args, root)
+        incidents, gt_source = incidents_from_records(answer_key or []), args.answer_key_rows or args.answer_key_topic
         report = score(rows, incidents, range_from, range_to)
         tables = ((args.rows or args.topic, records), (args.error_rate_rows or args.error_rate_topic, error_records))
         sources = [s for s, recs in tables if recs]
@@ -524,7 +575,9 @@ def _render_decisions(rep: DecisionReport, source: str, details: bool) -> None:
         "(INVALID covers a failed call or an answer outside the set). routing errors = "
         "the trigger belongs to another agent: ERROR_RATE_HIGH to release_agent, LATENCY_HIGH, "
         "TRAFFIC_HIGH and TRAFFIC_LOW to health_agent (D-072). Every answer from an agent that no "
-        "longer exists, such as one from a statement an older lab 4.3 left running, is one.[/dim]\n"
+        "longer exists, such as one from a statement an older lab 4.3 left running, is one. The "
+        "table keeps one decision per window, the last written (D-076), so such an answer replaces "
+        "the right agent's.[/dim]\n"
     )
 
     t = Table(title="Incidents (decisions)", title_justify="left")
@@ -584,14 +637,7 @@ def _render_decisions(rep: DecisionReport, source: str, details: bool) -> None:
             )
 
     cov = rep.coverage
-    console.print("\n[bold]Routing and coverage[/bold]")
-    console.print(
-        f"  One agent per window: {_ok(not rep.two_agents)} ({len(rep.two_agents)} windows reached two agents)"
-    )
-    console.print(
-        "    [dim]each agent reads its own table, and the two hold different services: a window "
-        "two agents answered means the 4.3 INSERTs drifted apart, or an older one still runs.[/dim]"
-    )
+    console.print("\n[bold]Coverage[/bold]")
     console.print(
         f"  Agent calls track anomalies: {cov.decided}/{cov.expected} anomalous rows have a decision "
         f"with the right agent and trigger, out of {cov.total_rows} rows"
@@ -613,8 +659,6 @@ def _render_decisions(rep: DecisionReport, source: str, details: bool) -> None:
             f"  [red]Decisions no anomalous row called for (a normal row, or the wrong agent or trigger "
             f"for it): {len(cov.unexpected)}[/red]"
         )
-    if cov.duplicates:
-        console.print(f"  [yellow]Duplicate decisions (same window and agent): {len(cov.duplicates)}[/yellow]")
 
     if rep.outside:
         actions = Counter(d.action for d in rep.outside)
@@ -630,7 +674,6 @@ def _render_decisions(rep: DecisionReport, source: str, details: bool) -> None:
         f"(target ≥ {VALID_ACTION_TARGET:.0%})"
     )
     console.print(f"  Action matches ground truth: {sum(i.matched for i in scored)}/{len(scored)} incidents")
-    console.print(f"  One agent per window: {_ok(not rep.two_agents)}")
 
 
 def _render_tickets(rep: TicketReport, source: str, total_read: int, details: bool) -> None:
@@ -694,7 +737,7 @@ def _render_tickets(rep: TicketReport, source: str, total_read: int, details: bo
         console.print("\n[bold]Wrong verdicts[/bold] (true severity vs verdict, with the classifier's own words)")
         for r in wrong if details else wrong[:10]:
             got = "never classified" if r.verdict is None else f"got {r.verdict}"
-            console.print(f"  [red]{r.ticket.ticket_id}[/red] really {r.truth.true_severity}, {got}: "
+            console.print(f"  [red]{r.ticket.ticket_id}[/red] really {r.truth}, {got}: "
                           f"{r.ticket.subject or '-'}")  # fmt: skip
             if r.triage is not None:
                 console.print(f"    reason: {r.triage.reason or '-'}")
@@ -704,7 +747,7 @@ def _render_tickets(rep: TicketReport, source: str, total_read: int, details: bo
     if wrong_actions:
         console.print("\n[bold]Wrong actions[/bold] (expected vs recommended, with the responder's own words)")
         for r in wrong_actions if details else wrong_actions[:10]:
-            console.print(f"  [red]{r.ticket.ticket_id}[/red] expected {r.truth.expected_action}, got "
+            console.print(f"  [red]{r.ticket.ticket_id}[/red] expected {r.expected_action}, got "
                           f"{r.decision.action}: {r.ticket.subject or '-'}")  # fmt: skip
             console.print(f"    reason: {r.decision.reason or '-'}")
             if details:
@@ -734,10 +777,6 @@ def _render_tickets(rep: TicketReport, source: str, total_read: int, details: bo
 
 def _ids(decisions: list[TicketDecision]) -> str:
     return f" ({', '.join(d.ticket_id for d in decisions)})" if decisions else ""
-
-
-def _ok(passed: bool) -> str:
-    return "[green]yes[/green]" if passed else "[red]no[/red]"
 
 
 def _target_low(value: float, target: float, fmt: str) -> str:

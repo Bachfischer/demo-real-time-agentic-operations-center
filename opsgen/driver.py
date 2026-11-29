@@ -57,8 +57,8 @@ def tick_once(
 
     `show_records` names a service (`--show-records`). For a metric service, on the first
     tick and then every REEMIT_INTERVAL (5 s, with the deployment heartbeat), its
-    service_metrics record goes to stderr as sent. For checkout, every ticket and its
-    answer-key record go to stderr as they are produced (D-068)."""
+    service_metrics record goes to stderr as sent. For checkout, every ticket, and a truly
+    HIGH one's answer-key record, go to stderr as they are produced (D-068, D-076)."""
     metrics, deps, events, new_tickets, new_findings = sim.tick(now, decisions.drain() if decisions is not None else ())
     if deps:
         sink.emit_deployments(deps)
@@ -71,8 +71,8 @@ def tick_once(
     for ev in events:
         sink.emit_event(ev)
         if ev.incident is not None:
-            # Two records per incident: one at start (ended_at null) and one
-            # at end (both timestamps), tied by incident_id.
+            # Two answer_key records per incident: one at start (ended_at null) and
+            # one at end (both timestamps), tied by trace_id, the incident id (D-076).
             if ev.kind == "incident_start":
                 sink.emit_incident(start_record(ev.incident, ev.now))
             elif ev.kind == "incident_end":
@@ -82,8 +82,8 @@ def tick_once(
         if show_records in TICKET_SERVICES:
             for t in new_tickets:
                 sys.stderr.write(format_record("support_tickets", t.ticket, now) + "\n")
-                key = t.answer_key["ticket_id"]
-                sys.stderr.write(format_record("ticket_answer_key", t.answer_key, now, key=key) + "\n")
+                if (key := t.answer_key) is not None:
+                    sys.stderr.write(format_record("answer_key", key, now, key=key["trace_id"]) + "\n")
             sys.stderr.flush()
     if new_findings:
         sink.emit_findings(new_findings)
@@ -157,9 +157,10 @@ def schedule_settings(config: Config) -> str:
 
 def _ticket_summary(drawn: list[tickets.NewTicket], minutes: float) -> list[str]:
     """The `--simulate` closing lines: tickets by priority and true severity, and the HIGH
-    ones by expected action (D-068)."""
-    by = Counter((t.ticket["priority"], t.answer_key["true_severity"]) for t in drawn)
-    actions = Counter(t.answer_key["expected_action"] for t in drawn if t.answer_key["true_severity"] == tickets.HIGH)
+    ones by expected action (D-068). They count the truth the clock keeps, LOW tickets
+    included, which publish no answer-key record (D-076)."""
+    by = Counter((t.ticket["priority"], t.true_severity) for t in drawn)
+    actions = Counter(t.expected_action for t in drawn if t.true_severity == tickets.HIGH)
     per_minute = len(drawn) / minutes if minutes else 0.0
     return [
         f"# tickets: {len(drawn)} in {minutes:g} min, {per_minute:.1f} a minute",
@@ -171,7 +172,7 @@ def _ticket_summary(drawn: list[tickets.NewTicket], minutes: float) -> list[str]
 def _finding_summary(drawn: list[findings.NewFinding], minutes: float) -> list[str]:
     """The `--simulate` closing lines for the scan clock: findings a minute, and the critical
     ones by expected action (D-070)."""
-    actions = Counter(f.answer_key["expected_action"] for f in drawn)
+    actions = Counter(f.expected_action for f in drawn)
     critical = actions[findings.PATCH] + actions[findings.DISMISS]
     per_minute = len(drawn) / minutes if minutes else 0.0
     return [

@@ -6,6 +6,15 @@
 -- rows and web-gateway 60 service_error_rate rows per 10 quiet minutes, and quiet windows
 -- should cost no agent calls at all (D-067, D-068).
 --
+-- The three decision tables are upsert tables, keyed by window, ticket or finding (D-076). So
+-- their totals, `metric agent decisions`, `ticket decisions`, `patch_decisions rows` and the two
+-- PATCH counts, count keys: the latest decision on each window, ticket or finding, not agent
+-- calls. Over one run on empty topics the two are the same. An agent INSERT started again
+-- without a reset calls its agent again for every row it replays, but it overwrites its
+-- decisions, so these totals don't grow; the other tables are append tables, whose counts do
+-- grow when their INSERT runs twice. `uv run reset` writes a tombstone for every decision,
+-- which takes these totals back to zero.
+--
 -- The ticket legs (D-068) cost one call per ticket that reaches them: the classifier one per
 -- P1 ticket (`ticket_triage rows` tracks `p1_tickets rows`, about 1.2 a minute), the
 -- responder one per HIGH verdict (`ticket decisions`, the rows of ticket_decisions, the
@@ -53,7 +62,7 @@ SELECT 'HIGH service_error_rate rows (one expected agent call each)', CAST(SUM(
 ) AS BIGINT)
 FROM `service_error_rate` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
-SELECT 'metric agent decisions', COUNT(*)
+SELECT 'metric agent decisions (the latest per window, not calls)', COUNT(*)
 FROM `remediation_decisions` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
 SELECT 'p1_tickets rows (one expected classifier call each)', COUNT(*)
@@ -67,16 +76,16 @@ SELECT 'HIGH ticket_triage rows (one expected responder call each)', CAST(SUM(
 ) AS BIGINT)
 FROM `ticket_triage` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
-SELECT 'ticket decisions', COUNT(*)
+SELECT 'ticket decisions (the latest per ticket, not calls)', COUNT(*)
 FROM `ticket_decisions` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
 SELECT 'critical_cves rows (one expected security agent call each)', COUNT(*)
 FROM `critical_cves` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
-SELECT 'patch_decisions rows (security agent calls)', COUNT(*)
+SELECT 'patch_decisions rows (the latest decision per finding, not calls)', COUNT(*)
 FROM `patch_decisions` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
 UNION ALL
-SELECT 'PATCH decisions (one expected patch agent call each)', CAST(SUM(
+SELECT 'PATCH decisions (at least one patch agent call each)', CAST(SUM(
   CASE WHEN `action` = 'PATCH' THEN 1 ELSE 0 END
 ) AS BIGINT)
 FROM `patch_decisions` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */

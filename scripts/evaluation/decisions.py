@@ -1,8 +1,11 @@
-"""Score `remediation_decisions` against the generator's ground truth (`service_incidents`)
-and against the `service_health` and `service_error_rate` rows the agents were supposed to see.
+"""Score `remediation_decisions` against the generator's ground truth (the incidents in
+`answer_key`, D-076) and against the `service_health` and `service_error_rate` rows the agents
+were supposed to see.
 The table holds the two lab 4.3 agents' decisions and nothing else: since D-073 each use case
 has its own decisions table, so the ticket responder (lab 5.3) writes `ticket_decisions`, which
-`tickets.py` scores.
+`tickets.py` scores. It is an upsert table keyed by `(window_end, service_name)` (D-076), and
+`evaluate` hands over its rows after upsert semantics: the latest value per key, the keys a
+reset tombstoned left out. So each window of a service has one decision at most.
 
 Pure functions over plain data, so they're unit-tested offline. The definitions (D-032)
 are:
@@ -16,15 +19,16 @@ are:
   decision whose agent doesn't match its trigger is a routing error, and so is every decision
   from an agent that no longer exists, such as one written by a statement left running from an
   older lab 4.3.
-  **One agent per window**: each metric agent reads its own table, the release agent
-  `service_error_rate` and the health agent `service_health`, and the two tables hold
-  different services (web-gateway, payments), so no (service, window) may appear under two
-  metric agents. One that does means the two 4.3 INSERTs have drifted apart, or an older one
-  still runs beside them.
-- **Coverage.** Every anomalous row should produce exactly one decision, from its table's
-  agent and with the trigger its 4.3 INSERT works out for it, and no other row should produce
-  any: agent calls track anomalies, not windows. A `service_health` row flagged in latency or
-  traffic *expects* a health agent decision whose trigger puts traffic first: `TRAFFIC_LOW`
+  The key rules out what was checked here before D-076: a window two agents answered, and a
+  decision written twice for one window, can't be in the rows any more, since a second write
+  for a key replaces the first. So those two counts are gone. The checks on the one row left
+  still hold, and can still fail: an older statement's answer written after the right agent's
+  replaces it, and is a routing error when its agent doesn't own its trigger, and unexpected in
+  coverage (below), where the row it answered then counts as missing.
+- **Coverage.** Every anomalous row should produce a decision, from its table's agent and with
+  the trigger its 4.3 INSERT works out for it, and no other row should produce any: agent calls
+  track anomalies, not windows. A `service_health` row flagged in latency or traffic
+  *expects* a health agent decision whose trigger puts traffic first: `TRAFFIC_LOW`
   when `traffic_status` is LOW, `TRAFFIC_HIGH` when it is HIGH, and `LATENCY_HIGH` only when
   traffic is not flagged. A `service_error_rate` row whose `error_status` is HIGH expects a
   release agent decision, `ERROR_RATE_HIGH`. Since D-072 one agent answers both kinds of
@@ -254,7 +258,6 @@ class Coverage:
     # Decisions no anomalous row called for: on a row that was not anomalous, or with the wrong
     # agent or the wrong trigger for the row.
     unexpected: list[DecisionRow] = field(default_factory=list)
-    duplicates: list[tuple[str, float, str]] = field(default_factory=list)  # service, window_end, agent
     total_rows: int = 0  # all health rows in range, to contrast calls with windows
 
 
@@ -268,7 +271,6 @@ class DecisionReport:
     incidents: list[IncidentDecisions]
     outside: list[DecisionRow]
     coverage: Coverage
-    two_agents: list[Key]  # (service, window_end) answered by more than one metric agent
     bad_targets: list[DecisionRow]  # wrong version, or a target that shouldn't be there
     health: dict[Key, HealthRow] = field(default_factory=dict)
 
@@ -304,13 +306,6 @@ def score_decisions(
         a.routing_errors += int(not d.routed_correctly)
         a.actions[d.action] += 1
 
-    by_window: dict[Key, list[DecisionRow]] = {}
-    for d in scoped:
-        by_window.setdefault(d.key, []).append(d)
-    # One agent per window (D-072): each agent reads its own table, and the tables hold
-    # different services.
-    two_agents = sorted(k for k, ds in by_window.items() if len({d.agent_name for d in ds}) > 1)
-
     per_incident = []
     claimed: set[int] = set()
     for inc in incidents:
@@ -326,7 +321,7 @@ def score_decisions(
 
     bad_targets = [d for d in scoped if check_target(d, health.get(d.key)) is False]
 
-    coverage = _coverage(scoped, health_rows, by_window, range_from, range_to)
+    coverage = _coverage(scoped, health_rows, range_from, range_to)
     return DecisionReport(
         range_from=range_from,
         range_to=range_to,
@@ -336,19 +331,12 @@ def score_decisions(
         incidents=per_incident,
         outside=outside,
         coverage=coverage,
-        two_agents=two_agents,
         bad_targets=bad_targets,
         health=health,
     )
 
 
-def _coverage(
-    scoped: list[DecisionRow],
-    health_rows: list[HealthRow],
-    by_window: dict[Key, list[DecisionRow]],
-    range_from: float,
-    range_to: float,
-) -> Coverage:
+def _coverage(scoped: list[DecisionRow], health_rows: list[HealthRow], range_from: float, range_to: float) -> Coverage:
     cov = Coverage()
     in_range = [row.window_end for row in health_rows if range_from <= row.window_end < range_to]
     if not scoped or not in_range:
@@ -356,13 +344,6 @@ def _coverage(
     # The agents read their tables from the earliest offset (D-071), so every row in range was
     # offered to them, from before their creation too.
     cov.counted_from = min(in_range)
-    answered: set[tuple[str, float, str]] = set()
-    for key, ds in by_window.items():
-        for d in ds:
-            triple = (*key, d.agent_name)
-            if triple in answered:
-                cov.duplicates.append(triple)
-            answered.add(triple)
     # A decision answers a row only with the agent and the trigger the row calls for: since one
     # agent answers every payments anomaly (D-072), the trigger is what tells them apart.
     seen = {_call(d) for d in scoped}

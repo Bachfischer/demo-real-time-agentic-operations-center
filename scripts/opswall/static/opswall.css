@@ -84,6 +84,8 @@ body {
 .clock { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; }
 .updated { font-family: var(--mono); font-size: 13px; color: var(--text-2); white-space: nowrap; }
 .updated time { color: var(--text); }
+.diagram-link { font-size: 13px; font-weight: 500; color: var(--text-2); text-decoration: none; }
+.diagram-link:hover { color: var(--text); }
 .conn { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: var(--text-2); }
 .conn.live { color: var(--text); }
 .conn.offline { color: var(--crit); }
@@ -547,6 +549,23 @@ body {
 .jpush-a { animation: jpushA .6s cubic-bezier(.2, .8, .2, 1) .6s backwards; }
 .jpush-b { animation: jpushB .6s cubic-bezier(.2, .8, .2, 1) .6s backwards; }
 
+/* The score table under the rows (D-076): progress's four use cases and their Total. Plain for
+   now, in the rows' type and colours: the names in the text font, the counts in the mono, right
+   aligned, and the Total set apart by a stronger rule. */
+.score { padding: 20px 24px 18px; display: flex; flex-direction: column; gap: 14px; }
+.score-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 14px; }
+.score-head h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
+.score-head span { font-size: 13px; color: var(--text-2); }
+.score-table { width: 100%; max-width: 760px; border-collapse: collapse; font-size: 13px; }
+.score-table th, .score-table td { padding: 9px 12px; border-bottom: 1px solid var(--hairline); }
+.score-table :is(th, td):first-child { padding-left: 0; }
+.score-table :is(th, td):last-child { padding-right: 0; }
+.score-table th { text-align: left; font-weight: 500; color: var(--text-soft); }
+.score-table thead th { font-size: 12px; color: var(--text-2); }
+.score-table thead th + th { text-align: right; }
+.score-table td { text-align: right; font-family: var(--mono); color: var(--text); }
+.score-table tfoot :is(th, td) { border-top: 1px solid var(--line); border-bottom: 0; font-weight: 600; color: var(--text); }
+
 /* Tooltip */
 .tip {
   position: fixed; z-index: 50; pointer-events: none;
@@ -564,6 +583,28 @@ body {
 .tip .rule { display: block; height: 1px; margin: 7px 0 6px; background: var(--line); }
 
 :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+
+/* The data-flow diagram over the whole window (D-075): a modal <dialog> with the diagram in
+   an iframe and a close button in the corner. The wall behind it doesn't scroll. */
+html.diagram-open { overflow: hidden; }
+.diagram {
+  inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+  margin: 0; padding: 0; border: 0; overflow: hidden;
+  background: var(--bg); color: var(--text);
+}
+.diagram::backdrop { background: var(--bg); }
+.diagram iframe { display: block; width: 100%; height: 100%; border: 0; }
+.diagram-close {
+  position: fixed; z-index: 1;
+  top: calc(16px + env(safe-area-inset-top, 0px)); right: calc(16px + env(safe-area-inset-right, 0px));
+  width: 32px; height: 32px; padding: 0;
+  display: grid; place-items: center;
+  background: var(--raised); color: var(--text-2);
+  border: 1px solid var(--line); border-radius: 6px;
+  cursor: pointer;
+}
+.diagram-close:hover { color: var(--text); }
+.diagram-close path { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
 
 /* Under about 1000 px the Issues panel moves below its row, its numbers side by side. */
 @media (max-width: 1000px) {

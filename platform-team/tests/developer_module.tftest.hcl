@@ -109,11 +109,9 @@ run "statements_signed_as_principal_in_the_developer_catalog" {
     condition = (
       contains(keys(output.flink_statements), "service_metrics") &&
       contains(keys(output.flink_statements), "service_deployments") &&
-      contains(keys(output.flink_statements), "service_incidents") &&
+      contains(keys(output.flink_statements), "answer_key") &&
       contains(keys(output.flink_statements), "support_tickets") &&
-      contains(keys(output.flink_statements), "ticket_answer_key") &&
       contains(keys(output.flink_statements), "cve_scans") &&
-      contains(keys(output.flink_statements), "cve_answer_key") &&
       contains(keys(output.flink_statements), "service_error_rate") &&
       contains(keys(output.flink_statements), "service_health") &&
       contains(keys(output.flink_statements), "remediation_decisions") &&
@@ -122,20 +120,23 @@ run "statements_signed_as_principal_in_the_developer_catalog" {
       contains(keys(output.flink_statements), "ticket_decisions") &&
       contains(keys(output.flink_statements), "critical_cves") &&
       contains(keys(output.flink_statements), "patch_decisions") &&
-      contains(keys(output.flink_statements), "llm_textgen_model")
+      contains(keys(output.flink_statements), "progress") &&
+      contains(keys(output.flink_statements), "llm_textgen_model") &&
+      contains(keys(output.flink_statements), "insert_progress")
     )
-    error_message = "the module must create the seven source tables, the eight output tables and the model"
+    error_message = "the module must create the five source tables, the eight output tables, progress, the model and the progress INSERT"
   }
 
   assert {
     condition     = length(output.flink_statements) == 16
-    error_message = "the module must create fifteen tables and the model, and nothing else"
+    error_message = "the module must create fourteen tables, the model and the progress INSERT, and nothing else"
   }
 }
 
-# checkout's tickets and their answer key (D-068): append-only sources with service_incidents'
-# options, no key columns, one bucket.
-run "the_ticket_source_tables_are_created" {
+# The platform's running score (D-076): progress, an upsert table keyed by service_name with
+# every column in the value, delete cleanup and 24 h like the decision tables, and its INSERT,
+# which runs in every environment (deploy_labs is off here), after the model.
+run "the_progress_table_and_its_insert_are_created" {
   command = plan
 
   module {
@@ -143,71 +144,117 @@ run "the_ticket_source_tables_are_created" {
   }
 
   assert {
+    condition = (
+      can(regex("^CREATE TABLE IF NOT EXISTS `progress`", confluent_flink_statement.create_progress_table.statement)) &&
+      strcontains(confluent_flink_statement.create_progress_table.statement, "`service_name` STRING NOT NULL") &&
+      strcontains(confluent_flink_statement.create_progress_table.statement, "PRIMARY KEY (`service_name`) NOT ENFORCED") &&
+      strcontains(confluent_flink_statement.create_progress_table.statement, "DISTRIBUTED BY (`service_name`) INTO 1 BUCKETS") &&
+      strcontains(confluent_flink_statement.create_progress_table.statement, "'changelog.mode' = 'upsert'") &&
+      strcontains(confluent_flink_statement.create_progress_table.statement, "'value.fields-include' = 'all'") &&
+      strcontains(confluent_flink_statement.create_progress_table.statement, "'kafka.cleanup-policy' = 'delete'") &&
+      strcontains(confluent_flink_statement.create_progress_table.statement, "'kafka.retention.time' = '24 h'") &&
+      strcontains(confluent_flink_statement.create_progress_table.statement, "'kafka.consumer.isolation-level' = 'read-uncommitted'") &&
+      strcontains(confluent_flink_statement.create_progress_table.statement, "'scan.startup.mode' = 'earliest-offset'") &&
+      !strcontains(confluent_flink_statement.create_progress_table.statement, "WATERMARK")
+    )
+    error_message = "progress must be an upsert table keyed by service_name, in one bucket by the key, with every column in the value, delete cleanup, 24 h, read-uncommitted, the earliest offset and no watermark"
+  }
+
+  assert {
     condition = alltrue([
-      for s in [
-        confluent_flink_statement.create_support_tickets_table,
-        confluent_flink_statement.create_ticket_answer_key_table,
-        ] : (
-        can(regex("'changelog.mode' = 'append'", s.statement)) &&
-        can(regex("'kafka.consumer.isolation-level' = 'read-uncommitted'", s.statement)) &&
-        can(regex("'kafka.cleanup-policy' = 'delete'", s.statement)) &&
-        can(regex("DISTRIBUTED INTO 1 BUCKETS", s.statement)) &&
-        !can(regex("PRIMARY KEY", s.statement))
-      )
+      for column in ["anomalies", "correct", "wrong_action", "false_alarms"] :
+      strcontains(confluent_flink_statement.create_progress_table.statement, "`${column}` INT NOT NULL")
     ])
-    error_message = "support_tickets and ticket_answer_key must be append-only, read-uncommitted, delete-cleanup tables in one bucket with no key"
+    error_message = "progress must count anomalies, correct, wrong_action and false_alarms as INT NOT NULL, and have no missed column"
+  }
+
+  assert {
+    condition = (
+      can(regex("^INSERT INTO `progress`\n", confluent_flink_statement.insert_progress.statement)) &&
+      alltrue([
+        for table in ["answer_key", "remediation_decisions", "ticket_decisions", "patch_decisions"] :
+        strcontains(confluent_flink_statement.insert_progress.statement, "`${table}`")
+      ])
+    )
+    error_message = "the progress INSERT must write progress from answer_key and the three decision tables, with no deploy_labs (heredoc indent stripped)"
+  }
+}
+
+# The one answer key for every use case (D-076): an append-only source with support_tickets'
+# options and 5 s watermark, no key columns (the generator keys it by the raw trace_id), one
+# bucket. It replaces service_incidents, ticket_answer_key and cve_answer_key.
+run "the_answer_key_table_is_created" {
+  command = plan
+
+  module {
+    source = "./modules/developer"
+  }
+
+  assert {
+    condition = (
+      can(regex("^CREATE TABLE IF NOT EXISTS `answer_key`", confluent_flink_statement.create_answer_key_table.statement)) &&
+      can(regex("'changelog.mode' = 'append'", confluent_flink_statement.create_answer_key_table.statement)) &&
+      can(regex("'kafka.consumer.isolation-level' = 'read-uncommitted'", confluent_flink_statement.create_answer_key_table.statement)) &&
+      can(regex("'kafka.cleanup-policy' = 'delete'", confluent_flink_statement.create_answer_key_table.statement)) &&
+      can(regex("'kafka.retention.time' = '24 h'", confluent_flink_statement.create_answer_key_table.statement)) &&
+      can(regex("DISTRIBUTED INTO 1 BUCKETS", confluent_flink_statement.create_answer_key_table.statement)) &&
+      can(regex("WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND", confluent_flink_statement.create_answer_key_table.statement)) &&
+      !can(regex("PRIMARY KEY", confluent_flink_statement.create_answer_key_table.statement))
+    )
+    error_message = "answer_key must be an append-only, read-uncommitted, delete-cleanup table in one bucket with a 5 s watermark and no key"
+  }
+}
+
+# checkout's tickets (D-068): an append-only source with no key columns, in one bucket.
+run "the_ticket_source_table_is_created" {
+  command = plan
+
+  module {
+    source = "./modules/developer"
   }
 
   assert {
     condition = (
       can(regex("^CREATE TABLE IF NOT EXISTS `support_tickets`", confluent_flink_statement.create_support_tickets_table.statement)) &&
-      can(regex("^CREATE TABLE IF NOT EXISTS `ticket_answer_key`", confluent_flink_statement.create_ticket_answer_key_table.statement))
+      can(regex("'changelog.mode' = 'append'", confluent_flink_statement.create_support_tickets_table.statement)) &&
+      can(regex("'kafka.consumer.isolation-level' = 'read-uncommitted'", confluent_flink_statement.create_support_tickets_table.statement)) &&
+      can(regex("'kafka.cleanup-policy' = 'delete'", confluent_flink_statement.create_support_tickets_table.statement)) &&
+      can(regex("DISTRIBUTED INTO 1 BUCKETS", confluent_flink_statement.create_support_tickets_table.statement)) &&
+      !can(regex("PRIMARY KEY", confluent_flink_statement.create_support_tickets_table.statement))
     )
-    error_message = "the two ticket source tables must be created"
+    error_message = "support_tickets must be an append-only, read-uncommitted, delete-cleanup table in one bucket with no key"
   }
 }
 
-# The scanner's findings and their answer key (D-070): append-only sources with
-# support_tickets' options and its 5 s watermark, no key columns, one bucket, after the
-# tickets' two in the chain.
-run "the_cve_source_tables_are_created" {
+# The scanner's findings (D-070): an append-only source with support_tickets' options and its
+# 5 s watermark, no key columns, one bucket, after the tickets in the chain.
+run "the_cve_source_table_is_created" {
   command = plan
 
   module {
     source = "./modules/developer"
-  }
-
-  assert {
-    condition = alltrue([
-      for s in [
-        confluent_flink_statement.create_cve_scans_table,
-        confluent_flink_statement.create_cve_answer_key_table,
-        ] : (
-        can(regex("'changelog.mode' = 'append'", s.statement)) &&
-        can(regex("'kafka.consumer.isolation-level' = 'read-uncommitted'", s.statement)) &&
-        can(regex("'kafka.cleanup-policy' = 'delete'", s.statement)) &&
-        can(regex("'kafka.retention.time' = '24 h'", s.statement)) &&
-        can(regex("DISTRIBUTED INTO 1 BUCKETS", s.statement)) &&
-        can(regex("WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND", s.statement)) &&
-        !can(regex("PRIMARY KEY", s.statement))
-      )
-    ])
-    error_message = "cve_scans and cve_answer_key must be append-only, read-uncommitted, delete-cleanup tables in one bucket with a 5 s watermark and no key"
   }
 
   assert {
     condition = (
       can(regex("^CREATE TABLE IF NOT EXISTS `cve_scans`", confluent_flink_statement.create_cve_scans_table.statement)) &&
       can(regex("`cvss_score` DOUBLE", confluent_flink_statement.create_cve_scans_table.statement)) &&
-      can(regex("^CREATE TABLE IF NOT EXISTS `cve_answer_key`", confluent_flink_statement.create_cve_answer_key_table.statement))
+      can(regex("'changelog.mode' = 'append'", confluent_flink_statement.create_cve_scans_table.statement)) &&
+      can(regex("'kafka.consumer.isolation-level' = 'read-uncommitted'", confluent_flink_statement.create_cve_scans_table.statement)) &&
+      can(regex("'kafka.cleanup-policy' = 'delete'", confluent_flink_statement.create_cve_scans_table.statement)) &&
+      can(regex("'kafka.retention.time' = '24 h'", confluent_flink_statement.create_cve_scans_table.statement)) &&
+      can(regex("DISTRIBUTED INTO 1 BUCKETS", confluent_flink_statement.create_cve_scans_table.statement)) &&
+      can(regex("WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND", confluent_flink_statement.create_cve_scans_table.statement)) &&
+      !can(regex("PRIMARY KEY", confluent_flink_statement.create_cve_scans_table.statement))
     )
-    error_message = "the two CVE source tables must be created, and cve_scans must have a DOUBLE cvss_score"
+    error_message = "cve_scans must be an append-only, read-uncommitted, delete-cleanup table in one bucket with a 5 s watermark, a DOUBLE cvss_score and no key"
   }
 }
 
-# The outputs of labs 5.1 and 5.2 (D-068) and lab 5.3's ticket_decisions (D-073) take
-# support_tickets' options: append-only and read-uncommitted, so the agent or the wall reading
-# each one never waits for a Flink commit (D-063).
+# The outputs of labs 5.1 and 5.2 (D-068) take support_tickets' options: append-only and
+# read-uncommitted, so the agent or the wall reading each one never waits for a Flink commit
+# (D-063). Lab 5.3's ticket_decisions (D-073) takes them too, but is an upsert table keyed by
+# its leading columns (D-076): see the_decision_tables_are_upsert_tables below.
 run "the_ticket_output_tables_are_created" {
   command = plan
 
@@ -220,7 +267,6 @@ run "the_ticket_output_tables_are_created" {
       for s in [
         confluent_flink_statement.create_p1_tickets_table,
         confluent_flink_statement.create_ticket_triage_table,
-        confluent_flink_statement.create_ticket_decisions_table,
         ] : (
         can(regex("'changelog.mode' = 'append'", s.statement)) &&
         can(regex("'kafka.consumer.isolation-level' = 'read-uncommitted'", s.statement)) &&
@@ -231,7 +277,7 @@ run "the_ticket_output_tables_are_created" {
         !can(regex("PRIMARY KEY", s.statement))
       )
     ])
-    error_message = "p1_tickets, ticket_triage and ticket_decisions must be append-only, read-uncommitted, delete-cleanup tables in one bucket with a 5 s watermark and no key"
+    error_message = "p1_tickets and ticket_triage must be append-only, read-uncommitted, delete-cleanup tables in one bucket with a 5 s watermark and no key"
   }
 
   assert {
@@ -265,7 +311,8 @@ run "the_ticket_output_tables_are_created" {
 }
 
 # The outputs of labs 6.1 and 6.4 (D-070) take p1_tickets' options, so the security agent
-# never waits for a Flink commit either (D-063).
+# never waits for a Flink commit either (D-063). patch_decisions is an upsert table keyed by
+# its leading columns (D-076): see the_decision_tables_are_upsert_tables below.
 run "the_cve_output_tables_are_created" {
   command = plan
 
@@ -277,7 +324,6 @@ run "the_cve_output_tables_are_created" {
     condition = alltrue([
       for s in [
         confluent_flink_statement.create_critical_cves_table,
-        confluent_flink_statement.create_patch_decisions_table,
         ] : (
         can(regex("'changelog.mode' = 'append'", s.statement)) &&
         can(regex("'kafka.consumer.isolation-level' = 'read-uncommitted'", s.statement)) &&
@@ -288,7 +334,7 @@ run "the_cve_output_tables_are_created" {
         !can(regex("PRIMARY KEY", s.statement))
       )
     ])
-    error_message = "critical_cves and patch_decisions must be append-only, read-uncommitted, delete-cleanup tables in one bucket with a 5 s watermark and no key"
+    error_message = "critical_cves must be an append-only, read-uncommitted, delete-cleanup table in one bucket with a 5 s watermark and no key"
   }
 
   assert {
@@ -300,6 +346,52 @@ run "the_cve_output_tables_are_created" {
       can(regex("`patch_status` STRING NOT NULL", confluent_flink_statement.create_patch_decisions_table.statement))
     )
     error_message = "the two CVE output tables must be created, critical_cves with a DOUBLE cvss_score and patch_decisions with STRING NOT NULL action and patch_status"
+  }
+}
+
+# The three decisions tables are upsert tables keyed by their leading columns (D-076): a second
+# run of a lab overwrites its decisions, and a tombstone from `uv run reset` is a DELETE for
+# whatever Flink computes from them. Delete cleanup and 24 h stay, as on service_deployments,
+# so `uv run reset-all` can still empty them with delete-records. Every column stays in the
+# value, so the readers parse a decision as before.
+run "the_decision_tables_are_upsert_tables" {
+  command = plan
+
+  module {
+    source = "./modules/developer"
+  }
+
+  assert {
+    condition = alltrue([
+      for t in [
+        { statement = confluent_flink_statement.create_remediation_decisions_table.statement, key = "`window_end`, `service_name`" },
+        { statement = confluent_flink_statement.create_ticket_decisions_table.statement, key = "`event_time`, `ticket_id`" },
+        { statement = confluent_flink_statement.create_patch_decisions_table.statement, key = "`event_time`, `finding_id`" },
+        ] : (
+        strcontains(t.statement, "PRIMARY KEY (${t.key}) NOT ENFORCED") &&
+        strcontains(t.statement, "DISTRIBUTED BY (${t.key}) INTO 1 BUCKETS") &&
+        strcontains(t.statement, "'changelog.mode' = 'upsert'") &&
+        strcontains(t.statement, "'value.fields-include' = 'all'") &&
+        strcontains(t.statement, "'kafka.cleanup-policy' = 'delete'") &&
+        strcontains(t.statement, "'kafka.retention.time' = '24 h'") &&
+        strcontains(t.statement, "'kafka.consumer.isolation-level' = 'read-uncommitted'") &&
+        strcontains(t.statement, "'scan.startup.mode' = 'earliest-offset'")
+      )
+    ])
+    error_message = "remediation_decisions, ticket_decisions and patch_decisions must be upsert tables keyed by their leading columns, in one bucket by the key, with every column in the value, delete cleanup, 24 h and read-uncommitted"
+  }
+
+  assert {
+    condition = alltrue([
+      for s in [
+        confluent_flink_statement.create_ticket_decisions_table,
+        confluent_flink_statement.create_patch_decisions_table,
+        ] : (
+        can(regex("WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND", s.statement)) &&
+        can(regex("'kafka.message-timestamp-type' = 'create-time'", s.statement))
+      )
+    ]) && !strcontains(confluent_flink_statement.create_remediation_decisions_table.statement, "WATERMARK")
+    error_message = "ticket_decisions and patch_decisions must keep their 5 s watermark and create-time timestamps, and remediation_decisions must still have no watermark"
   }
 }
 
@@ -362,7 +454,9 @@ run "the_source_tables_and_model_are_created" {
 }
 
 # The three lab output tables exist before the labs start: attendees only INSERT into them
-# (D-050, D-067). All are append-only and readable before commit, like the source tables.
+# (D-050, D-067). All are readable before commit, like the source tables. service_error_rate
+# and service_health are append-only; remediation_decisions is an upsert table keyed by its
+# leading columns (D-076): see the_decision_tables_are_upsert_tables below.
 run "the_three_output_tables_are_created" {
   command = plan
 
@@ -394,11 +488,11 @@ run "the_three_output_tables_are_created" {
   assert {
     condition = (
       can(regex("^CREATE TABLE IF NOT EXISTS `remediation_decisions`", confluent_flink_statement.create_remediation_decisions_table.statement)) &&
-      can(regex("'changelog.mode' = 'append'", confluent_flink_statement.create_remediation_decisions_table.statement)) &&
+      can(regex("'changelog.mode' = 'upsert'", confluent_flink_statement.create_remediation_decisions_table.statement)) &&
       can(regex("'kafka.consumer.isolation-level' = 'read-uncommitted'", confluent_flink_statement.create_remediation_decisions_table.statement)) &&
       can(regex("'kafka.cleanup-policy' = 'delete'", confluent_flink_statement.create_remediation_decisions_table.statement))
     )
-    error_message = "remediation_decisions must be an append-only, read-uncommitted table with delete cleanup"
+    error_message = "remediation_decisions must be an upsert, read-uncommitted table with delete cleanup"
   }
 
   assert {
@@ -407,7 +501,7 @@ run "the_three_output_tables_are_created" {
         confluent_flink_statement.create_service_error_rate_table,
         confluent_flink_statement.create_service_health_table,
         confluent_flink_statement.create_remediation_decisions_table,
-      ] : can(regex("DISTRIBUTED INTO 1 BUCKETS", s.statement)) && can(regex("'kafka.retention.time' = '24 h'", s.statement))
+      ] : can(regex("DISTRIBUTED (BY \\([^)]*\\) )?INTO 1 BUCKETS", s.statement)) && can(regex("'kafka.retention.time' = '24 h'", s.statement))
     ])
     error_message = "every output table must use one bucket and 24 h retention, like the source tables"
   }
@@ -459,7 +553,7 @@ run "deploy_labs_runs_the_sixteen_lab_statements_as_principal_in_the_developer_c
 
   assert {
     condition     = length(output.flink_statements) == 32
-    error_message = "with deploy_labs, the module must create the fifteen tables, the model and the labs' 16 statements"
+    error_message = "with deploy_labs, the module must create the fourteen tables, the model, the progress INSERT and the labs' 16 statements"
   }
 
   assert {

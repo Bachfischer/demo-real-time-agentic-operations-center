@@ -50,12 +50,21 @@ def _decide(st, service, window_end, at, action="ROLLBACK", trigger="LATENCY_HIG
                       kafka_ts=at)
 
 
+def _answer_key(trace_id, service, anomaly_type, t, **columns):
+    """One answer_key record (D-076) as the decoder hands it over: all nine columns, the
+    anomaly's id, service and type, `t` as its event_time and started_at, and the rest None
+    unless given."""
+    return {"event_time": _dt(t), "trace_id": trace_id, "service_name": service, "anomaly_type": anomaly_type,
+            "expected_action": None, "expected_trigger": None, "started_at": _dt(t), "deadline": None,
+            "ended_at": None, **columns}
+
+
 def _incident(st, service, start, end=None, incident_type="BAD_DEPLOY", iid="INC0001"):
-    record = {"service_name": service, "incident_id": iid, "incident_type": incident_type,
-              "started_at": _dt(start), "event_time": _dt(start), "ended_at": None}
-    st.apply_incident(record)
+    """An incident's answer_key records: its start, and its end if `end` is given."""
+    record = _answer_key(iid, service, incident_type, start, deadline=_dt(start + 35))
+    st.apply_answer_key(record)
     if end is not None:
-        st.apply_incident({**record, "event_time": _dt(end), "ended_at": _dt(end)})
+        st.apply_answer_key({**record, "event_time": _dt(end), "ended_at": _dt(end)})
 
 
 def _sample(st, service, event_time, traffic=50, latency=35.0):
@@ -115,7 +124,7 @@ def test_unknown_service_is_silently_ignored():
     st.apply_deployment({"service_name": "not-a-real-service", "version": "1.0.0"})
     st.apply_health({"service_name": "nope", "window_end": _dt(NOW)})
     st.apply_decision({"service_name": "nope"})
-    st.apply_incident({"service_name": "nope", "incident_id": "X"})
+    st.apply_answer_key({"service_name": "nope", "trace_id": "X"})
     _sample(st, "nope", NOW - 1)
     assert [s["name"] for s in st.snapshot(now=NOW)["services"]] == [
         "web-gateway", "checkout", "payments", "Code security incidents"]
@@ -189,10 +198,10 @@ def test_start_record_opens_the_box_end_record_closes_it():
 
 def test_start_record_after_end_is_ignored():
     st = OpsWallState()
-    end = {"service_name": "payments", "incident_id": "INC0001", "incident_type": "UPSTREAM_DROP",
-           "event_time": _dt(NOW - 100), "started_at": _dt(NOW - 140), "ended_at": _dt(NOW - 100)}
-    st.apply_incident(end)
-    st.apply_incident({**end, "ended_at": None, "event_time": _dt(NOW - 140)})
+    end = _answer_key("INC0001", "payments", "UPSTREAM_DROP", NOW - 100,
+                      started_at=_dt(NOW - 140), ended_at=_dt(NOW - 100))
+    st.apply_answer_key(end)
+    st.apply_answer_key({**end, "ended_at": None, "event_time": _dt(NOW - 140)})
     [gt] = _svc(st, "payments")["groundTruth"]
     assert gt["open"] is False and gt["metric"] == "traffic"
 
@@ -564,7 +573,8 @@ def test_only_incidents_that_started_in_the_last_10_minutes_count():
 
 
 def test_the_snapshot_has_no_global_summary():
-    # The Issues panels replace the summary table; false alarms are evaluate's to report (D-068).
+    # The Issues panels replace the summary table (D-068). The score under the rows, false alarms
+    # included, is progress's count, which Flink keeps, not the wall's (D-076).
     st = OpsWallState()
     _incident(st, "payments", T0, T0 + 40)
     _health(st, "payments", T0 + 10, lat="HIGH")
@@ -997,9 +1007,10 @@ def _triage(st, tid, at, severity="HIGH", reason="Many customers cannot pay.", t
 
 
 def _truth(st, tid, severity="HIGH", action="SCALE_OUT", t=TK):
-    """The simulator's ticket_answer_key record."""
-    st.apply_answer_key({"event_time": _dt(t), "ticket_id": tid, "true_severity": severity,
-                         "expected_action": action if severity == "HIGH" else None})
+    """The simulator's answer_key record for a truly HIGH ticket. A LOW ticket has none, so
+    nothing is applied: its absence says it is LOW (D-076)."""
+    if severity == "HIGH":
+        st.apply_answer_key(_answer_key(tid, "checkout", "HIGH_TICKET", t, expected_action=action))
 
 
 def _respond(st, tid, at, action="SCALE_OUT", reason="Checkout times out under the sale.", t=TK):
@@ -1231,6 +1242,20 @@ def test_p2_and_p3_tickets_are_listed_and_marked_but_get_no_runs():
     assert row["runs"] == [] and row["issues"]["injected"] == 0
 
 
+def test_a_p1_without_an_answer_key_record_is_low_until_its_record_comes():
+    # D-076: only a truly HIGH ticket has an answer_key record, so the wall reads a ticket without
+    # one as LOW at once. ops-sim writes the record on the ticket's own tick, and nothing on the
+    # page shows LOW, so the Issues panel simply counts the ticket once its record has come.
+    st = OpsWallState()
+    _ticket(st, "ZD-48215", TK)
+    _p1(st, "ZD-48215", at=TK + 1)
+    _triage(st, "ZD-48215", at=TK + 4)
+    assert _row(st)["issues"]["injected"] == 0
+    _truth(st, "ZD-48215")
+    issues = _row(st)["issues"]
+    assert (issues["injected"], issues["detected"], issues["missed"]) == (1, 1, 0)
+
+
 def test_a_ticket_decision_stays_out_of_the_metric_rows():
     st = OpsWallState()
     # payments waits for an agent on a latency breach
@@ -1458,8 +1483,10 @@ def _scan(st, fid, t=FT, score=9.8, repository="checkout", cve="CVE-2026-41234")
 
 
 def _cve_truth(st, fid, action="PATCH", t=FT):
-    """The simulator's cve_answer_key record: null when the finding isn't critical."""
-    st.apply_cve_answer_key({"event_time": _dt(t), "finding_id": fid, "expected_action": action})
+    """The simulator's answer_key record for a critical finding. One that isn't critical
+    (`action` None) has none, so nothing is applied (D-076)."""
+    if action is not None:
+        st.apply_answer_key(_answer_key(fid, "code-security", "CRITICAL_FINDING", t, expected_action=action))
 
 
 def _critical(st, fid, at, t=FT, score=9.8):
@@ -2041,3 +2068,231 @@ def test_checkouts_new_fields_leave_the_security_row_and_the_service_rows_as_the
     _ran_in(st, RESPONDER, "ZD-48217", NOW - 30, NOW - 20)
     assert _ticket_tracks(_row(st), CLASSIFIER)["ZD-48216"] == (1, True)
     assert others(st) == before
+
+
+# --- the answer key: one topic for every use case (D-076) ---------------------------------
+
+
+def test_each_answer_key_record_reaches_its_incident_ticket_or_finding_by_its_service_name():
+    # An incident id and a ServiceNow ticket id can be the same string (both start with INC), so
+    # the wall looks a trace_id up only within its service: here they are two anomalies.
+    st = OpsWallState()
+    _incident(st, "payments", T0, T0 + 40, incident_type="UPSTREAM_DROP", iid="INC0041872")
+    _ticket(st, "INC0041872", TK, source=SN)
+    _truth(st, "INC0041872")
+    _scan(st, "SCAN-000001")
+    _cve_truth(st, "SCAN-000001", "DISMISS")
+    payments = _svc(st, "payments")
+    [gt] = payments["groundTruth"]
+    assert (gt["incidentId"], gt["type"], gt["metric"], gt["open"]) == ("INC0041872", "UPSTREAM_DROP", "traffic", False)
+    assert payments["issues"]["injected"] == 1
+    assert _svc(st, "web-gateway")["groundTruth"] == []
+    assert _row(st)["issues"]["injected"] == 1  # the ticket is truly HIGH
+    assert _sec(st)["issues"]["injected"] == 1  # and the finding is scored against its DISMISS
+
+
+# --- a reset deletes decisions: the three decision tables are upsert tables (D-076) -----------
+
+
+def test_a_deleted_decision_reopens_its_block_and_the_replay_closes_it_like_a_first_one():
+    """`uv run reset` tombstones remediation_decisions' keys, (window_end, service_name). The wall
+    forgets the decision, so its block, the tile and the incident go back to waiting; the replayed
+    decision then closes the block at its own write time, not the deleted one's (D-063's first
+    write time is kept only between two live records)."""
+    st = OpsWallState()
+    _incident(st, "payments", T0, T0 + 40)
+    _health(st, "payments", T0 + 10, lat="HIGH")  # detected at T0 + 16
+    _health(st, "payments", T0 + 20)
+    _decide(st, "payments", T0 + 10, at=T0 + 24)
+    s = _svc(st, "payments", T0 + 30)
+    [block] = s["blocks"]
+    assert (block["open"], block["end"], s["status"]) == (False, pytest.approx(_pos(T0 + 24, T0 + 30)), "remediated")
+    assert s["groundTruth"][0]["verdict"] == "answered" and s["issues"]["medianTimeToRemediate"] == pytest.approx(24)
+
+    st.delete_decision({"window_end": _dt(T0 + 10), "service_name": "payments"})  # a decoded key
+    s = _svc(st, "payments", T0 + 30)
+    [block] = s["blocks"]
+    assert (block["open"], block["action"], block["decisionCount"], s["status"]) == (True, None, 0, "anomaly")
+    assert s["groundTruth"][0]["verdict"] == "pending" and s["issues"]["medianTimeToRemediate"] is None
+
+    _decide(st, "payments", T0 + 10, at=T0 + 45, action="OBSERVE", target=None)  # the replay
+    s = _svc(st, "payments", T0 + 50)
+    [block] = s["blocks"]
+    assert (block["open"], block["action"], block["end"]) == (False, "OBSERVE", pytest.approx(_pos(T0 + 45, T0 + 50)))
+    assert s["groundTruth"][0]["timeToAnswer"] == pytest.approx(45 - 16)
+
+
+def test_a_second_decision_on_a_window_replaces_the_first_whichever_agent_wrote_it():
+    """The table's key is (window_end, service_name), so an older lab 4.3 still running and
+    answering a window after the health agent replaces its answer there, as on the wall: one
+    decision, the newer content, the first write time."""
+    st = OpsWallState()
+    _health(st, "payments", T0 + 10, lat="HIGH")
+    _decide(st, "payments", T0 + 10, at=T0 + 24)
+    _decide(st, "payments", T0 + 10, at=T0 + 30, action="OBSERVE", target=None, agent="release_agent")
+    [block] = _svc(st, "payments", T0 + 40)["blocks"]
+    assert (block["decisionCount"], block["action"]) == (1, "OBSERVE")
+    assert block["end"] == pytest.approx(_pos(T0 + 24, T0 + 40))
+
+
+def test_deleting_one_windows_decision_leaves_the_others_and_the_other_services():
+    st = OpsWallState()
+    for k in (1, 2):
+        _health(st, "payments", T0 + 10 * k, lat="HIGH")
+        _decide(st, "payments", T0 + 10 * k, at=T0 + 10 * k + 14)
+    _error_rate(st, T0 + 10, status="HIGH")
+    _decide(st, "web-gateway", T0 + 10, at=T0 + 24, trigger="ERROR_RATE_HIGH", target="3.4.3")
+    st.delete_decision({"window_end": _dt(T0 + 10), "service_name": "payments"})
+    [block] = _svc(st, "payments", T0 + 40)["blocks"]
+    assert (block["open"], block["decisionCount"]) == (False, 1)  # closed by the second window's decision
+    assert block["end"] == pytest.approx(_pos(T0 + 34, T0 + 40))
+    assert _svc(st, "web-gateway", T0 + 40)["blocks"][0]["open"] is False
+
+
+def test_a_deleted_ticket_answer_reopens_the_responder_run_and_the_replay_counts_like_a_first_one():
+    """ticket_decisions' key is (event_time, ticket_id): the ticket forgets the responder's answer
+    and keeps the rest, so the responder's run is open again until the replay's answer, which is
+    timed from its own write."""
+    st = OpsWallState()
+    _story(st, "ZD-48215", TK, verdict="HIGH", verdict_after=5, answer_after=11)
+    row = _row(st, now=TK + 20)
+    assert [r["label"] for r in row["runs"]] == ["High in 4s", "Scale out in 6s"]  # lab 5.1's record at TK + 1
+    assert row["issues"]["medianTimeToRemediate"] == pytest.approx(11.0)
+
+    st.delete_ticket_decision({"event_time": _dt(TK), "ticket_id": "ZD-48215"})  # a decoded key
+    row = _row(st, now=TK + 20)
+    classifier, responder = row["runs"]
+    assert classifier["label"] == "High in 4s" and [t["id"] for t in row["tickets"]["newest"]] == ["ZD-48215"]
+    assert (responder["open"], responder["label"], responder["reason"]) == (True, "Working 15s", None)
+    assert row["openP1"] == 1 and row["issues"]["detected"] == 1 and row["issues"]["medianTimeToRemediate"] is None
+    assert _row(st, now=TK + 36)["runs"][1]["label"] == "No answer"  # 30 s after the verdict
+
+    _respond(st, "ZD-48215", at=TK + 40, action="ROLLBACK", reason="A release went out.")  # the replay
+    responder = _row(st, now=TK + 50)["runs"][1]
+    assert (responder["open"], responder["label"], responder["reason"]) == (False, "Roll back in 35s",
+                                                                            "A release went out.")
+    assert _row(st, now=TK + 50)["issues"]["medianTimeToRemediate"] == pytest.approx(40.0)
+
+
+def test_a_deleted_patch_decision_reopens_our_run_drops_the_external_bar_and_the_replay_counts_afresh():
+    """patch_decisions' key is (event_time, finding_id): the finding forgets the decision and all
+    it brought (the patch's status, commit, times and reply), and keeps its scan, its routing and
+    its answer key."""
+    st = OpsWallState()
+    _scan(st, "SCAN-000180")
+    _cve_truth(st, "SCAN-000180", "PATCH")
+    _critical(st, "SCAN-000180", at=FT + 1)
+    _patched(st, "SCAN-000180", at=FT + 12, started=FT + 3, finished=FT + 9)
+    assert [r["label"] for r in _sec(st, now=FT + 20)["runs"]] == ["Patched in 11s", f"{COMMIT} in 6s"]
+
+    st.delete_patch_decision({"event_time": _dt(FT), "finding_id": "SCAN-000180"})  # a decoded key
+    row = _sec(st, now=FT + 20)
+    [ours] = row["runs"]  # the external bar is gone with the patch it came from
+    assert (ours["open"], ours["label"], ours["commit"], ours["patchStatus"]) == (True, "Working 19s", None, None)
+    assert (row["status"], row["openCriticals"]) == ("working", 1)
+    assert row["issues"]["detected"] == 0 and row["issues"]["missed"] == 0  # waiting again, within its 60 s
+    assert [f["id"] for f in row["findings"]["newest"]] == ["SCAN-000180"]
+
+    _patched(st, "SCAN-000180", at=FT + 30, started=FT + 20, finished=FT + 27)  # the replay
+    row = _sec(st, now=FT + 40)
+    assert [r["label"] for r in row["runs"]] == ["Patched in 29s", f"{COMMIT} in 7s"]
+    assert (row["issues"]["detected"], row["issues"]["medianTimeToDetect"]) == (1, pytest.approx(30.0))
+
+
+def test_a_tombstone_for_a_decision_the_wall_never_had_changes_nothing():
+    """The wall reads ~10 minutes back, so a reset tombstones keys whose records it never read."""
+    st = OpsWallState()
+    _story(st, "ZD-48215", TK, verdict="HIGH", verdict_after=5)
+    before = st.snapshot(now=NOW)
+    st.delete_decision({"window_end": _dt(T0), "service_name": "payments"})
+    st.delete_decision({"window_end": _dt(T0), "service_name": "not-a-real-service"})
+    st.delete_decision({"service_name": "payments"})  # no window_end
+    st.delete_ticket_decision({"event_time": _dt(TK), "ticket_id": "ZD-00000"})
+    st.delete_patch_decision({"event_time": _dt(FT), "finding_id": "SCAN-999999"})
+    assert st.snapshot(now=NOW) == before
+
+
+# --- the score: progress's running counts per use case (D-076) -------------------------------
+
+
+def _progress(st, service, anomalies, correct=0, wrong_action=0, false_alarms=0):
+    """One progress record as the decoder hands it over: every column ('value.fields-include' =
+    'all'), the counts INT NOT NULL."""
+    st.apply_progress({"service_name": service, "anomalies": anomalies, "correct": correct,
+                       "wrong_action": wrong_action, "false_alarms": false_alarms})
+
+
+def _score(st, now=NOW):
+    return st.snapshot(now=now)["score"]
+
+
+ZEROS = {"anomalies": 0, "correct": 0, "wrongAction": 0, "falseAlarms": 0}
+
+
+def test_the_score_has_a_row_per_use_case_in_order_with_its_name_and_zeros_before_any_record():
+    st = OpsWallState()
+    snap = st.snapshot(now=NOW)
+    score = snap["score"]
+    assert score["rows"] == [{"name": name, **ZEROS}
+                             for name in ("web-gateway", "payments", "checkout", "Code security incidents")]
+    assert score["total"] == ZEROS
+    # The rows' own names: the page holds none (D-068), and code-security is the security row.
+    assert {r["name"] for r in score["rows"]} == {s["name"] for s in snap["services"]}
+
+
+def test_a_progress_record_sets_its_use_cases_counts_and_the_latest_record_wins():
+    st = OpsWallState()
+    _progress(st, "web-gateway", 212, 209, 1, 0)
+    _progress(st, "code-security", 7, 5, 1, 2)
+    _progress(st, "web-gateway", 213, 210, 1, 0)  # the INSERT rewrote the row: no first record kept
+    rows = {r["name"]: r for r in _score(st)["rows"]}
+    assert rows["web-gateway"] == {"name": "web-gateway", "anomalies": 213, "correct": 210, "wrongAction": 1,
+                                   "falseAlarms": 0}
+    assert rows["Code security incidents"] == {"name": "Code security incidents", "anomalies": 7, "correct": 5,
+                                               "wrongAction": 1, "falseAlarms": 2}
+    assert (rows["payments"], rows["checkout"]) == ({"name": "payments", **ZEROS}, {"name": "checkout", **ZEROS})
+    _progress(st, "web-gateway", 213)  # a reset's tombstones took the decisions back out
+    assert _score(st)["rows"][0] == {"name": "web-gateway", **ZEROS, "anomalies": 213}
+
+
+def test_the_total_adds_up_the_four_rows():
+    st = OpsWallState()
+    _progress(st, "web-gateway", 212, 209, 1, 0)
+    _progress(st, "payments", 40, 36, 3, 4)
+    _progress(st, "checkout", 25, 24, 1, 2)
+    _progress(st, "code-security", 7, 5, 1, 2)
+    assert _score(st)["total"] == {"anomalies": 284, "correct": 274, "wrongAction": 6, "falseAlarms": 8}
+
+
+def test_a_progress_tombstone_zeroes_its_use_case_and_a_later_record_counts_again():
+    st = OpsWallState()
+    _progress(st, "payments", 40, 36, 3, 4)
+    _progress(st, "checkout", 25, 24, 1, 2)
+    st.delete_progress({"service_name": "payments"})  # a decoded key
+    score = _score(st)
+    assert score["rows"][1] == {"name": "payments", **ZEROS}
+    assert score["rows"][2]["anomalies"] == 25 and score["total"]["anomalies"] == 25
+    _progress(st, "payments", 1, 1)
+    assert _score(st)["rows"][1] == {"name": "payments", "anomalies": 1, "correct": 1, "wrongAction": 0,
+                                     "falseAlarms": 0}
+
+
+def test_progress_for_no_use_case_of_the_table_changes_nothing():
+    st = OpsWallState()
+    _progress(st, "checkout", 25, 24, 1, 2)
+    before = st.snapshot(now=NOW)
+    _progress(st, "not-a-real-service", 9, 9)
+    st.apply_progress({"anomalies": 9})  # no service_name
+    st.delete_progress({"service_name": "not-a-real-service"})
+    st.delete_progress({})
+    assert st.snapshot(now=NOW) == before
+
+
+def test_trim_leaves_the_score_alone_and_the_score_leaves_the_rows_alone():
+    # A running total over everything in the topics, not the last 10 minutes: trim never drops it.
+    st = OpsWallState()
+    rows_before = st.snapshot(now=NOW)["services"]
+    _progress(st, "web-gateway", 212, 209, 1, 0)
+    assert st.snapshot(now=NOW)["services"] == rows_before  # the Issues panels are their own count
+    st.trim(NOW + HISTORY_SECONDS * 10)
+    assert _score(st, now=NOW + HISTORY_SECONDS * 10)["rows"][0]["anomalies"] == 212

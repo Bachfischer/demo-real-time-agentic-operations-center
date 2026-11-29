@@ -1,5 +1,6 @@
-"""Score `service_health` and `service_error_rate` against the generator's ground truth
-(`service_incidents`, D-046).
+"""Score `service_health` and `service_error_rate` against the generator's ground truth: the
+incidents in `answer_key`, its web-gateway and payments records (D-076; until then
+`service_incidents`, D-046).
 
 Pure functions over plain data, so they're unit-tested offline. The definitions
 (D-021) are:
@@ -38,6 +39,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from itertools import pairwise
 
+from opsgen.services import METRIC_SERVICES
 from scripts.common.topic_reader import epoch_seconds
 
 WINDOW_SECONDS = 10.0
@@ -50,6 +52,10 @@ RESTART_SECONDS = 60.0
 # 40 s under D-042, up to 80 s with the old onset delay); rows ending 100 s before the newest
 # row can't be part of one.
 UNLOGGED_TAIL_SECONDS = 100.0
+# The services whose answer_key records are incidents: the metric services, web-gateway and
+# payments (D-076). Taken from ops-sim, which writes the records, so the two can't drift apart.
+# The topic's other services are checkout's tickets and code-security's findings.
+INCIDENT_SERVICES = tuple(s.name for s in METRIC_SERVICES)
 
 LATENCY_HIGH = "LATENCY_HIGH"
 TRAFFIC_HIGH = "TRAFFIC_HIGH"
@@ -187,9 +193,11 @@ class Incident:
 
     @classmethod
     def from_record(cls, rec: dict) -> Incident:
+        """An incident's `answer_key` record (D-076). The topic names its columns for every use
+        case, so the incident id is the record's `trace_id` and its type the `anomaly_type`."""
         return cls(
-            incident_id=str(rec["incident_id"]),
-            type=rec["incident_type"],
+            incident_id=str(rec["trace_id"]),
+            type=rec["anomaly_type"],
             service_name=rec["service_name"],
             started_at=epoch_seconds(rec["started_at"]),
             ended_at=epoch_seconds(rec["ended_at"]),
@@ -228,14 +236,16 @@ class Incident:
 
 
 def incidents_from_records(records: Iterable[dict]) -> list[Incident]:
-    """The ended incidents in a set of `service_incidents` records (D-046), read from the
-    topic or from a `--dump-incidents` file. The generator writes two records per
-    incident, tied by `incident_id`: a start record (`ended_at` null) and an end record.
-    Only the end record is used, whichever order they arrive in; an incident that hasn't
-    ended yet isn't scored."""
+    """The ended incidents in a set of `answer_key` records (D-076), read from the topic or
+    from a `--dump-answer-key` file. The topic holds every use case's truth, so only the
+    records of `INCIDENT_SERVICES` are incidents; checkout's tickets and code-security's
+    findings are skipped. The service tells them apart, not the id: a ServiceNow ticket id
+    shares the INC prefix with an incident id. The generator writes two records per incident,
+    tied by `trace_id`: a start record (`ended_at` null) and an end record. Only the end record
+    is used, whichever order they arrive in; an incident that hasn't ended yet isn't scored."""
     ended: dict[tuple[str, float], Incident] = {}
     for rec in records:
-        if rec.get("ended_at") is None or not rec.get("incident_id"):
+        if rec.get("service_name") not in INCIDENT_SERVICES or rec.get("ended_at") is None or not rec.get("trace_id"):
             continue
         inc = Incident.from_record(rec)
         ended[(inc.incident_id, inc.started_at)] = inc

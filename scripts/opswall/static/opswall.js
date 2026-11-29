@@ -22,6 +22,8 @@
  *    findings and agent runs with an external lane (see "Security row" below).
  *  The two timelines are one SVG renderer that each of those rows configures (see "Timeline"
  *  below, issue 13 of each).
+ *  Under the rows, the score table (D.score, D-076): progress's running counts per use case and
+ *  their Total, drawn by its own function (see "Score" below), outside the rows.
  *  Every row's time axis is the last 2 minutes (D.chartSeconds), the design's "−2m … now".
  *  A chart is the design's: a title with the current value (the latest complete second),
  *  then the plot, back to front (D-066):
@@ -1531,6 +1533,31 @@ function renderIssues(ui, I, words) {
   setText(ui.stat.medianTimeToRemediate, I.medianTimeToRemediateText || "—");
 }
 
+// ---------- Score ----------
+// The score table under the rows (D-076): a row per use case of progress, with its name, then the
+// Total, all as the state sends them (D.score: it adds the Total up, and the names come with it,
+// as the rows' do, D-068). It lives outside #rows, which render() syncs one child per service and
+// would take it for a row it no longer has. Plain for now: the design comes later.
+const scoreRows = document.getElementById("score-rows");
+const scoreTotal = document.getElementById("score-total");
+function createScoreRow() {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<th scope="row"></th>${["anomalies", "correct", "wrongAction", "falseAlarms"]
+    .map(k => `<td data-k="${k}"></td>`).join("")}`;
+  return tr;
+}
+function setCounts(tr, counts) {
+  for (const td of tr.querySelectorAll("td")) setText(td, String(counts[td.dataset.k] ?? 0));
+}
+function renderScore(score) {
+  if (!score) return;
+  sync(scoreRows, score.rows || [], r => r.name, createScoreRow, (tr, r) => {
+    setText(tr.firstElementChild, r.name);
+    setCounts(tr, r);
+  });
+  setCounts(scoreTotal, score.total || {});
+}
+
 // ---------- Tooltip ----------
 // A box's or a mark's tooltip follows its node, which outlives the snapshots: each one
 // refreshes the words (an answer arrived, the times moved) or hides the tooltip once the
@@ -1572,6 +1599,49 @@ document.addEventListener("focusin", e => {
 });
 document.addEventListener("focusout", hideTip);
 
+// ---------- Data flow ----------
+// The header's "Data flow" link opens docs/data-flow.html over the whole window (D-075): a
+// modal <dialog> with the diagram in an iframe, loaded on the first open and kept. The wall
+// behind it keeps taking and drawing snapshots, but is inert and doesn't scroll. A plain
+// click or "/" opens it; a click with a modifier still follows the link, to a new tab. "/"
+// takes Shift, which some layouts need for it, but no other modifier. The × or Esc closes
+// it, Esc in the iframe too: after a click in the diagram, keys go to its window.
+const diagram = document.getElementById("diagram");
+const diagramLink = document.getElementById("diagram-link");
+function openDiagram() {
+  if (!diagram.querySelector("iframe")) {
+    const frame = document.createElement("iframe");
+    frame.src = diagramLink.getAttribute("href");
+    frame.title = "Data flow";
+    frame.addEventListener("load", () => frame.contentWindow.addEventListener("keydown", e => {
+      if (e.key === "Escape") diagram.close();
+    }));
+    diagram.append(frame);
+  }
+  hideTip();
+  lineHover = null; hideLineTip();
+  document.documentElement.classList.add("diagram-open");
+  diagram.showModal();
+}
+diagramLink.addEventListener("click", e => {
+  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  openDiagram();
+});
+document.addEventListener("keydown", e => {
+  if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey || diagram.open) return;
+  e.preventDefault();  // Firefox's Quick Find
+  openDiagram();
+});
+document.getElementById("diagram-close").addEventListener("click", () => diagram.close());
+diagram.addEventListener("close", () => {
+  document.documentElement.classList.remove("diagram-open");
+  // The dialog gives focus back to what had it before it opened. Opened with "/" from no
+  // element in particular, there is nothing to give back to, and focus would stay in the
+  // hidden iframe after a click in the diagram, with every key, "/" included, going to it.
+  if (diagram.contains(document.activeElement)) document.activeElement.blur();
+});
+
 // ---------- Render ----------
 // One ResizeObserver for every chart host: a new width redraws that chart.
 const ro = new ResizeObserver(entries => {
@@ -1594,6 +1664,7 @@ function render(D) {
   THRESHOLD = D.errorThresholdPct ?? THRESHOLD;
   ACTION = D.actionWords || ACTION;
   sync(document.getElementById("rows"), D.services || [], svc => svc.name, createRow, updateRow);
+  renderScore(D.score);
   setText(document.getElementById("updated"), clockText(D.updatedAt || Date.now() / 1000));
   refreshTip();
 }

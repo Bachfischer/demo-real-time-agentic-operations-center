@@ -1,4 +1,4 @@
--- Output table: ticket_decisions (the ticket responder's decision on each HIGH ticket, append-only)
+-- Output table: ticket_decisions (the ticket responder's decision on each HIGH ticket, upsert)
 --
 -- SINGLE SOURCE OF TRUTH for the ticket_decisions schema. The platform team's Terraform
 -- (platform-team/modules/developer/statements.tf) creates this table together with the
@@ -19,18 +19,35 @@
 -- ticket_id. Then the decision: action is ROLLBACK, SCALE_OUT or INVESTIGATE_UPSTREAM when the
 -- call succeeded and the answer parsed to one of them, and INVALID otherwise (never null, like
 -- ticket_triage.severity); reason is the responder's explanation; raw_response keeps the full
--- answer. Nothing here says what the ticket really called for: that is in ticket_answer_key,
+-- answer. Nothing here says what the ticket really called for: that is in answer_key (D-076),
 -- which no agent reads.
 --
 -- No Real-Time Context Engine, unlike patch_decisions: nothing asks about the ticket
 -- decisions over MCP, so Terraform turns none on for this topic (D-073).
 --
--- The same options as ticket_triage, 5 s watermark included. Read-uncommitted matters here
--- too: a committed reader would see each decision up to a minute late (D-063), and the wall,
--- which reads a record's Kafka timestamp as the moment the responder's run ended, would draw
--- it that much later. Delete cleanup (not compaction) with 24h is what lets `uv run reset` and
--- `uv run reset-all` empty the topic with delete-records. One bucket keeps the order. IF NOT
--- EXISTS never changes an existing table: a changed DDL needs a DROP TABLE first.
+-- An upsert table, keyed by its two leading columns, event_time and ticket_id (D-076): one
+-- decision per ticket, and the ticket's own event_time never changes, so running lab 5.3 a
+-- second time overwrites its decisions instead of adding a second copy. Confluent Cloud
+-- wants the key columns first, so the key is the leading columns and no column moved, and
+-- lab 5.3 did not change. The key makes event_time and ticket_id NOT NULL, as Flink does for
+-- every primary-key column (service_deployments' service_name too): ticket_triage always has
+-- both, and a null one would fail the INSERT. `uv run reset` writes a tombstone for every key,
+-- and Flink reads a tombstone as a DELETE of its key, so whatever is computed from this table
+-- downstream (the progress statement's score) takes those decisions back out.
+-- 'value.fields-include' = 'all' keeps the key columns in the value too, so ops-wall and
+-- `uv run evaluate` find every column in the value as before; a tombstone has no value, so
+-- only a reader that acts on one decodes the key.
+--
+-- Otherwise the options of ticket_triage, 5 s watermark included. Read-uncommitted matters
+-- here too: a committed reader would see each decision up to a minute late (D-063), and the
+-- wall, which reads a record's Kafka timestamp as the moment the responder's run ended, would
+-- draw it that much later. Delete cleanup (not compaction) with 24h stays, as on
+-- service_deployments: the upsert comes from the changelog mode and the key, not from
+-- compaction, and `uv run reset-all` still empties the topic with delete-records, which Kafka
+-- rejects on a compact-only topic. One bucket keeps the order. Not checked live: whether
+-- Confluent Cloud accepts 'value.fields-include' and the key columns first. IF NOT EXISTS
+-- never changes an existing table: a changed DDL needs a DROP TABLE first, and D-076 changed
+-- it (platform-team/README.md).
 
 CREATE TABLE IF NOT EXISTS `ticket_decisions` (
   `event_time` TIMESTAMP(3) COMMENT 'When the ticket was created, copied from ticket_triage',
@@ -40,16 +57,18 @@ CREATE TABLE IF NOT EXISTS `ticket_decisions` (
   `action` STRING NOT NULL COMMENT 'The responder decision: ROLLBACK, SCALE_OUT or INVESTIGATE_UPSTREAM, or INVALID when the call failed or the answer did not parse',
   `reason` STRING COMMENT 'The responder explanation, one or two sentences',
   `raw_response` STRING COMMENT 'The full responder answer, kept for debugging when parsing returns null',
-  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND,
+  PRIMARY KEY (`event_time`, `ticket_id`) NOT ENFORCED
 )
-DISTRIBUTED INTO 1 BUCKETS
+DISTRIBUTED BY (`event_time`, `ticket_id`) INTO 1 BUCKETS
 WITH (
-  'changelog.mode' = 'append',
+  'changelog.mode' = 'upsert',
   'connector' = 'confluent',
   'kafka.cleanup-policy' = 'delete',
   'kafka.consumer.isolation-level' = 'read-uncommitted',
   'kafka.message-timestamp-type' = 'create-time',
   'kafka.retention.time' = '24 h',
   'scan.startup.mode' = 'earliest-offset',
+  'value.fields-include' = 'all',
   'value.format' = 'avro-registry'
 );

@@ -1,7 +1,9 @@
 """`uv run reset` (D-071): which statements it deletes, that nothing is dropped or emptied until
-they are gone, and that the source topics, ops-sim and its state are never touched. Driven
-through `main(argv)` against a fake Flink session and a fake Kafka admin (the `install_fakes`
-fixture in tests/conftest.py), so no network is involved."""
+they are gone, that the decision topics get a tombstone per live key instead of being emptied
+(D-076), and that the source topics, ops-sim and its state are never touched, nor the
+platform's progress INSERT and its table (D-076). Driven through
+`main(argv)`, or `tombstone_topics` directly, against a fake Flink session and a fake Kafka (the
+`install_fakes` fixture in tests/conftest.py), so no network is involved."""
 
 import re
 from pathlib import Path
@@ -10,8 +12,9 @@ import pytest
 
 from opsgen.state import state_path
 from scripts import reset
-from scripts.common.topics import SOURCE_TOPICS
-from scripts.reset import OUTPUT_TOPICS, is_target, uses_lab_object, writes_output_table
+from scripts.common import topics
+from scripts.common.topics import DECISION_TOPICS, PROGRESS_TOPIC, SOURCE_TOPICS, tombstone_topics
+from scripts.reset import EMPTIED_TOPICS, OUTPUT_TOPICS, is_target, uses_lab_object, writes_output_table
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -58,6 +61,14 @@ def test_the_output_topics_are_the_eight_the_labs_write():
         "critical_cves",
         "patch_decisions",
     )
+
+
+def test_the_decision_topics_are_the_three_upsert_tables_and_the_other_five_are_emptied():
+    # D-076: the decision tables are keyed upsert tables, so reset tombstones them; the other five
+    # output topics are append tables, emptied with delete-records as before.
+    assert DECISION_TOPICS == ("remediation_decisions", "ticket_decisions", "patch_decisions")
+    assert set(DECISION_TOPICS) < set(OUTPUT_TOPICS)
+    assert EMPTIED_TOPICS == ("service_error_rate", "service_health", "p1_tickets", "ticket_triage", "critical_cves")
 
 
 # --- the matcher: what counts as "writes an output table" --------------------------
@@ -108,11 +119,12 @@ def test_matches_every_way_of_writing_an_insert_into_an_output_table(sql):
         "",
         "SELECT * FROM `p1_tickets`",
         "INSERT INTO support_tickets SELECT 1",  # a source table: the generator's, not a lab's
-        "INSERT INTO ticket_answer_key SELECT 1",
+        "INSERT INTO answer_key SELECT 1",  # the generator's too (D-076)
         "SELECT * FROM `critical_cves`",
         "INSERT INTO cve_scans SELECT 1",  # the generator's, like support_tickets
-        "INSERT INTO cve_answer_key SELECT 1",
         "INSERT INTO `patch_decisions_backup` SELECT 1",
+        "INSERT INTO progress SELECT 1",  # the platform's running score (D-076)
+        "INSERT INTO `my-env`.`my-cluster`.`progress` SELECT 1",
     ],
 )
 def test_ignores_everything_else(sql):
@@ -164,9 +176,34 @@ def test_ignores_comment_mentions_and_other_names(sql):
     assert not uses_lab_object(sql)
 
 
-@pytest.mark.parametrize("table", ["remediation_decisions", "ticket_decisions"])
+@pytest.mark.parametrize("table", ["remediation_decisions", "ticket_decisions", "progress"])
 def test_the_platform_team_ddl_is_not_a_target(table):
     assert not is_target((ROOT / "sql" / f"sink_{table}.sql").read_text())
+
+
+PROGRESS_INSERT = (ROOT / "sql/insert_progress.sql").read_text()
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [PROGRESS_INSERT, PROGRESS_INSERT[PROGRESS_INSERT.index("INSERT INTO") :]],
+    ids=["the file", "the statement Terraform runs"],
+)
+def test_the_progress_insert_is_not_a_target(sql):
+    """D-076: Terraform runs it in every environment, and it retracts tombstoned decisions by
+    itself. Neither matcher may pick it: it writes progress, not an output table, and it names
+    no agent, tool or connection, not even in a string, which `uses_lab_object` counts."""
+    assert not writes_output_table(sql)
+    assert not uses_lab_object(sql)
+    assert not is_target(sql)
+
+
+def test_progress_is_in_none_of_the_topic_sets_reset_touches():
+    # reset matches INSERTs into OUTPUT_TOPICS, tombstones DECISION_TOPICS and empties
+    # EMPTIED_TOPICS; the source topics are ops-sim's.
+    assert PROGRESS_TOPIC == "progress"
+    for topics_ in (OUTPUT_TOPICS, DECISION_TOPICS, EMPTIED_TOPICS, SOURCE_TOPICS):
+        assert PROGRESS_TOPIC not in topics_
 
 
 def test_a_comment_clause_does_not_hide_a_real_use():
@@ -174,6 +211,143 @@ def test_a_comment_clause_does_not_hide_a_real_use():
         "CREATE TABLE t (a STRING COMMENT 'release_agent') AS SELECT * FROM s, "
         "LATERAL TABLE(AI_RUN_AGENT('health_agent', 'x', 1))"
     )
+
+
+# --- tombstone_topics: the decision topics are upsert tables (D-076) -----------------
+
+
+@pytest.fixture
+def h(install_fakes):
+    return install_fakes(reset, topics=DECISION_TOPICS)
+
+
+def tombstone(*names: str) -> list[str]:
+    return tombstone_topics({}, names or DECISION_TOPICS, "Deleting every decision with a tombstone...")
+
+
+def test_tombstones_every_key_whose_latest_record_is_live(h, capsys):
+    h.kafka.add("ticket_decisions", b"a", b"first")
+    h.kafka.add("ticket_decisions", b"b", b"first")
+    h.kafka.add("ticket_decisions", b"a", b"rewritten")  # a second run overwrote it: still one key
+    h.kafka.add("ticket_decisions", b"c", b"first", partition=1)
+    assert tombstone("ticket_decisions") == []
+    assert sorted(h.kafka.produced) == [
+        ("ticket_decisions", 0, b"a", None),
+        ("ticket_decisions", 0, b"b", None),
+        ("ticket_decisions", 1, b"c", None),
+    ]
+    assert "  Topic ticket_decisions: 3 key(s) tombstoned\n" in capsys.readouterr().out
+    assert [c.closed for c in h.kafka.consumers] == [True]
+
+
+def test_skips_a_key_whose_latest_record_is_already_a_tombstone(h, capsys):
+    h.kafka.add("patch_decisions", b"gone", b"decision")
+    h.kafka.add("patch_decisions", b"gone", None)
+    h.kafka.add("patch_decisions", b"back", None)
+    h.kafka.add("patch_decisions", b"back", b"replayed")  # decided again after a reset: live
+    h.kafka.add("patch_decisions", None, b"keyless")  # older than the upsert tables: no key to delete
+    assert tombstone("patch_decisions") == []
+    assert h.kafka.produced == [("patch_decisions", 0, b"back", None)]
+    assert "  Topic patch_decisions: 1 key(s) tombstoned, 1 already were\n" in capsys.readouterr().out
+
+
+def test_a_second_reset_in_a_row_tombstones_nothing(h, capsys):
+    h.kafka.add("remediation_decisions", b"k", b"decision")
+    assert tombstone("remediation_decisions") == []
+    assert tombstone("remediation_decisions") == []  # it reads the first run's tombstone back
+    assert h.kafka.produced == [("remediation_decisions", 0, b"k", None)]
+    assert "  Topic remediation_decisions: 0 key(s) tombstoned, 1 already were\n" in capsys.readouterr().out
+
+
+def test_copies_the_raw_key_bytes_into_the_partition_they_came_from(h):
+    # An Avro key as Flink writes it: the magic byte, the schema id, then window_end and
+    # service_name. It is copied as it is, never decoded or serialized again, and goes back to its
+    # own partition, whichever partitioner wrote it.
+    key = b"\x00\x00\x01\x86\xa1\xd2\x8f\xe9\xa8\xc6\x65\x16web-gateway"
+    h.kafka.add("remediation_decisions", key, b"decision", partition=1)
+    assert tombstone("remediation_decisions") == []
+    assert h.kafka.produced == [("remediation_decisions", 1, key, None)]
+
+
+@pytest.mark.parametrize("failure", ["delivery report", "still queued"])
+def test_a_tombstone_that_is_not_delivered_is_a_problem(h, capsys, failure):
+    from confluent_kafka import KafkaError
+
+    h.kafka.add("ticket_decisions", b"a", b"decision")
+    h.kafka.add("ticket_decisions", b"b", b"decision")
+    if failure == "delivery report":
+        h.kafka.delivery_error = KafkaError(KafkaError._MSG_TIMED_OUT)
+    else:
+        h.kafka.undelivered = 1
+    assert tombstone("ticket_decisions", "patch_decisions") == ["could not tombstone every key of ticket_decisions"]
+    out = capsys.readouterr().out
+    if failure == "delivery report":
+        assert "  Topic ticket_decisions: 2 of 2 tombstone(s) not delivered (" in out and "Message timed out" in out
+    else:
+        assert "  Topic ticket_decisions: 1 of 2 tombstone(s) not delivered (still queued after 30 s)" in out
+    # The next topic is still done, and a tombstone still queued from ticket_decisions does not
+    # count against it.
+    assert "  Topic patch_decisions: 0 key(s) tombstoned" in out
+
+
+def test_a_missing_topic_is_a_problem_and_the_others_are_still_tombstoned(install_fakes, capsys):
+    h = install_fakes(reset, topics=("remediation_decisions", "patch_decisions"))
+    h.kafka.add("patch_decisions", b"k", b"decision")
+    assert tombstone() == ["topic ticket_decisions is missing"]
+    assert "  Topic ticket_decisions: MISSING — ask your platform team to re-apply" in capsys.readouterr().out
+    assert h.kafka.produced == [("patch_decisions", 0, b"k", None)]
+
+
+def test_a_transaction_marker_at_the_end_does_not_stall_the_read(h):
+    # The partition's last offset is a commit or abort marker, which no consumer gets as a record:
+    # the partition-EOF event ends the read instead.
+    h.kafka.add("ticket_decisions", b"k", b"decision")
+    h.kafka.add_marker("ticket_decisions")
+    assert tombstone("ticket_decisions") == []
+    assert h.kafka.produced == [("ticket_decisions", 0, b"k", None)]
+
+
+def test_a_read_that_never_reaches_the_end_is_a_problem_and_tombstones_nothing(h, monkeypatch, capsys):
+    # A key the read missed could be live; `reset` run again starts over and skips what is done.
+    monkeypatch.setattr(topics, "TOMBSTONE_READ_SECONDS", 0.05)
+    h.kafka.eof = False
+    h.kafka.add("ticket_decisions", b"k", b"decision")
+    h.kafka.add_marker("ticket_decisions")
+    assert tombstone("ticket_decisions") == ["could not read ticket_decisions to its end"]
+    assert h.kafka.produced == []
+    assert "  Topic ticket_decisions: not read to its end within 0 s, so nothing was tombstoned" in (
+        capsys.readouterr().out
+    )
+
+
+def test_the_consumer_reads_uncommitted_with_a_fresh_group_and_the_admin_clients_credentials(monkeypatch):
+    import confluent_kafka
+    import confluent_kafka.admin
+
+    configs: dict[str, list[dict]] = {"admin": [], "consumer": [], "producer": []}
+    monkeypatch.setattr(confluent_kafka.admin, "AdminClient", configs["admin"].append)
+    monkeypatch.setattr(confluent_kafka, "Consumer", configs["consumer"].append)
+    monkeypatch.setattr(confluent_kafka, "Producer", configs["producer"].append)
+    card = {
+        "AIOPS_KAFKA_BOOTSTRAP": "SASL_SSL://pkc-1.example:9092",
+        "AIOPS_KAFKA_API_KEY": "key",
+        "AIOPS_KAFKA_API_SECRET": "secret",
+    }
+    topics.kafka_admin(card)
+    topics.kafka_producer(card)
+    topics.kafka_consumer(card)
+    topics.kafka_consumer(card)
+    [admin] = configs["admin"]
+    assert admin["bootstrap.servers"] == "pkc-1.example:9092" and admin["sasl.username"] == "key"
+    assert configs["producer"] == [admin]
+    first, second = configs["consumer"]
+    assert {k: first[k] for k in admin} == admin
+    # A statement reset has just deleted can leave a transaction open: a read-committed consumer
+    # would wait at the last stable offset until it timed out.
+    assert first["isolation.level"] == "read_uncommitted"
+    assert first["enable.auto.commit"] is False
+    assert first["enable.partition.eof"] is True  # the end can be a transaction marker
+    assert first["group.id"].startswith("aiops-reset-") and second["group.id"] != first["group.id"]
 
 
 # --- the command ----------------------------------------------------------------------
@@ -184,8 +358,8 @@ def run(install_fakes, monkeypatch):
     monkeypatch.setattr(reset, "WAIT_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(reset, "POLL_SECONDS", 0.01)
 
-    def go(*, statements=(), stuck=(), topics=(*SOURCE_TOPICS, *OUTPUT_TOPICS)):
-        h = install_fakes(reset, statements=list(statements), stuck=stuck, topics=topics)
+    def go(*, statements=(), stuck=(), topics=(*SOURCE_TOPICS, *OUTPUT_TOPICS), records=None):
+        h = install_fakes(reset, statements=list(statements), stuck=stuck, topics=topics, records=records)
         reset.main(["--creds", h.card])
         return h
 
@@ -208,11 +382,11 @@ def test_deletes_the_output_inserts_and_whatever_uses_a_lab_object_but_not_other
             statement("create-tool", CREATE_TOOL, phase="COMPLETED"),
             statement("my-exploration", "SELECT * FROM `service_health` LIMIT 5"),
             statement("other-insert", "INSERT INTO other_table SELECT * FROM service_health"),
-            statement("incidents-watch", "SELECT * FROM service_incidents"),
+            statement("answer-key-watch", "SELECT * FROM answer_key"),
         ],
     )
     assert deleted(h) == {"errors", "health", "release", "health-agent", "create-release", "probe", "create-tool"}
-    assert set(h.session.statements) == {"my-exploration", "other-insert", "incidents-watch"}
+    assert set(h.session.statements) == {"my-exploration", "other-insert", "answer-key-watch"}
 
 
 def test_deletes_the_section_5_and_6_inserts_too(run):
@@ -257,17 +431,63 @@ def test_names_all_eight_tables_when_it_deletes(run, capsys):
     )
 
 
-def test_deletes_then_drops_then_empties_exactly_the_output_topics(run):
-    h = run(statements=[statement("health", HEALTH), statement("agent", AGENT)])
+def test_deletes_then_drops_then_tombstones_the_decisions_then_empties_the_other_output_topics(run):
+    # One live decision in each decision topic: each gets its tombstone, and no decision topic is
+    # emptied, since delete-records would leave Flink's state downstream as it was (D-076).
+    live = {topic: [(f"{topic}-key".encode(), b"decision")] for topic in DECISION_TOPICS}
+    h = run(statements=[statement("health", HEALTH), statement("agent", AGENT)], records=live)
     assert h.session.submitted == DROPS
     assert not any("TABLE" in sql for sql in h.session.submitted)  # the tables are the platform team's
-    assert sorted(h.admin.emptied) == sorted(OUTPUT_TOPICS)
-    assert [kind for kind, _ in h.events] == ["deleted", "deleted", *["emptied"] * len(OUTPUT_TOPICS)]
+    assert [(topic, key, value) for topic, _, key, value in h.kafka.produced] == [
+        (topic, f"{topic}-key".encode(), None) for topic in DECISION_TOPICS
+    ]
+    assert sorted(h.admin.emptied) == sorted(EMPTIED_TOPICS)
+    assert [kind for kind, _ in h.events] == [
+        "deleted",
+        "deleted",
+        *["tombstoned"] * len(DECISION_TOPICS),
+        *["emptied"] * len(EMPTIED_TOPICS),
+    ]
 
 
-def test_never_empties_a_source_topic(run):
-    h = run(statements=[statement("health", HEALTH)])
+def test_calls_each_helper_with_its_own_topics(install_fakes, monkeypatch):
+    calls = []
+    monkeypatch.setattr(reset, "tombstone_topics", lambda card, ts, heading: calls.append(("tombstone", ts)) or [])
+    monkeypatch.setattr(reset, "empty_topics", lambda card, ts, heading: calls.append(("empty", ts)) or [])
+    h = install_fakes(reset, topics=OUTPUT_TOPICS)
+    reset.main(["--creds", h.card])
+    assert calls == [("tombstone", DECISION_TOPICS), ("empty", EMPTIED_TOPICS)]
+
+
+def test_leaves_the_progress_insert_running_and_its_topic_alone(run):
+    # D-076: the decisions it counted are tombstoned, so its counts come down by themselves.
+    h = run(
+        statements=[statement("insert-progress", PROGRESS_INSERT), statement("health", HEALTH)],
+        topics=(*SOURCE_TOPICS, *OUTPUT_TOPICS, PROGRESS_TOPIC),
+        records={PROGRESS_TOPIC: [(b"web-gateway", b"score")]},
+    )
+    assert deleted(h) == {"health"}
+    assert "insert-progress" in h.session.statements
+    assert PROGRESS_TOPIC not in h.admin.emptied
+    assert all(topic != PROGRESS_TOPIC for topic, *_ in h.kafka.produced)
+
+
+def test_never_empties_or_tombstones_a_source_topic(run):
+    h = run(statements=[statement("health", HEALTH)], records={"answer_key": [(b"INC0042", b"incident")]})
     assert not set(h.admin.emptied) & set(SOURCE_TOPICS)
+    assert h.kafka.produced == []
+
+
+def test_a_tombstone_that_is_not_delivered_is_a_problem_and_exits_nonzero(install_fakes, capsys):
+    h = install_fakes(reset, topics=OUTPUT_TOPICS, records={"ticket_decisions": [(b"k", b"v")]})
+    h.kafka.undelivered = 1
+    with pytest.raises(SystemExit) as exit_:
+        reset.main(["--creds", h.card])
+    assert exit_.value.code == 1
+    out = capsys.readouterr().out
+    assert "reset finished with problems: could not tombstone every key of ticket_decisions" in out
+    assert sorted(h.admin.emptied) == sorted(EMPTIED_TOPICS)  # the rest still happened
+    assert "Next, run your statements again" not in out
 
 
 def test_leaves_the_generator_state_alone_even_while_ops_sim_runs(install_fakes, monkeypatch, tmp_path):
@@ -281,7 +501,7 @@ def test_leaves_the_generator_state_alone_even_while_ops_sim_runs(install_fakes,
     h = install_fakes(reset, topics=(*SOURCE_TOPICS, *OUTPUT_TOPICS))
     reset.main(["--creds", h.card])
     assert path.read_text() == before
-    assert sorted(h.admin.emptied) == sorted(OUTPUT_TOPICS)
+    assert sorted(h.admin.emptied) == sorted(EMPTIED_TOPICS)
 
 
 def test_a_statement_that_never_goes_away_means_nothing_is_dropped_or_emptied(install_fakes, monkeypatch, capsys):
@@ -305,7 +525,7 @@ def test_a_statement_that_never_goes_away_means_nothing_is_dropped_or_emptied(in
 
 def test_nothing_to_delete_still_drops_and_empties_and_exits_zero(run, capsys):
     h = run(statements=[statement("explore", "SELECT 1")])
-    assert sorted(h.admin.emptied) == sorted(OUTPUT_TOPICS)
+    assert sorted(h.admin.emptied) == sorted(EMPTIED_TOPICS)
     assert h.session.submitted == DROPS
     assert not any(kind == "deleted" for kind, _ in h.events)
     assert "No statement writes" in capsys.readouterr().out
@@ -327,7 +547,7 @@ def test_a_drop_that_fails_is_a_problem_and_the_rest_still_happen(install_fakes,
     assert len(h.session.submitted) == 7
     assert f"  {failing}: FAILED" in out
     assert f"reset finished with problems: drop {failing}" in out
-    assert sorted(h.admin.emptied) == sorted(OUTPUT_TOPICS)
+    assert sorted(h.admin.emptied) == sorted(EMPTIED_TOPICS)
     assert "Next, run your statements again" not in out
 
 
@@ -340,7 +560,7 @@ def test_a_missing_topic_is_reported_and_exits_nonzero(run, capsys):
     assert "Topic service_health: cleared" in out
 
 
-def test_prints_each_deleted_statement_then_the_drops_then_what_was_emptied(run, capsys):
+def test_prints_each_deleted_statement_then_the_drops_then_what_was_tombstoned_and_emptied(run, capsys):
     run(statements=[statement("health-1", HEALTH), statement("agent-1", AGENT)])
     out = capsys.readouterr().out
     # the SQL of every deleted statement, in full
@@ -352,8 +572,12 @@ def test_prints_each_deleted_statement_then_the_drops_then_what_was_emptied(run,
         out.index("  security_agent: dropped"),
         out.index("Dropping lab 6.2's tool and connection..."),
         out.index("  patch_agent_connection: dropped"),
+        out.index("Deleting every decision with a tombstone"),
+        out.index("Topic remediation_decisions: 0 key(s) tombstoned"),
+        out.index("Topic patch_decisions: 0 key(s) tombstoned"),
+        out.index("Emptying the other output topics"),
         out.index("Topic service_health: cleared"),
-        out.index("Topic remediation_decisions: cleared"),
+        out.index("Topic critical_cves: cleared"),
         out.index("Next, run your statements again"),
     ]
     assert positions == sorted(positions)
@@ -392,6 +616,10 @@ def test_the_next_steps_name_every_create_and_insert_in_lab_order(run, capsys):
     assert "new\n     tunnel URL" in tail
     assert "6.4 writes FAILED for every replayed finding" in tail
     assert "24 hours" in tail and "the ops wall shows misses until they have\ncaught up" in tail
+    # D-076: why the decisions were tombstoned and not emptied.
+    flat = " ".join(tail.split())
+    assert "remediation_decisions, ticket_decisions and patch_decisions were deleted with a tombstone per key" in flat
+    assert "upsert tables, and Flink reads a tombstone as a DELETE" in flat
     assert tail.index("caught up") < tail.index("Restart the ops wall")
 
 
@@ -402,5 +630,6 @@ def test_help_explains_the_command(capsys):
     out = " ".join(capsys.readouterr().out.split())  # argparse wraps to the terminal's width
     assert "service_health" in out and "remediation_decisions" in out and "ticket_decisions" in out
     assert "critical_cves" in out and "patch_decisions" in out
+    assert "with a tombstone" in out and "empty the other five topics" in out
     assert "source topics" in out and "ops-sim" in out
     assert "Run" in out

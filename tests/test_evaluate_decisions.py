@@ -125,21 +125,6 @@ def test_a_decision_from_an_agent_no_lab_creates_is_misrouted_invalid_and_unexpe
     assert rep.coverage.unexpected == [old]
 
 
-def test_a_window_two_agents_answered_breaks_one_agent_per_window():
-    """D-072: each agent reads its own table, and the two tables hold different services. Here an
-    older lab 4.3's latency INSERT answers beside the health agent."""
-    rows = _series("payments", 20, {10: {"lat": "HIGH"}})
-    two = [_dec("payments", 10), _dec("payments", 10, agent=RELEASE_AGENT)]
-    assert _score(two, rows, []).two_agents == [("payments", T0 + 110)]
-    assert _score(two[:1], rows, []).two_agents == []
-
-
-def test_a_repeated_decision_for_one_window_is_a_duplicate():
-    rows = _series("payments", 20, {10: {"lat": "HIGH"}})
-    rep = _score([_dec("payments", 10), _dec("payments", 10)], rows, [])
-    assert len(rep.coverage.duplicates) == 1
-
-
 # --- coverage ----------------------------------------------------------------------
 
 
@@ -359,11 +344,11 @@ def _main_with_tables(monkeypatch, capsys, decisions, argv=()):
     ]
     tables = {
         evaluate.SERVICE_HEALTH: health,
-        evaluate.SERVICE_INCIDENTS: [],
+        evaluate.ANSWER_KEY: [],
         evaluate.REMEDIATION_DECISIONS: decisions,
     }
     # a table not listed doesn't exist, as `_read_table` reports it (service_error_rate here)
-    monkeypatch.setattr(evaluate, "_read_table", lambda topic, creds, root: tables.get(topic))
+    monkeypatch.setattr(evaluate, "_read_table", lambda topic, creds, root, upsert=False: tables.get(topic))
     evaluate.main(list(argv))
     return " ".join(capsys.readouterr().out.split())  # rich wraps long lines
 
@@ -380,17 +365,15 @@ def test_a_missing_decisions_topic_skips_the_decision_half_too(monkeypatch, caps
     assert "decision half is skipped" in out
 
 
-def test_the_routing_section_names_each_missing_call_by_agent_and_trigger(monkeypatch, capsys):
+def test_the_coverage_section_names_each_missing_call_by_agent_and_trigger(monkeypatch, capsys):
     """The fixture's five payments latency anomalies, 09:46:00 to 09:46:50: the health agent
-    answered the first, and an older lab 4.3's latency INSERT answered it too (D-072)."""
+    answered the first (D-072)."""
     decision = {"window_end": "2026-11-12T09:46:00.000Z", "service_name": "payments", "agent_name": HEALTH_AGENT,
                 "trigger": "LATENCY_HIGH", "action": "ROLLBACK", "target": "2.9.4"}  # fmt: skip
-    stale = {**decision, "agent_name": RELEASE_AGENT}
-    out = _main_with_tables(monkeypatch, capsys, [decision, stale], ["--to", "2026-11-12T09:50:00Z"])
-    assert "One agent per window: no (1 windows reached two agents)" in out
+    out = _main_with_tables(monkeypatch, capsys, [decision], ["--to", "2026-11-12T09:50:00Z"])
     assert "1/5 anomalous rows have a decision with the right agent and trigger" in out
     assert "Missing decisions: 4 payments 09:46:10 health_agent LATENCY_HIGH" in out
-    assert "the wrong agent or trigger for it): 1" in out
+    assert "One agent per window" not in out  # the key rules it out (D-076)
 
 
 # --- the release agent: web-gateway's error-rate breaches (D-067, D-072) ---------------
@@ -449,17 +432,19 @@ def _main_with_error_rate(monkeypatch, capsys, health, argv=()):
                 "previous_version": "3.4.3", "last_change": "DEPLOY", "seconds_since_deploy": 10}  # fmt: skip
 
     start = T0 + 400
-    incident = {"incident_id": "INC0001", "incident_type": "BAD_DEPLOY_ERRORS", "service_name": "web-gateway",
-                "started_at": iso(start), "ended_at": iso(start + 11), "event_time": iso(start + 11),
-                "expected_trigger": "ERROR_RATE_HIGH", "expected_action": "ROLLBACK"}  # fmt: skip
+    # The incident's end record in answer_key (D-076), all nine columns.
+    incident = {"event_time": iso(start + 11), "trace_id": "INC0001", "service_name": "web-gateway",
+                "anomaly_type": "BAD_DEPLOY_ERRORS", "expected_action": "ROLLBACK",
+                "expected_trigger": "ERROR_RATE_HIGH", "started_at": iso(start), "deadline": iso(start + 35),
+                "ended_at": iso(start + 11)}  # fmt: skip
     tables = {
         evaluate.SERVICE_ERROR_RATE: [rec(k, "HIGH" if k == 40 else "NORMAL") for k in range(80)],
-        evaluate.SERVICE_INCIDENTS: [incident],
+        evaluate.ANSWER_KEY: [incident],
         evaluate.REMEDIATION_DECISIONS: [],
     }
     if health is not None:
         tables[evaluate.SERVICE_HEALTH] = health
-    monkeypatch.setattr(evaluate, "_read_table", lambda topic, creds, root: tables.get(topic))
+    monkeypatch.setattr(evaluate, "_read_table", lambda topic, creds, root, upsert=False: tables.get(topic))
     evaluate.main(["--minutes", "11", "--to", iso(T0 + 700), *argv])
     return " ".join(capsys.readouterr().out.split())
 
@@ -474,3 +459,122 @@ def test_evaluate_dumps_and_rereads_the_error_rate_rows(monkeypatch, capsys, tmp
     dump = tmp_path / "error_rate.jsonl"
     _main_with_error_rate(monkeypatch, capsys, health=None, argv=["--dump-error-rate", str(dump)])
     assert len(dump.read_text().splitlines()) == 80
+
+
+def test_the_metric_half_scores_offline_against_an_answer_key_dump(monkeypatch, capsys, tmp_path):
+    """D-076: --dump-answer-key keeps every answer_key record, and --answer-key-rows gives the
+    offline metric half its incidents back. lab 2.2's rows read back through --rows score the
+    same, since a service_error_rate record reads like a service_health one."""
+    from scripts import evaluate
+    from scripts.common.topic_reader import iso
+
+    rows, key = tmp_path / "error_rate.jsonl", tmp_path / "answer_key.jsonl"
+    dumps = ["--dump-error-rate", str(rows), "--dump-answer-key", str(key)]
+    online = _main_with_error_rate(monkeypatch, capsys, None, dumps)
+    assert "Wrote 1 rows to" in online and len(key.read_text().splitlines()) == 1
+
+    def no_kafka(topic, creds, root, upsert=False):
+        raise AssertionError(f"read {topic} over Kafka offline")
+
+    monkeypatch.setattr(evaluate, "_read_table", no_kafka)
+    evaluate.main(["--minutes", "11", "--to", iso(T0 + 700), "--rows", str(rows), "--answer-key-rows", str(key)])
+    offline = " ".join(capsys.readouterr().out.split())
+    assert "(1 ended incidents)" in offline
+    assert "BAD_DEPLOY_ERRORS: 1/1 detected within 3 windows" in offline
+
+
+# --- remediation_decisions is an upsert table (D-076) ---------------------------------------
+
+
+def _kafka(monkeypatch, topics):
+    """Fake what `evaluate._read_table` reads over Kafka (the network boundary, below the upsert
+    semantics): `topics` maps a topic to its records as `read_topic(..., keys=True)` returns them,
+    keys and tombstones included. Read without keys, a topic gives its values and no tombstone. A
+    topic not listed doesn't exist. Returns the (topic, keys) of every read."""
+    from scripts.common import credentials, topic_reader
+    from scripts.common.topic_reader import KAFKA_KEY, TOMBSTONE
+
+    reads = []
+
+    def read_topic(card, topic, *, timestamps=False, keys=False):
+        reads.append((topic, keys))
+        if topic not in topics:
+            raise topic_reader.TopicNotFound(topic)
+        if keys:
+            return [dict(r) for r in topics[topic]]
+        return [{k: v for k, v in r.items() if k != KAFKA_KEY} for r in topics[topic] if not r.get(TOMBSTONE)]
+
+    monkeypatch.setattr(topic_reader, "read_topic", read_topic)
+    monkeypatch.setattr(credentials, "load_card", lambda creds, root: (None, {}))
+    return reads
+
+
+def _keyed(window_end, agent=HEALTH_AGENT, action="ROLLBACK", written="09:47:00"):
+    """A remediation_decisions record on the fixture's payments, as read_topic(keys=True) hands it
+    over: the value (every column, 'value.fields-include' = 'all'), its Avro key and its Kafka
+    timestamp, times as the decoder gives them."""
+    from datetime import datetime
+
+    from scripts.common.topic_reader import KAFKA_KEY, KAFKA_TIMESTAMP
+
+    we = datetime.fromisoformat(f"2026-11-12T{window_end}")  # naive: a TIMESTAMP(3)
+    return {"window_end": we, "service_name": "payments", "agent_name": agent, "trigger": "LATENCY_HIGH",
+            "action": action, "target": "2.9.4" if action == "ROLLBACK" else None, "reason": "r", "raw_response": "",
+            KAFKA_KEY: {"window_end": we, "service_name": "payments"},
+            KAFKA_TIMESTAMP: datetime.fromisoformat(f"2026-11-12T{written}+00:00")}  # fmt: skip
+
+
+def _tombstone(window_end):
+    from datetime import datetime
+
+    from scripts.common.topic_reader import KAFKA_KEY, TOMBSTONE
+
+    we = datetime.fromisoformat(f"2026-11-12T{window_end}")
+    return {TOMBSTONE: True, KAFKA_KEY: {"window_end": we, "service_name": "payments"}}
+
+
+def test_remediation_decisions_is_read_as_an_upsert_table_and_its_dump_holds_the_rows(
+    monkeypatch, capsys, tmp_path
+):  # fmt: skip
+    """The fixture's five anomalies. The health agent answers 09:46:00, but an older lab 4.3 left
+    running answers it later and replaces that answer; its 09:46:10 answer is tombstoned by a
+    reset; its 09:46:20 answer is written twice, OBSERVE then ROLLBACK, by an INSERT started again
+    without a reset. Two rows are left, and the stale one still fails its checks."""
+    import json
+    from pathlib import Path
+
+    from scripts import evaluate
+
+    health = [json.loads(line) for line in (Path(__file__).parent / "fixtures/opswall/service_health.jsonl")
+              .read_text().splitlines() if line.strip()]  # fmt: skip
+    records = [
+        _keyed("09:46:00"),
+        _keyed("09:46:10"),
+        _tombstone("09:46:10"),
+        _keyed("09:46:00", agent=RELEASE_AGENT, written="09:47:05"),
+        _keyed("09:46:20", action="OBSERVE"),
+        _keyed("09:46:20", written="09:48:00"),
+    ]
+    reads = _kafka(monkeypatch, {evaluate.SERVICE_HEALTH: health, evaluate.ANSWER_KEY: [],
+                                 evaluate.REMEDIATION_DECISIONS: records})  # fmt: skip
+    dumps = {name: tmp_path / f"{name}.jsonl" for name in ("health", "key", "decisions")}
+    evaluate.main(["--to", "2026-11-12T09:50:00Z", "--dump", str(dumps["health"]),
+                   "--dump-answer-key", str(dumps["key"]), "--dump-decisions", str(dumps["decisions"])])  # fmt: skip
+    online = " ".join(capsys.readouterr().out.split())
+    assert {topic for topic, keys in reads if keys} == {evaluate.REMEDIATION_DECISIONS}
+    assert "2 decisions in the scored range (2 read in total)" in online
+    assert "1/5 anomalous rows have a decision with the right agent and trigger" in online
+    assert "Missing decisions: 4 payments 09:46:00 health_agent LATENCY_HIGH" in online
+    assert "the wrong agent or trigger for it): 1" in online
+    assert "│ release_agent │ 1 │ 100% │ 1 │ ROLLBACK 1 │" in online  # the stale answer is misrouted
+
+    rows = [json.loads(line) for line in dumps["decisions"].read_text().splitlines()]
+    assert [(r["window_end"], r["agent_name"], r["action"], r["kafka_timestamp"]) for r in rows] == [
+        ("2026-11-12T09:46:00.000Z", RELEASE_AGENT, "ROLLBACK", "2026-11-12T09:47:05.000Z"),
+        ("2026-11-12T09:46:20.000Z", HEALTH_AGENT, "ROLLBACK", "2026-11-12T09:48:00.000Z"),
+    ]  # the rows in the order they were last written, with nothing of the key but its columns
+
+    evaluate.main(["--to", "2026-11-12T09:50:00Z", "--rows", str(dumps["health"]),
+                   "--answer-key-rows", str(dumps["key"]), "--decision-rows", str(dumps["decisions"])])  # fmt: skip
+    offline = " ".join(capsys.readouterr().out.split())
+    assert online[online.index("Agents") :] == offline[offline.index("Agents") :]

@@ -9,17 +9,30 @@ again, and the whole retained history flows through the new version. It:
    `patch_decisions`) or names one of the five agents, lab 6.2's `patch_agent_tool` or
    `patch_agent_connection` outside a comment (an `AI_RUN_AGENT` SELECT, or the CREATE that
    made the object). It prints each one's SQL first, the way back if the workspace cell is
-   gone, then waits until they are gone. If one stays, it drops nothing, empties nothing and
-   exits nonzero, because a running INSERT would write into an emptied topic again;
+   gone, then waits until they are gone. If one stays, it drops nothing, deletes no record and
+   exits nonzero, because a running INSERT would write into an emptied topic again, or write a
+   decision again after its tombstone;
 2. drops the five agents, then the tool, then the connection, since each uses the next
    (D-070). `CREATE AGENT`, `CREATE TOOL` and `CREATE CONNECTION` have no `IF NOT EXISTS`, so
    labs 4.2, 5.2, 5.3, 6.2 and 6.3 could not run again otherwise, changed or not;
-3. empties the eight output topics. The tables are the platform team's (D-050), so they stay.
+3. writes a tombstone for every decision in `remediation_decisions`, `ticket_decisions` and
+   `patch_decisions` (D-076). They are upsert tables keyed by their leading columns, and Flink
+   reads a tombstone as a DELETE of its key, so every statement downstream of them, the
+   platform's running score in `progress` among them, takes those decisions back out. Emptying
+   the topics would not: a running statement that has already read a record never hears that
+   it is gone. The topics are read uncommitted, since a statement just deleted can leave a
+   transaction open;
+4. empties the other five output topics with delete-records. The tables are the platform
+   team's (D-050), so they stay.
 
-It never touches the seven source topics ops-sim writes to, ops-sim itself, or the generator's
-persisted state: they keep filling throughout the workshop. Every lab INSERT reads its source
+It never touches the five source topics ops-sim writes to, ops-sim itself, or the generator's
+persisted state: they keep filling throughout the workshop. Nor does it touch the platform's
+progress INSERT or the `progress` table it writes (D-076): that INSERT writes no lab output
+table and names no lab object, so neither matcher picks it, and it retracts the tombstoned
+decisions by itself. Every lab INSERT reads its source
 from the earliest offset (D-071), so the INSERTs run again replay up to 24 h of history into
-the emptied topics with no duplicates; the agents call the model for every replayed row.
+the emptied topics with no duplicates, and write each replayed decision under the key its
+tombstone deleted; the agents call the model for every replayed row.
 Statements are matched on their SQL text: comments, backticks, catalog and database prefixes
 and letter case are ignored. Nothing is rebuilt automatically: the SQL stays in your
 workspace, so click Run to start a statement again. For the full wipe, the source topics and
@@ -38,11 +51,14 @@ from scripts.common.credentials import resolve_card
 from scripts.common.flink import FlinkSession, wait_until_gone
 from scripts.common.lab_objects import LAB_OBJECT_NAMES, drop_lab_objects
 from scripts.common.paths import get_project_root
-from scripts.common.topics import OUTPUT_TOPICS, empty_topics
+from scripts.common.topics import DECISION_TOPICS, OUTPUT_TOPICS, empty_topics, tombstone_topics
 
 WAIT_TIMEOUT_SECONDS = 60
 POLL_SECONDS = 2
 _ANY_OUTPUT_TABLE = f"{', '.join(OUTPUT_TOPICS[:-1])} or {OUTPUT_TOPICS[-1]}"
+# The output topics emptied with delete-records: every one but the upsert decision tables, which
+# are tombstoned key by key instead (D-076).
+EMPTIED_TOPICS = tuple(t for t in OUTPUT_TOPICS if t not in DECISION_TOPICS)
 _USE_LAB_OBJECT = "use a lab agent, tool or connection"
 
 _IDENT = r"(?:`[^`]+`|\w+)"
@@ -130,6 +146,9 @@ def _print_next_steps() -> None:
     print("\nEach INSERT replays up to 24 hours of history. The agents call the model for every replayed")
     print("anomaly, P1 ticket and critical finding first, so the ops wall shows misses until they have")
     print("caught up.")
+    print("\nThe decisions in remediation_decisions, ticket_decisions and patch_decisions were deleted with a")
+    print("tombstone per key, not emptied: they are upsert tables, and Flink reads a tombstone as a DELETE,")
+    print("so whatever counts them takes them back out. Each replayed decision writes its key again.")
     print("\nRestart the ops wall (Ctrl-C, then `uv run ops-wall`) for a clean view.")
 
 
@@ -138,8 +157,9 @@ def main(argv: list[str] | None = None) -> None:
         description=(
             "Delete the statements that write service_error_rate, service_health, remediation_decisions, "
             "p1_tickets, ticket_triage, ticket_decisions, critical_cves or patch_decisions, or use a lab "
-            "agent, tool or connection; drop the agents, the tool and the connection; empty those eight topics. "
-            "The source topics, ops-sim and its state are left alone."
+            "agent, tool or connection; drop the agents, the tool and the connection; delete every decision in "
+            "remediation_decisions, ticket_decisions and patch_decisions with a tombstone, and empty the other five "
+            "topics. The source topics, ops-sim and its state are left alone."
         ),
         epilog="Your SQL stays in your workspace: click Run to start a statement again.",
     )
@@ -170,7 +190,10 @@ def main(argv: list[str] | None = None) -> None:
         print(f"\nNo statement writes {_ANY_OUTPUT_TABLE}, or uses a lab agent, tool or connection.")
 
     problems = drop_lab_objects(session, label="aiops-reset")
-    problems += empty_topics(card, OUTPUT_TOPICS, "Emptying the output topics (the tables stay)...")
+    problems += tombstone_topics(
+        card, DECISION_TOPICS, "Deleting every decision with a tombstone (upsert tables, so Flink retracts them)..."
+    )
+    problems += empty_topics(card, EMPTIED_TOPICS, "Emptying the other output topics (the tables stay)...")
     if problems:
         print("\nreset finished with problems: " + "; ".join(problems))
         sys.exit(1)

@@ -1165,15 +1165,17 @@ def test_the_insert_reads_back_every_answer_the_security_agent_is_shown():
 
 def test_the_security_insert_header_says_what_it_costs_and_how_its_times_compare():
     """The header: the earliest offset (every replayed row is a model call, and on PATCH a call to
-    the laptop, so the patch agent starts first), patch_status worked out here, two runs writing
-    every decision twice, and the time zones checked: event_time and TO_TIMESTAMP both hold UTC."""
+    the laptop, so the patch agent starts first), patch_status worked out here, a second run
+    overwriting each decision since patch_decisions is an upsert table (D-076), and the time
+    zones checked: event_time and TO_TIMESTAMP both hold UTC."""
     sql = read(SECURITY_INSERT)
     header = " ".join(line.removeprefix("--").strip() for line in sql[: sql.index("INSERT INTO")].splitlines())
     assert header.startswith("6.4 ")
     for words in ("from the earliest offset", "the patch agent on your laptop", "tunnel first",
-                  "patch_status is worked out here", "writes every decision twice", "TO_TIMESTAMP",
-                  "UTC+0", "event_time"):  # fmt: skip
+                  "patch_status is worked out here", "a second run overwrites each decision", "upsert",
+                  "TO_TIMESTAMP", "UTC+0", "event_time"):  # fmt: skip
         assert words in header, words
+    assert "writes every decision twice" not in header and "empties the table" not in header
 
 
 def test_the_call_rate_check_reads_a_stopped_patch_agent_as_lab_6_4_writes_it():
@@ -1426,14 +1428,18 @@ def test_table_declares_the_columns_in_order(table_sql):
     assert tuple(found) == DECISION_COLUMNS
 
 
-def test_table_is_append_only_and_readable_before_commit(table_sql):
-    assert "'changelog.mode' = 'append'" in table_sql
+def test_table_is_an_upsert_table_keyed_by_window_and_service_and_readable_before_commit(table_sql):
+    """D-076: one decision per (window_end, service_name), since each service has one agent
+    (D-072), so a second run of a 4.3 INSERT overwrites its decisions."""
+    assert "PRIMARY KEY (`window_end`, `service_name`) NOT ENFORCED" in table_sql
+    assert "'changelog.mode' = 'upsert'" in table_sql
+    assert "'value.fields-include' = 'all'" in table_sql
     assert "'kafka.consumer.isolation-level' = 'read-uncommitted'" in table_sql
 
 
 def test_table_is_created_by_the_platform_team_and_can_be_emptied(table_sql):
-    """D-050: Terraform runs this DDL, so it must be re-runnable; `reset` and `reset-all`
-    empty the topic with delete-records, which needs delete cleanup."""
+    """D-050: Terraform runs this DDL, so it must be re-runnable; `reset-all` empties the topic
+    with delete-records, which needs delete cleanup (D-076: `reset` tombstones its keys)."""
     assert "CREATE TABLE IF NOT EXISTS `remediation_decisions`" in table_sql
     assert "'kafka.cleanup-policy' = 'delete'" in table_sql
 
@@ -1518,10 +1524,12 @@ def test_the_ticket_table_declares_the_columns_in_order(ticket_table_sql):
 
 
 def test_the_ticket_table_is_created_by_the_platform_team_and_can_be_emptied(ticket_table_sql):
-    """D-050: Terraform runs this DDL too, so it must be re-runnable; `reset` and `reset-all`
-    empty the topic with delete-records, which needs delete cleanup."""
+    """D-050: Terraform runs this DDL too, so it must be re-runnable; `reset-all` empties the
+    topic with delete-records, which needs delete cleanup. D-076: an upsert table keyed by the
+    ticket's event_time and id, which `reset` tombstones."""
     assert "CREATE TABLE IF NOT EXISTS `ticket_decisions`" in ticket_table_sql
-    assert "'changelog.mode' = 'append'" in ticket_table_sql
+    assert "PRIMARY KEY (`event_time`, `ticket_id`) NOT ENFORCED" in ticket_table_sql
+    assert "'changelog.mode' = 'upsert'" in ticket_table_sql
     assert "'kafka.consumer.isolation-level' = 'read-uncommitted'" in ticket_table_sql
     assert "'kafka.cleanup-policy' = 'delete'" in ticket_table_sql
 

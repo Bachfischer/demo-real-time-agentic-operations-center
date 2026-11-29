@@ -11,9 +11,9 @@
 -- from Zendesk and ServiceNow, about 4 a minute: one record per ticket, written when
 -- it is created. The priority is what the reporter picked, and reporters
 -- over-prioritise, so a P1 is not always a real outage: an agent recovers the real
--- severity. Nothing here says what the ticket really is; the simulator writes that to
--- ticket_answer_key, which the agents never read. Append-only so the tickets can be
--- replayed. No key columns, exactly like service_incidents: the generator sends the raw
+-- severity. Nothing here says what the ticket really is; the simulator writes a truly HIGH
+-- one to answer_key (D-076), which the agents never read. Append-only so the tickets can be
+-- replayed. No key columns, exactly like service_metrics: the generator sends the raw
 -- service_name string as the message key, and service_name stays in the value. (DISTRIBUTED
 -- BY HASH would make service_name a key column, which Confluent Cloud requires first in
 -- the schema and registers as an Avro key the generator doesn't write; one bucket keeps

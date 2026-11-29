@@ -1,31 +1,44 @@
-# The workshop's tables and model, created as the platform team: the seven source tables
-# (service_metrics, service_deployments, service_incidents, checkout's support_tickets
-# and ticket_answer_key, D-068, and the scanner's cve_scans and cve_answer_key, D-070),
-# the eight output tables the labs fill with INSERT statements (service_error_rate,
-# service_health, remediation_decisions; section 5's p1_tickets and ticket_triage, D-068, and
-# ticket_decisions, D-073; section 6's critical_cves and patch_decisions, D-070), and the
-# model: 16 statements. patch_decisions also gets its RTCE topic (D-070). With that, main.tf's
-# five resources and the root's name suffix, that is 23 resources per developer. A demo
-# environment (deploy_labs = true, D-069) also gets the labs' 16 statements, at the end of
-# this file: 32 statements, 39 resources.
+# The workshop's tables and model, created as the platform team: the five source tables
+# (service_metrics, service_deployments, answer_key, the one answer key for every use case,
+# D-076, checkout's support_tickets, D-068, and the scanner's cve_scans, D-070), the eight
+# output tables the labs fill with INSERT statements (service_error_rate, service_health,
+# remediation_decisions; section 5's p1_tickets and ticket_triage, D-068, and
+# ticket_decisions, D-073; section 6's critical_cves and patch_decisions, D-070), progress,
+# the running score, the model, and the INSERT that keeps progress filled (D-076): 16
+# statements. patch_decisions also gets its RTCE topic (D-070). With that, main.tf's five
+# resources and the root's name suffix, that is 23 resources per developer. A demo environment
+# (deploy_labs = true, D-069) also gets the labs' 16 statements, at the end of this file: 32
+# statements, 39 resources.
 # Each statement is signed with the Global key and runs as that key's owner (principal_id).
 #
+# Each statement has a fixed name (D-077): its resource name with hyphens, such as
+# create-service-metrics-table or insert-progress. The Console, `confluent flink statement
+# list` and `uv run reset` then say what a statement is, instead of a generated tf-<id>. A name
+# is unique within an environment, and every developer has their own. Two consequences:
+# - The provider can't rename a statement: a changed name fails in place, so apply with
+#   `-replace`.
+# - A name can't be taken twice. When the provider's double POST answers 409 ("already
+#   exists"), the statement the first POST created holds the name, outside the state. A re-run
+#   doesn't clear that, as it did with generated names. Delete that statement (README, "If the
+#   apply stops"), then apply again.
+#
 # The DDL is all IF NOT EXISTS, so re-running apply is a no-op for anything already
-# there (e.g. after the provider's double-POST 409 flake, or after terminal
-# statements are auto-deleted at 30 days). The same property means a changed DDL never
-# reaches an existing table: DROP TABLE it first, then apply again.
+# there (e.g. after terminal statements are auto-deleted at 30 days). The same property
+# means a changed DDL never reaches an existing table: DROP TABLE it first, then apply again.
 #
 # The CREATE TABLE bodies are copied from the files in sql/ (source_*.sql and sink_*.sql),
 # the single source of truth for every schema, because this folder must work when copied
-# out of the repo. tests/test_platform_team_sync.py catches drift between these heredocs
-# and the sql/ files.
+# out of the repo, and so is the progress INSERT (sql/insert_progress.sql).
+# tests/test_platform_team_sync.py catches drift between these heredocs and the sql/ files.
 #
 # The statements are chained with depends_on in one line (D-037), in the order of this
-# file: the source tables, then the output tables in the order the labs fill them, the
-# model, and then the labs' statements in lab order. The RTCE topic hangs off the chain,
-# after patch_decisions' table. tests/test_platform_team_sync.py checks the chain.
+# file: the source tables, then the output tables in the order the labs fill them, progress,
+# the model, the progress INSERT, and then the labs' statements in lab order. The RTCE topic
+# hangs off the chain, after patch_decisions' table. tests/test_platform_team_sync.py checks
+# the chain.
 
 resource "confluent_flink_statement" "create_service_metrics_table" {
+  statement_name = "create-service-metrics-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -67,6 +80,7 @@ resource "confluent_flink_statement" "create_service_metrics_table" {
 }
 
 resource "confluent_flink_statement" "create_service_deployments_table" {
+  statement_name = "create-service-deployments-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -111,7 +125,8 @@ resource "confluent_flink_statement" "create_service_deployments_table" {
   depends_on = [confluent_flink_statement.create_service_metrics_table]
 }
 
-resource "confluent_flink_statement" "create_service_incidents_table" {
+resource "confluent_flink_statement" "create_answer_key_table" {
+  statement_name = "create-answer-key-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -123,15 +138,16 @@ resource "confluent_flink_statement" "create_service_incidents_table" {
   }
 
   statement = <<-EOT
-    CREATE TABLE IF NOT EXISTS `service_incidents` (
-      `event_time` TIMESTAMP(3) COMMENT 'When this record was emitted; also the Kafka record timestamp',
-      `incident_id` STRING COMMENT 'Stable id for this incident across its start and end records',
-      `service_name` STRING COMMENT 'Service the incident affects (foreign key to service_deployments)',
-      `incident_type` STRING COMMENT 'BAD_DEPLOY or UPSTREAM_DROP on payments, BAD_DEPLOY_ERRORS on web-gateway',
-      `started_at` TIMESTAMP(3) COMMENT 'Wall-clock time degradation began (for BAD_DEPLOY and BAD_DEPLOY_ERRORS, the same tick as the deploy)',
-      `ended_at` TIMESTAMP(3) COMMENT 'Wall-clock time degradation ended; NULL on the start record, set on the end record',
-      `expected_trigger` STRING COMMENT 'What should flag it: LATENCY_HIGH or TRAFFIC_LOW in service_health, ERROR_RATE_HIGH in service_error_rate',
-      `expected_action` STRING COMMENT 'What the agent should pick: ROLLBACK or INVESTIGATE_UPSTREAM',
+    CREATE TABLE IF NOT EXISTS `answer_key` (
+      `event_time` TIMESTAMP(3) COMMENT 'When this record was written; also the Kafka record timestamp',
+      `trace_id` STRING COMMENT 'The anomaly id: an incident_id (INC0042), a ticket_id (ZD-48215, INC0041872) or a finding_id (SCAN-000123)',
+      `service_name` STRING COMMENT 'The key of the score: web-gateway or payments for an incident, checkout for a ticket, code-security for a finding',
+      `anomaly_type` STRING COMMENT 'BAD_DEPLOY_ERRORS on web-gateway, BAD_DEPLOY or UPSTREAM_DROP on payments, HIGH_TICKET or CRITICAL_FINDING',
+      `expected_action` STRING COMMENT 'What its decision should be: ROLLBACK or INVESTIGATE_UPSTREAM for an incident; ROLLBACK, SCALE_OUT or INVESTIGATE_UPSTREAM for a ticket; PATCH or DISMISS for a finding',
+      `expected_trigger` STRING COMMENT 'Incidents only, what should flag it: LATENCY_HIGH or TRAFFIC_LOW in service_health, ERROR_RATE_HIGH in service_error_rate; NULL otherwise',
+      `started_at` TIMESTAMP(3) COMMENT 'Incidents: when degradation began (for a bad deploy, the same tick as the deploy); tickets and findings: their event_time',
+      `deadline` TIMESTAMP(3) COMMENT 'Incidents only: started_at plus the incident cap (35 s), fixed even if an agent ends it early; NULL otherwise',
+      `ended_at` TIMESTAMP(3) COMMENT 'NULL on the first record of an anomaly; set on the end record of an incident',
       WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
     )
     DISTRIBUTED INTO 1 BUCKETS
@@ -156,6 +172,7 @@ resource "confluent_flink_statement" "create_service_incidents_table" {
 }
 
 resource "confluent_flink_statement" "create_support_tickets_table" {
+  statement_name = "create-support-tickets-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -195,50 +212,11 @@ resource "confluent_flink_statement" "create_support_tickets_table" {
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
-  depends_on = [confluent_flink_statement.create_service_incidents_table]
-}
-
-resource "confluent_flink_statement" "create_ticket_answer_key_table" {
-  organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
-  compute_pool { id = confluent_flink_compute_pool.main.id }
-  principal { id = var.principal_id }
-  rest_endpoint = data.confluent_flink_region.main.rest_endpoint
-  credentials {
-    key    = var.confluent_cloud_api_key
-    secret = var.confluent_cloud_api_secret
-  }
-
-  statement = <<-EOT
-    CREATE TABLE IF NOT EXISTS `ticket_answer_key` (
-      `event_time` TIMESTAMP(3) COMMENT 'When the ticket was created (its support_tickets event_time); also the Kafka record timestamp',
-      `ticket_id` STRING COMMENT 'The ticket this answers for (support_tickets.ticket_id)',
-      `true_severity` STRING COMMENT 'What the simulator meant: HIGH (many customers cannot buy or pay) or LOW; P2 and P3 are always LOW',
-      `expected_action` STRING COMMENT 'For a HIGH ticket, what the responder should pick: ROLLBACK, SCALE_OUT or INVESTIGATE_UPSTREAM; NULL when LOW',
-      WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
-    )
-    DISTRIBUTED INTO 1 BUCKETS
-    WITH (
-      'changelog.mode' = 'append',
-      'connector' = 'confluent',
-      'kafka.cleanup-policy' = 'delete',
-      'kafka.consumer.isolation-level' = 'read-uncommitted',
-      'kafka.message-timestamp-type' = 'create-time',
-      'kafka.retention.time' = '24 h',
-      'scan.startup.mode' = 'earliest-offset',
-      'value.format' = 'avro-registry'
-    );
-  EOT
-
-  properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
-    "sql.current-database" = confluent_kafka_cluster.main.display_name
-  }
-
-  depends_on = [confluent_flink_statement.create_support_tickets_table]
+  depends_on = [confluent_flink_statement.create_answer_key_table]
 }
 
 resource "confluent_flink_statement" "create_cve_scans_table" {
+  statement_name = "create-cve-scans-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -280,49 +258,11 @@ resource "confluent_flink_statement" "create_cve_scans_table" {
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
-  depends_on = [confluent_flink_statement.create_ticket_answer_key_table]
-}
-
-resource "confluent_flink_statement" "create_cve_answer_key_table" {
-  organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
-  compute_pool { id = confluent_flink_compute_pool.main.id }
-  principal { id = var.principal_id }
-  rest_endpoint = data.confluent_flink_region.main.rest_endpoint
-  credentials {
-    key    = var.confluent_cloud_api_key
-    secret = var.confluent_cloud_api_secret
-  }
-
-  statement = <<-EOT
-    CREATE TABLE IF NOT EXISTS `cve_answer_key` (
-      `event_time` TIMESTAMP(3) COMMENT 'When the finding was reported (its cve_scans event_time); also the Kafka record timestamp',
-      `finding_id` STRING COMMENT 'The finding this answers for (cve_scans.finding_id)',
-      `expected_action` STRING COMMENT 'For a critical finding (CVSS 9.0 or more), what the security agent should answer: PATCH (shipped in a deployed service and the vulnerable code is used) or DISMISS; NULL when not critical',
-      WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
-    )
-    DISTRIBUTED INTO 1 BUCKETS
-    WITH (
-      'changelog.mode' = 'append',
-      'connector' = 'confluent',
-      'kafka.cleanup-policy' = 'delete',
-      'kafka.consumer.isolation-level' = 'read-uncommitted',
-      'kafka.message-timestamp-type' = 'create-time',
-      'kafka.retention.time' = '24 h',
-      'scan.startup.mode' = 'earliest-offset',
-      'value.format' = 'avro-registry'
-    );
-  EOT
-
-  properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
-    "sql.current-database" = confluent_kafka_cluster.main.display_name
-  }
-
-  depends_on = [confluent_flink_statement.create_cve_scans_table]
+  depends_on = [confluent_flink_statement.create_support_tickets_table]
 }
 
 resource "confluent_flink_statement" "create_service_error_rate_table" {
+  statement_name = "create-service-error-rate-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -365,10 +305,11 @@ resource "confluent_flink_statement" "create_service_error_rate_table" {
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
-  depends_on = [confluent_flink_statement.create_cve_answer_key_table]
+  depends_on = [confluent_flink_statement.create_cve_scans_table]
 }
 
 resource "confluent_flink_statement" "create_service_health_table" {
+  statement_name = "create-service-health-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -422,6 +363,7 @@ resource "confluent_flink_statement" "create_service_health_table" {
 }
 
 resource "confluent_flink_statement" "create_remediation_decisions_table" {
+  statement_name = "create-remediation-decisions-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -441,16 +383,18 @@ resource "confluent_flink_statement" "create_remediation_decisions_table" {
       `action` STRING NOT NULL COMMENT 'ROLLBACK, INVESTIGATE_UPSTREAM, OBSERVE, or INVALID',
       `target` STRING COMMENT 'Version for a ROLLBACK from the release agent or the health agent, otherwise null',
       `reason` STRING COMMENT 'The agent explanation, one or two sentences',
-      `raw_response` STRING COMMENT 'The full agent answer, kept for debugging when parsing returns null'
+      `raw_response` STRING COMMENT 'The full agent answer, kept for debugging when parsing returns null',
+      PRIMARY KEY (`window_end`, `service_name`) NOT ENFORCED
     )
-    DISTRIBUTED INTO 1 BUCKETS
+    DISTRIBUTED BY (`window_end`, `service_name`) INTO 1 BUCKETS
     WITH (
-      'changelog.mode' = 'append',
+      'changelog.mode' = 'upsert',
       'connector' = 'confluent',
       'kafka.cleanup-policy' = 'delete',
       'kafka.consumer.isolation-level' = 'read-uncommitted',
       'kafka.retention.time' = '24 h',
       'scan.startup.mode' = 'earliest-offset',
+      'value.fields-include' = 'all',
       'value.format' = 'avro-registry'
     );
   EOT
@@ -464,6 +408,7 @@ resource "confluent_flink_statement" "create_remediation_decisions_table" {
 }
 
 resource "confluent_flink_statement" "create_p1_tickets_table" {
+  statement_name = "create-p1-tickets-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -507,6 +452,7 @@ resource "confluent_flink_statement" "create_p1_tickets_table" {
 }
 
 resource "confluent_flink_statement" "create_ticket_triage_table" {
+  statement_name = "create-ticket-triage-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -553,6 +499,7 @@ resource "confluent_flink_statement" "create_ticket_triage_table" {
 }
 
 resource "confluent_flink_statement" "create_ticket_decisions_table" {
+  statement_name = "create-ticket-decisions-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -572,17 +519,19 @@ resource "confluent_flink_statement" "create_ticket_decisions_table" {
       `action` STRING NOT NULL COMMENT 'The responder decision: ROLLBACK, SCALE_OUT or INVESTIGATE_UPSTREAM, or INVALID when the call failed or the answer did not parse',
       `reason` STRING COMMENT 'The responder explanation, one or two sentences',
       `raw_response` STRING COMMENT 'The full responder answer, kept for debugging when parsing returns null',
-      WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+      WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND,
+      PRIMARY KEY (`event_time`, `ticket_id`) NOT ENFORCED
     )
-    DISTRIBUTED INTO 1 BUCKETS
+    DISTRIBUTED BY (`event_time`, `ticket_id`) INTO 1 BUCKETS
     WITH (
-      'changelog.mode' = 'append',
+      'changelog.mode' = 'upsert',
       'connector' = 'confluent',
       'kafka.cleanup-policy' = 'delete',
       'kafka.consumer.isolation-level' = 'read-uncommitted',
       'kafka.message-timestamp-type' = 'create-time',
       'kafka.retention.time' = '24 h',
       'scan.startup.mode' = 'earliest-offset',
+      'value.fields-include' = 'all',
       'value.format' = 'avro-registry'
     );
   EOT
@@ -596,6 +545,7 @@ resource "confluent_flink_statement" "create_ticket_decisions_table" {
 }
 
 resource "confluent_flink_statement" "create_critical_cves_table" {
+  statement_name = "create-critical-cves-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -641,6 +591,7 @@ resource "confluent_flink_statement" "create_critical_cves_table" {
 }
 
 resource "confluent_flink_statement" "create_patch_decisions_table" {
+  statement_name = "create-patch-decisions-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -665,17 +616,19 @@ resource "confluent_flink_statement" "create_patch_decisions_table" {
       `patch_started_at` TIMESTAMP(3) COMMENT 'When the patch agent started, from its reply; null unless parsed',
       `patch_finished_at` TIMESTAMP(3) COMMENT 'When the patch agent finished, from its reply; null unless parsed',
       `raw_response` STRING COMMENT 'The full security agent answer, kept for debugging when parsing returns null',
-      WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+      WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND,
+      PRIMARY KEY (`event_time`, `finding_id`) NOT ENFORCED
     )
-    DISTRIBUTED INTO 1 BUCKETS
+    DISTRIBUTED BY (`event_time`, `finding_id`) INTO 1 BUCKETS
     WITH (
-      'changelog.mode' = 'append',
+      'changelog.mode' = 'upsert',
       'connector' = 'confluent',
       'kafka.cleanup-policy' = 'delete',
       'kafka.consumer.isolation-level' = 'read-uncommitted',
       'kafka.message-timestamp-type' = 'create-time',
       'kafka.retention.time' = '24 h',
       'scan.startup.mode' = 'earliest-offset',
+      'value.fields-include' = 'all',
       'value.format' = 'avro-registry'
     );
   EOT
@@ -711,6 +664,51 @@ resource "confluent_rtce_topic" "patch_decisions" {
   depends_on = [confluent_flink_statement.create_patch_decisions_table]
 }
 
+# progress, the platform's running score (D-076): one row per use case, kept by the INSERT
+# below. It comes after the eight output tables, since its INSERT reads answer_key and the three
+# decision tables, and before the model, so the tables stay together.
+resource "confluent_flink_statement" "create_progress_table" {
+  statement_name = "create-progress-table"
+  organization { id = data.confluent_organization.main.id }
+  environment { id = confluent_environment.main.id }
+  compute_pool { id = confluent_flink_compute_pool.main.id }
+  principal { id = var.principal_id }
+  rest_endpoint = data.confluent_flink_region.main.rest_endpoint
+  credentials {
+    key    = var.confluent_cloud_api_key
+    secret = var.confluent_cloud_api_secret
+  }
+
+  statement = <<-EOT
+    CREATE TABLE IF NOT EXISTS `progress` (
+      `service_name` STRING NOT NULL COMMENT 'The use case this row scores, as answer_key names it: web-gateway, payments, checkout or code-security',
+      `anomalies` INT NOT NULL COMMENT 'Anomalies in answer_key, each counted once by its first record, answered or not',
+      `correct` INT NOT NULL COMMENT 'Anomalies whose decision has the expected action; a PATCH only if the patch did not fail',
+      `wrong_action` INT NOT NULL COMMENT 'Anomalies whose decision has another action: INVALID, OBSERVE on an incident, or a PATCH whose patch failed',
+      `false_alarms` INT NOT NULL COMMENT 'Decisions that match no anomaly and do something: ROLLBACK, INVESTIGATE_UPSTREAM, SCALE_OUT or PATCH',
+      PRIMARY KEY (`service_name`) NOT ENFORCED
+    )
+    DISTRIBUTED BY (`service_name`) INTO 1 BUCKETS
+    WITH (
+      'changelog.mode' = 'upsert',
+      'connector' = 'confluent',
+      'kafka.cleanup-policy' = 'delete',
+      'kafka.consumer.isolation-level' = 'read-uncommitted',
+      'kafka.retention.time' = '24 h',
+      'scan.startup.mode' = 'earliest-offset',
+      'value.fields-include' = 'all',
+      'value.format' = 'avro-registry'
+    );
+  EOT
+
+  properties = {
+    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-database" = confluent_kafka_cluster.main.display_name
+  }
+
+  depends_on = [confluent_flink_statement.create_patch_decisions_table]
+}
+
 # CSP Hosted Flink Model Inference only: Confluent runs the model, so there is no
 # connection and no cloud key. The name llm_textgen_model is what the agent SQL
 # (sections 4 to 6 of the walkthrough) references.
@@ -724,6 +722,7 @@ locals {
 }
 
 resource "confluent_flink_statement" "llm_textgen_model" {
+  statement_name = "llm-textgen-model"
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -741,7 +740,128 @@ resource "confluent_flink_statement" "llm_textgen_model" {
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
-  depends_on = [confluent_flink_statement.create_patch_decisions_table]
+  depends_on = [confluent_flink_statement.create_progress_table]
+}
+
+# The progress INSERT (sql/insert_progress.sql, D-076): answer_key against the three decision
+# tables, into progress. It runs in every environment, not behind deploy_labs: the score
+# belongs to the platform, like the tables, and no lab writes it. Its copy is checked character
+# for character, like the labs' (tests/test_platform_team_sync.py). It is the last statement
+# that is always on, after the model, and the labs' statements come after it.
+#
+# A long-running INSERT, like the labs' INSERTs below: the same two properties, no `stopped`
+# argument, and depends_on waits only until it is RUNNING. A change to its SQL replaces it (the
+# provider's statement argument forces a new resource), and the new statement counts everything
+# again from the earliest offsets and rewrites the four rows: progress is keyed by service_name,
+# so nothing has to be emptied first. `uv run reset` never deletes it: it writes no lab output
+# table and names no lab agent, tool or connection. `uv run reset-all` deletes it with every
+# other running statement, and a plain apply starts it again, as it does the labs' INSERTs
+# (D-071), so it needs no -replace. Not checked live.
+resource "confluent_flink_statement" "insert_progress" {
+  statement_name = "insert-progress"
+  organization { id = data.confluent_organization.main.id }
+  environment { id = confluent_environment.main.id }
+  compute_pool { id = confluent_flink_compute_pool.main.id }
+  principal { id = var.principal_id }
+  rest_endpoint = data.confluent_flink_region.main.rest_endpoint
+  credentials {
+    key    = var.confluent_cloud_api_key
+    secret = var.confluent_cloud_api_secret
+  }
+
+  statement = <<-EOT
+    INSERT INTO `progress`
+    WITH
+      anomalies AS (
+        SELECT `trace_id`, `service_name`, `expected_action`, `started_at`, `deadline`
+        FROM `answer_key`
+        WHERE `ended_at` IS NULL
+      ),
+      incident_decisions AS (
+        -- Each incident's earliest overlapping window.
+        SELECT `service_name`, `trace_id`, `action`
+        FROM (
+          SELECT a.`service_name`, a.`trace_id`, d.`action`,
+            ROW_NUMBER() OVER (PARTITION BY a.`service_name`, a.`trace_id` ORDER BY d.`window_end` ASC) AS rn
+          FROM anomalies a
+          JOIN `remediation_decisions` d
+            ON d.`service_name` = a.`service_name`
+           AND d.`window_end` > a.`started_at`
+           AND d.`window_end` - INTERVAL '10' SECOND < a.`deadline`
+        )
+        WHERE rn = 1
+      ),
+      scored AS (
+        -- One row per anomaly. A comparison with a missing decision is null, so it counts in
+        -- anomaly only.
+        SELECT a.`service_name`, 1 AS anomaly,
+          CASE WHEN i.`action` = a.`expected_action` THEN 1 ELSE 0 END AS correct,
+          CASE WHEN i.`action` <> a.`expected_action` THEN 1 ELSE 0 END AS wrong,
+          0 AS false_alarm
+        FROM anomalies a
+        LEFT JOIN incident_decisions i
+          ON i.`service_name` = a.`service_name` AND i.`trace_id` = a.`trace_id`
+        WHERE a.`service_name` IN ('web-gateway', 'payments')
+        UNION ALL
+        SELECT a.`service_name`, 1,
+          CASE WHEN t.`action` = a.`expected_action` THEN 1 ELSE 0 END,
+          CASE WHEN t.`action` <> a.`expected_action` THEN 1 ELSE 0 END,
+          0
+        FROM anomalies a
+        LEFT JOIN `ticket_decisions` t ON t.`ticket_id` = a.`trace_id`
+        WHERE a.`service_name` = 'checkout'
+        UNION ALL
+        SELECT a.`service_name`, 1,
+          CASE WHEN p.`action` = a.`expected_action` AND COALESCE(p.`patch_status`, '') <> 'FAILED' THEN 1 ELSE 0 END,
+          CASE WHEN p.`action` <> a.`expected_action` OR p.`patch_status` = 'FAILED' THEN 1 ELSE 0 END,
+          0
+        FROM anomalies a
+        LEFT JOIN `patch_decisions` p ON p.`finding_id` = a.`trace_id`
+        WHERE a.`service_name` = 'code-security'
+        UNION ALL
+        -- One row per false alarm: a decision that does something and matches no anomaly.
+        SELECT d.`service_name`, 0, 0, 0, 1
+        FROM `remediation_decisions` d
+        WHERE d.`action` IN ('ROLLBACK', 'INVESTIGATE_UPSTREAM')
+          AND NOT EXISTS (
+            SELECT 1 FROM anomalies a
+            WHERE a.`service_name` = d.`service_name`
+              AND d.`window_end` > a.`started_at`
+              AND d.`window_end` - INTERVAL '10' SECOND < a.`deadline`
+          )
+        UNION ALL
+        SELECT 'checkout', 0, 0, 0, 1
+        FROM `ticket_decisions` t
+        WHERE t.`action` IN ('ROLLBACK', 'SCALE_OUT', 'INVESTIGATE_UPSTREAM')
+          AND NOT EXISTS (
+            SELECT 1 FROM anomalies a
+            WHERE a.`service_name` = 'checkout' AND a.`trace_id` = t.`ticket_id`
+          )
+        UNION ALL
+        SELECT 'code-security', 0, 0, 0, 1
+        FROM `patch_decisions` p
+        WHERE p.`action` = 'PATCH'
+          AND NOT EXISTS (
+            SELECT 1 FROM anomalies a
+            WHERE a.`service_name` = 'code-security' AND a.`trace_id` = p.`finding_id`
+          )
+      )
+    SELECT
+      `service_name`,
+      SUM(anomaly) AS `anomalies`,
+      SUM(correct) AS `correct`,
+      SUM(wrong) AS `wrong_action`,
+      SUM(false_alarm) AS `false_alarms`
+    FROM scored
+    GROUP BY `service_name`;
+  EOT
+
+  properties = {
+    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-database" = confluent_kafka_cluster.main.display_name
+  }
+
+  depends_on = [confluent_flink_statement.llm_textgen_model]
 }
 
 # The labs' sixteen statements, for a demo environment only (D-069): off unless deploy_labs
@@ -772,6 +892,8 @@ resource "confluent_flink_statement" "llm_textgen_model" {
 # Lab 2.2 (sql/2.2_service_error_rate.sql): web-gateway's error-rate rule, written to service_error_rate.
 resource "confluent_flink_statement" "insert_service_error_rate" {
   count = var.deploy_labs ? 1 : 0
+
+  statement_name = "insert-service-error-rate"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
@@ -841,12 +963,14 @@ resource "confluent_flink_statement" "insert_service_error_rate" {
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
-  depends_on = [confluent_flink_statement.llm_textgen_model]
+  depends_on = [confluent_flink_statement.insert_progress]
 }
 
 # Lab 2.5 (sql/2.5_service_health.sql): payments' ARIMA detection, written to service_health.
 resource "confluent_flink_statement" "insert_service_health" {
   count = var.deploy_labs ? 1 : 0
+
+  statement_name = "insert-service-health"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
@@ -956,6 +1080,8 @@ resource "confluent_flink_statement" "insert_service_health" {
 resource "confluent_flink_statement" "create_release_agent" {
   count = var.deploy_labs ? 1 : 0
 
+  statement_name = "create-release-agent"
+
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -1012,6 +1138,8 @@ resource "confluent_flink_statement" "create_release_agent" {
 # Lab 4.2 (sql/4.2_health_agent.sql): the health agent, payments' agent (D-072).
 resource "confluent_flink_statement" "create_health_agent" {
   count = var.deploy_labs ? 1 : 0
+
+  statement_name = "create-health-agent"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
@@ -1082,6 +1210,8 @@ resource "confluent_flink_statement" "create_health_agent" {
 resource "confluent_flink_statement" "insert_release_agent" {
   count = var.deploy_labs ? 1 : 0
 
+  statement_name = "insert-release-agent"
+
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -1141,6 +1271,8 @@ resource "confluent_flink_statement" "insert_release_agent" {
 # the trigger worked out once, traffic before latency (D-072).
 resource "confluent_flink_statement" "insert_health_agent" {
   count = var.deploy_labs ? 1 : 0
+
+  statement_name = "insert-health-agent"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
@@ -1223,6 +1355,8 @@ resource "confluent_flink_statement" "insert_health_agent" {
 resource "confluent_flink_statement" "insert_p1_tickets" {
   count = var.deploy_labs ? 1 : 0
 
+  statement_name = "insert-p1-tickets"
+
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -1251,6 +1385,8 @@ resource "confluent_flink_statement" "insert_p1_tickets" {
 # Lab 5.2 (sql/5.2_ticket_classifier.sql): the ticket classifier.
 resource "confluent_flink_statement" "create_ticket_classifier" {
   count = var.deploy_labs ? 1 : 0
+
+  statement_name = "create-ticket-classifier"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
@@ -1325,6 +1461,8 @@ resource "confluent_flink_statement" "create_ticket_classifier" {
 resource "confluent_flink_statement" "insert_ticket_classifier" {
   count = var.deploy_labs ? 1 : 0
 
+  statement_name = "insert-ticket-classifier"
+
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -1374,6 +1512,8 @@ resource "confluent_flink_statement" "insert_ticket_classifier" {
 # Lab 5.3 (sql/5.3_ticket_responder.sql): the ticket responder.
 resource "confluent_flink_statement" "create_ticket_responder" {
   count = var.deploy_labs ? 1 : 0
+
+  statement_name = "create-ticket-responder"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
@@ -1454,6 +1594,8 @@ resource "confluent_flink_statement" "create_ticket_responder" {
 resource "confluent_flink_statement" "insert_ticket_responder" {
   count = var.deploy_labs ? 1 : 0
 
+  statement_name = "insert-ticket-responder"
+
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -1509,6 +1651,8 @@ resource "confluent_flink_statement" "insert_ticket_responder" {
 resource "confluent_flink_statement" "insert_critical_cves" {
   count = var.deploy_labs ? 1 : 0
 
+  statement_name = "insert-critical-cves"
+
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -1545,6 +1689,8 @@ resource "confluent_flink_statement" "insert_critical_cves" {
 # over with the new URL (README, "A demo environment").
 resource "confluent_flink_statement" "create_patch_agent_connection" {
   count = var.deploy_labs ? 1 : 0
+
+  statement_name = "create-patch-agent-connection"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
@@ -1587,6 +1733,8 @@ resource "confluent_flink_statement" "create_patch_agent_connection" {
 resource "confluent_flink_statement" "create_patch_agent_tool" {
   count = var.deploy_labs ? 1 : 0
 
+  statement_name = "create-patch-agent-tool"
+
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -1619,6 +1767,8 @@ resource "confluent_flink_statement" "create_patch_agent_tool" {
 # Lab 6.3 (sql/6.3_security_agent.sql): the security agent, which calls the tool on PATCH.
 resource "confluent_flink_statement" "create_security_agent" {
   count = var.deploy_labs ? 1 : 0
+
+  statement_name = "create-security-agent"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }
@@ -1718,6 +1868,8 @@ resource "confluent_flink_statement" "create_security_agent" {
 # decision to patch_decisions.
 resource "confluent_flink_statement" "insert_security_agent" {
   count = var.deploy_labs ? 1 : 0
+
+  statement_name = "insert-security-agent"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = confluent_environment.main.id }

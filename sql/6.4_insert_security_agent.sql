@@ -6,7 +6,8 @@
 -- replays up to 24 hours of findings through both of them, and every finding in the table gets
 -- a decision, those from before this INSERT started too. Start `uv run patch-agent` and its
 -- tunnel first: every finding decided while it cannot be reached is written unpatched (see
--- below), every replayed one included, and only `uv run reset` takes those rows back out.
+-- below), every replayed one included, and stays so until a second run decides it again (see
+-- the end) or `uv run reset` takes it back out.
 -- There is no filter here, because 6.1 already kept only the critical findings: about 1.2
 -- calls a minute once it has caught up, half of them PATCH.
 --
@@ -41,9 +42,11 @@
 -- so each text column falls back to N/A, as in 5.2. The score needs none: 6.1 copies only
 -- scores of 9.0 and above, never a null one.
 --
--- Running it twice calls the agent, and the patch agent, twice for every finding, and writes
--- every decision twice. To start clean, run `uv run reset`, which empties the table and drops
--- the agents, the tool and the connection; then run 6.1, 6.2, 6.3 and this INSERT again.
+-- Running it twice calls the agent, and the patch agent, twice for every finding, but a second
+-- run overwrites each decision instead of writing it twice: patch_decisions is an upsert
+-- table keyed by the finding's event_time and finding_id (D-076). To start clean, run
+-- `uv run reset`, which deletes every decision (a tombstone per key) and drops the agents,
+-- the tool and the connection; then run 6.1, 6.2, 6.3 and this INSERT again.
 INSERT INTO `patch_decisions`
 SELECT
   f.`event_time`, f.`finding_id`, f.`repository`, f.`cve_id`, f.`cvss_score`,

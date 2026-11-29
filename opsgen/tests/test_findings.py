@@ -1,4 +1,5 @@
-"""Code security incidents (D-070): the finding templates, the scan clock and the CVE answer key."""
+"""Code security incidents (D-070): the finding templates, the scan clock and the answer key, where
+only the critical findings go (D-076)."""
 
 import io
 import json
@@ -198,9 +199,9 @@ def test_about_4_findings_a_minute_30_percent_critical_half_of_them_patch():
     drawn = _run_clock(11, hours * 3600)
     n = len(drawn)
     assert n / (hours * 60) == pytest.approx(4, abs=0.2)  # Poisson(1/15) a second
-    critical = [f for f in drawn if f.answer_key["expected_action"] is not None]
+    critical = [f for f in drawn if f.expected_action is not None]
     assert len(critical) / n == pytest.approx(0.30, abs=0.02)
-    actions = Counter(f.answer_key["expected_action"] for f in critical)
+    actions = Counter(f.expected_action for f in critical)
     assert set(actions) == {"PATCH", "DISMISS"}
     assert actions["PATCH"] / len(critical) == pytest.approx(0.5, abs=0.04)
 
@@ -215,7 +216,7 @@ def test_the_three_dismiss_reasons_come_equally_often(monkeypatch):
 
     monkeypatch.setattr(findings, "fill", spy)
     drawn = _run_clock(12, 20 * 3600)
-    assert [t.expected_action for t in used] == [f.answer_key["expected_action"] for f in drawn]
+    assert [t.expected_action for t in used] == [f.expected_action for f in drawn]
     reasons = Counter(t.dismiss_reason for t in used if t.expected_action == "DISMISS")
     assert set(reasons) == set(DISMISS_REASONS)
     dismissed = sum(reasons.values())
@@ -227,22 +228,22 @@ def test_critical_scores_are_9_to_10_and_the_rest_4_to_8_9_with_one_decimal():
     for f in drawn:
         score = f.scan["cvss_score"]
         assert isinstance(score, float) and round(score, 1) == score
-        if f.answer_key["expected_action"] is None:
+        if f.expected_action is None:
             assert 4.0 <= score <= 8.9, f
         else:
             assert 9.0 <= score <= 10.0, f
-    critical = {f.scan["cvss_score"] for f in drawn if f.answer_key["expected_action"]}
-    ordinary = {f.scan["cvss_score"] for f in drawn if not f.answer_key["expected_action"]}
+    critical = {f.scan["cvss_score"] for f in drawn if f.expected_action}
+    ordinary = {f.scan["cvss_score"] for f in drawn if not f.expected_action}
     assert {9.0, 10.0} <= critical and {4.0, 8.9} <= ordinary  # both ends are drawn
 
 
 def test_a_finding_takes_its_template_and_its_score_from_its_category():
     for f in _run_clock(14, 3 * 3600):
-        record, key = f
-        critical = key["expected_action"] is not None
+        record, action = f
+        critical = action is not None
         assert (record["cvss_score"] >= 9.0) == critical
         assert record["cve_id"] in {a.cve_id for a in ADVISORIES[critical]}
-        if key["expected_action"] == "PATCH":
+        if action == "PATCH":
             assert record["repository"] in SERVICES
 
 
@@ -259,7 +260,17 @@ FINDING_FIELDS = [
     "cvss_score",
     "finding",
 ]
-ANSWER_KEY_FIELDS = ["event_time", "finding_id", "expected_action"]
+ANSWER_KEY_FIELDS = [
+    "event_time",
+    "trace_id",
+    "service_name",
+    "anomaly_type",
+    "expected_action",
+    "expected_trigger",
+    "started_at",
+    "deadline",
+    "ended_at",
+]
 
 
 def _sim_findings(sim, seconds, start=0):
@@ -267,23 +278,39 @@ def _sim_findings(sim, seconds, start=0):
     return [(now, f) for k in range(seconds) for now in [sim.start + start + k] for f in sim.tick(now).findings]
 
 
-def test_every_finding_has_exactly_one_answer_key_on_the_same_tick():
+def test_only_a_critical_finding_has_an_answer_key_and_on_the_same_tick():
+    # D-076: anomalies only, PATCH and DISMISS alike. A finding below CVSS 9.0 publishes
+    # nothing, as its score in cve_scans already says it isn't critical.
     sim = Simulation(1, start=1_800_000_000.0)
     drawn = _sim_findings(sim, 1800)
     assert len(drawn) > 60
-    for now, (finding, key) in drawn:
-        assert list(finding) == FINDING_FIELDS and list(key) == ANSWER_KEY_FIELDS
-        assert finding["event_time"] == key["event_time"] == round(now * 1000)  # the tick itself
-        assert finding["finding_id"] == key["finding_id"]
-        assert (key["expected_action"] is None) == (finding["cvss_score"] < 9.0)
-        assert key["expected_action"] in (None, "PATCH", "DISMISS")
+    assert {f.expected_action for _, f in drawn} == {None, "PATCH", "DISMISS"}
+    for now, f in drawn:
+        finding, key = f.scan, f.answer_key
+        assert list(finding) == FINDING_FIELDS
+        assert finding["event_time"] == round(now * 1000)  # the tick itself
+        assert (key is None) == (f.expected_action is None) == (finding["cvss_score"] < 9.0)
+        if key is None:
+            continue
+        assert list(key) == ANSWER_KEY_FIELDS
+        assert key == {
+            "event_time": finding["event_time"],
+            "trace_id": finding["finding_id"],
+            "service_name": "code-security",
+            "anomaly_type": "CRITICAL_FINDING",
+            "expected_action": f.expected_action,
+            "expected_trigger": None,
+            "started_at": finding["event_time"],
+            "deadline": None,
+            "ended_at": None,
+        }
     ids = [f["finding_id"] for _, (f, _) in drawn]
     assert len(ids) == len(set(ids))
 
 
 def test_the_records_have_the_fields_of_their_avsc():
     avsc = Path(__file__).resolve().parents[2] / "schemas"
-    for name, names in (("cve_scans", FINDING_FIELDS), ("cve_answer_key", ANSWER_KEY_FIELDS)):
+    for name, names in (("cve_scans", FINDING_FIELDS), ("answer_key", ANSWER_KEY_FIELDS)):
         schema = json.loads((avsc / f"{name}.avsc").read_text())
         assert [f["name"] for f in schema["fields"]] == names, name
 

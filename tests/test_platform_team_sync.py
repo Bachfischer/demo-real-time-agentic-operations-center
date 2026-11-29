@@ -1,13 +1,15 @@
 """platform-team/ must work when copied out of the repo, so its developer module
-carries its own copies of the fifteen CREATE TABLE statements (seven source tables, eight
-output tables, ticket_decisions the last to come, D-073) and of the labs' sixteen statements
+carries its own copies of the fourteen CREATE TABLE statements (five source tables, answer_key
+the one answer key since D-076, eight output tables, ticket_decisions the last to come,
+D-073, and progress, the running score, D-076), of the progress INSERT (D-076) and of the labs'
+sixteen statements
 (D-069; section 4's four are one agent and one INSERT per use case, D-072, and section 6's five
 come from D-070).
 This test keeps those copies in step with the single source of truth in sql/ (the tables
-with whitespace normalized, the labs character for character, apart from lab 6.2's
-endpoint, which is patch_agent_url), the labs' statements behind deploy_labs, the
-statements chained in the order they are created in, and the Real-Time Context Engine on
-patch_decisions once its table exists (D-070)."""
+with whitespace normalized, the INSERTs and agents character for character, apart from lab
+6.2's endpoint, which is patch_agent_url), the labs' statements behind deploy_labs and the
+progress INSERT not, the statements chained in the order they are created in, and the
+Real-Time Context Engine on patch_decisions once its table exists (D-070)."""
 
 import re
 import textwrap
@@ -24,11 +26,9 @@ STATEMENTS_TF = ROOT / "platform-team/modules/developer/statements.tf"
 COPIED_TABLES = (
     ("service_metrics", "sql/source_service_metrics.sql"),
     ("service_deployments", "sql/source_service_deployments.sql"),
-    ("service_incidents", "sql/source_service_incidents.sql"),
+    ("answer_key", "sql/source_answer_key.sql"),  # D-076
     ("support_tickets", "sql/source_support_tickets.sql"),  # D-068
-    ("ticket_answer_key", "sql/source_ticket_answer_key.sql"),
     ("cve_scans", "sql/source_cve_scans.sql"),  # D-070
-    ("cve_answer_key", "sql/source_cve_answer_key.sql"),
     ("service_error_rate", "sql/sink_service_error_rate.sql"),  # D-067
     ("service_health", "sql/sink_service_health.sql"),
     ("remediation_decisions", "sql/sink_remediation_decisions.sql"),
@@ -37,7 +37,12 @@ COPIED_TABLES = (
     ("ticket_decisions", "sql/sink_ticket_decisions.sql"),  # D-073: lab 5.3
     ("critical_cves", "sql/sink_critical_cves.sql"),  # D-070: labs 6.1 and 6.4
     ("patch_decisions", "sql/sink_patch_decisions.sql"),
+    ("progress", "sql/sink_progress.sql"),  # D-076: the running score
 )
+
+# (resource, the sql/ file its statement is copied from) for the platform's own INSERT (D-076):
+# the running score, in every environment, not behind deploy_labs.
+COPIED_PLATFORM_STATEMENTS = (("insert_progress", "sql/insert_progress.sql"),)
 
 # (resource, the sql/ file its statement is copied from), in lab order (D-069). Lab 6.2's
 # file holds two statements, the connection and then the tool, so it is listed twice, in the
@@ -65,6 +70,8 @@ COPIED_LAB_STATEMENTS = (
 # patch-agent fills in when it prints the file, is the root variable patch_agent_url here.
 PATCH_AGENT_URL = "${var.patch_agent_url}"
 SUBSTITUTIONS = {"create_patch_agent_connection": (PLACEHOLDER, PATCH_AGENT_URL)}
+# Every statement copied character for character: the platform's INSERT, then the labs'.
+COPIED_STATEMENTS = COPIED_PLATFORM_STATEMENTS + COPIED_LAB_STATEMENTS
 
 _HEREDOC = re.compile(r"<<-(\w+)\n(.*?)\n\s*\1$", re.DOTALL | re.MULTILINE)
 _CREATE_TABLE = re.compile(r"CREATE TABLE (?:IF NOT EXISTS )?`(\w+)`")
@@ -104,15 +111,13 @@ def test_statements_tf_matches_sql_source(table, sql_path):
     )
 
 
-def test_all_fifteen_tables_are_present():
+def test_all_fourteen_tables_are_present():
     assert set(_heredoc_tables()) == {
         "service_metrics",
         "service_deployments",
-        "service_incidents",
+        "answer_key",
         "support_tickets",
-        "ticket_answer_key",
         "cve_scans",
-        "cve_answer_key",
         "service_error_rate",
         "service_health",
         "remediation_decisions",
@@ -121,6 +126,7 @@ def test_all_fifteen_tables_are_present():
         "ticket_decisions",
         "critical_cves",
         "patch_decisions",
+        "progress",
     }
 
 
@@ -160,7 +166,7 @@ def _lab_statements_from_sql(path: Path) -> list[str]:
 def _copied_statement(resource: str, sql_path: str) -> str:
     """What the heredoc of this resource must hold: its statement in the sql/ file (the
     first, or for a file listed twice, the one in the same place), with the substitution."""
-    same_file = [r for r, p in COPIED_LAB_STATEMENTS if p == sql_path]
+    same_file = [r for r, p in COPIED_STATEMENTS if p == sql_path]
     statement = _lab_statements_from_sql(ROOT / sql_path)[same_file.index(resource)]
     if resource in SUBSTITUTIONS:
         old, new = SUBSTITUTIONS[resource]
@@ -175,11 +181,12 @@ def _lab_heredoc(resource: str) -> str:
     return textwrap.dedent(heredoc + "\n")
 
 
-@pytest.mark.parametrize(("resource", "sql_path"), COPIED_LAB_STATEMENTS, ids=[r for r, _ in COPIED_LAB_STATEMENTS])
+@pytest.mark.parametrize(("resource", "sql_path"), COPIED_STATEMENTS, ids=[r for r, _ in COPIED_STATEMENTS])
 def test_each_lab_statement_is_an_exact_copy_of_its_sql_file(resource, sql_path):
     """Exact, not normalized: the agents' prompts are multi-line strings, so a changed line
     break or indent would change what the model reads. An indented heredoc (<<-) drops the
-    smallest indent of its non-blank lines, as textwrap.dedent does."""
+    smallest indent of its non-blank lines, as textwrap.dedent does. The progress INSERT is
+    held to the same rule (D-076)."""
     assert _lab_heredoc(resource) == _copied_statement(resource, sql_path), (
         f"{resource} in {STATEMENTS_TF.relative_to(ROOT)} has drifted from {sql_path}. Copy the "
         f"statement from {sql_path} verbatim, from its first line, indented by four spaces."
@@ -189,8 +196,8 @@ def test_each_lab_statement_is_an_exact_copy_of_its_sql_file(resource, sql_path)
 def test_every_statement_of_a_copied_lab_file_is_copied():
     """D-070: lab 6.2 holds two statements, so it is two heredocs, the connection and then
     the tool. Every other file holds one."""
-    for sql_path in dict.fromkeys(p for _, p in COPIED_LAB_STATEMENTS):
-        copies = [r for r, p in COPIED_LAB_STATEMENTS if p == sql_path]
+    for sql_path in dict.fromkeys(p for _, p in COPIED_STATEMENTS):
+        copies = [r for r, p in COPIED_STATEMENTS if p == sql_path]
         assert len(_lab_statements_from_sql(ROOT / sql_path)) == len(copies), sql_path
     statements = _lab_statements_from_sql(ROOT / "sql/6.2_patch_agent_tool.sql")
     assert [s.split("\n", 1)[0] for s in statements] == [
@@ -209,7 +216,7 @@ def test_the_patch_agent_url_is_lab_6_2s_endpoint():
     assert PLACEHOLDER not in STATEMENTS_TF.read_text()
 
 
-@pytest.mark.parametrize("sql_path", sorted({p for _, p in COPIED_LAB_STATEMENTS}))
+@pytest.mark.parametrize("sql_path", sorted({p for _, p in COPIED_STATEMENTS}))
 def test_no_copied_lab_file_holds_a_terraform_template_sequence(sql_path):
     """A heredoc reads ${ and %{ as Terraform templates, so a copy holding one would send
     Flink something other than the file, though the copy test compares the text. The
@@ -229,12 +236,21 @@ def test_only_the_lab_statements_are_behind_deploy_labs():
     assert behind == {r for r, _ in COPIED_LAB_STATEMENTS}
 
 
+def test_the_progress_insert_runs_in_every_environment():
+    """D-076: the running score belongs to the platform, like the tables, so a workshop apply
+    starts it too. No count, so it is one statement in every environment."""
+    body = _resource_bodies()["insert_progress"]
+    assert "count" not in body.split("statement = <<-EOT", 1)[0]
+    assert _lab_heredoc("insert_progress").startswith("INSERT INTO `progress`\n")
+
+
 def test_the_statements_run_one_after_another_sources_then_outputs_then_the_model_then_the_labs():
     """D-037: one chain, each statement waiting for the one before. D-068: the sources first
-    (D-070's two CVE sources after the tickets'), then the output tables in the order the labs
-    fill them (D-073's ticket_decisions after ticket_triage, and D-070's two after it), and
-    the model. D-069: then the labs' statements, in lab order, section 6's five after 5.3's
-    INSERT (D-070)."""
+    (D-076's answer_key where service_incidents was, D-070's cve_scans after the tickets),
+    then the output tables in the order the labs fill them (D-073's ticket_decisions after
+    ticket_triage, and D-070's two after it), D-076's progress, the model, and the progress
+    INSERT, which reads answer_key and the three decision tables. D-069: then the labs'
+    statements, in lab order, section 6's five after 5.3's INSERT (D-070)."""
     bodies = _resource_bodies()
     after = {}
     for name, body in bodies.items():
@@ -247,11 +263,9 @@ def test_the_statements_run_one_after_another_sources_then_outputs_then_the_mode
     assert chain == [
         "create_service_metrics_table",
         "create_service_deployments_table",
-        "create_service_incidents_table",
+        "create_answer_key_table",
         "create_support_tickets_table",
-        "create_ticket_answer_key_table",
         "create_cve_scans_table",
-        "create_cve_answer_key_table",
         "create_service_error_rate_table",
         "create_service_health_table",
         "create_remediation_decisions_table",
@@ -260,7 +274,9 @@ def test_the_statements_run_one_after_another_sources_then_outputs_then_the_mode
         "create_ticket_decisions_table",
         "create_critical_cves_table",
         "create_patch_decisions_table",
+        "create_progress_table",
         "llm_textgen_model",
+        "insert_progress",
         *(resource for resource, _ in COPIED_LAB_STATEMENTS),
     ]
     assert len(after) == len(bodies)  # every statement is on the chain
@@ -283,3 +299,21 @@ def test_model_statement_present():
     assert "CREATE MODEL IF NOT EXISTS" in text
     assert "`llm_textgen_model`" in text
     assert "driver_race_history" not in text  # dropped in this workshop (D-012)
+
+
+# Confluent Cloud's rule for a statement name: lowercase letters, digits and hyphens, starting
+# and ending with a letter or digit, at most 100 characters.
+_STATEMENT_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$")
+
+
+def test_each_statement_is_named_after_its_resource():
+    """D-077: every statement has a fixed name, its resource name with hyphens, so the Console,
+    the CLI and `uv run reset` say what it is instead of a generated tf-<id>."""
+    names = {}
+    for resource, body in _resource_bodies().items():
+        found = re.findall(r'^  statement_name += "([^"]*)"$', body, re.MULTILINE)
+        assert found == [resource.replace("_", "-")], resource
+        assert _STATEMENT_NAME.match(found[0]), found[0]
+        names[resource] = found[0]
+    assert len(names) == 32
+    assert len(set(names.values())) == len(names)

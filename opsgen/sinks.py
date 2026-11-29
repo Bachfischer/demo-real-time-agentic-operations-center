@@ -56,13 +56,14 @@ def format_event(ev: Event, clock: str | None = None) -> str:
 
 def format_ticket(t: NewTicket, clock: str | None = None) -> str:
     """One human-readable line per ticket (D-068): its priority, id, source and subject, then
-    its answer key in brackets, set apart so nobody takes it for part of the ticket.
+    its truth in brackets, set apart so nobody takes it for part of the ticket. A LOW ticket's
+    truth shows here although it publishes no answer-key record (D-076).
 
         [10:42:05] TICKET          P1  ZD-48215    Zendesk     "Checkout times out ..."  [truth: HIGH, SCALE_OUT]
     """
-    ticket, key = t
+    ticket = t.ticket
     when = clock if clock is not None else _hms(ticket["event_time"] / 1000)
-    truth = ", ".join(v for v in (key["true_severity"], key["expected_action"]) if v)
+    truth = ", ".join(v for v in (t.true_severity, t.expected_action) if v)
     return (
         f"[{when}] TICKET          {ticket['priority']}  {ticket['ticket_id']:<10}  "
         f'{SOURCES_BY_CODE[ticket["source"]].name:<10}  "{ticket["subject"]}"  [truth: {truth}]'
@@ -71,16 +72,17 @@ def format_ticket(t: NewTicket, clock: str | None = None) -> str:
 
 def format_finding(f: NewFinding, clock: str | None = None) -> str:
     """One human-readable line per CVE scan finding (D-070): its id, score, repository, CVE and
-    package bump, then its answer key in brackets, set apart like a ticket's:
+    package bump, then its truth in brackets, set apart like a ticket's:
 
         [10:42:05] FINDING         SCAN-000001   9.4  checkout           CVE-2026-41234  ...
             ... urllib3 1.26.4 -> 1.26.18  [truth: PATCH]
 
-    on one line. A finding that isn't critical reads `[truth: not critical]`.
+    on one line. A finding that isn't critical reads `[truth: not critical]`, and publishes no
+    answer-key record (D-076).
     """
-    scan, key = f
+    scan = f.scan
     when = clock if clock is not None else _hms(scan["event_time"] / 1000)
-    truth = key["expected_action"] or "not critical"
+    truth = f.expected_action or "not critical"
     return (
         f"[{when}] FINDING         {scan['finding_id']}  {scan['cvss_score']:>4.1f}  "
         f"{scan['repository']:<17}  {scan['cve_id']}  "
@@ -90,11 +92,11 @@ def format_finding(f: NewFinding, clock: str | None = None) -> str:
 
 def format_record(topic: str, record: dict, now: float, key: str | None = None) -> str:
     """One record as ops-sim sends it, for `--show-records`: the topic, the Kafka key (the
-    raw service name unless `key` says otherwise: an answer-key record's is its ticket id)
+    raw service name unless `key` says otherwise: an answer-key record's is its trace_id)
     and the dict the Avro serializer gets, unchanged.
 
         [10:42:05] service_metrics key=web-gateway {"event_time": 1800000005999, ...}
-        [10:42:05] ticket_answer_key key=ZD-48215 {"event_time": 1800000005000, ...}
+        [10:42:05] answer_key key=ZD-48215 {"event_time": 1800000005000, ...}
     """
     key = record["service_name"] if key is None else key
     return f"[{_hms(now)}] {topic} key={key} {json.dumps(record)}"
@@ -130,21 +132,25 @@ class DryRunSink:
             self.out.write(json.dumps({"_stream": "service_deployments", **r}) + "\n")
 
     def emit_incident(self, record: dict) -> None:
-        self.out.write(json.dumps({"_stream": "service_incidents", **record}) + "\n")
+        self.out.write(json.dumps({"_stream": "answer_key", **record}) + "\n")
 
     def emit_tickets(self, tickets: list[NewTicket]) -> None:
-        """Each ticket's two records, tagged with their topics, and its console line."""
+        """Each ticket's record, and a truly HIGH one's answer-key record (D-076), tagged with
+        their topics, and its console line."""
         for t in tickets:
             self.out.write(json.dumps({"_stream": "support_tickets", **t.ticket}) + "\n")
-            self.out.write(json.dumps({"_stream": "ticket_answer_key", **t.answer_key}) + "\n")
+            if (key := t.answer_key) is not None:
+                self.out.write(json.dumps({"_stream": "answer_key", **key}) + "\n")
             self.log.write(format_ticket(t) + "\n")
         self.log.flush()
 
     def emit_findings(self, findings: list[NewFinding]) -> None:
-        """Each finding's two records, tagged with their topics, and its console line (D-070)."""
+        """Each finding's scan, and a critical one's answer-key record (D-076), tagged with
+        their topics, and its console line (D-070)."""
         for f in findings:
             self.out.write(json.dumps({"_stream": "cve_scans", **f.scan}) + "\n")
-            self.out.write(json.dumps({"_stream": "cve_answer_key", **f.answer_key}) + "\n")
+            if (key := f.answer_key) is not None:
+                self.out.write(json.dumps({"_stream": "answer_key", **key}) + "\n")
             self.log.write(format_finding(f) + "\n")
         self.log.flush()
 

@@ -6,20 +6,24 @@
   uv run ops-sim --dry-run --seed 42     # reproducible schedule and traffic
   uv run ops-sim --no-incidents          # baseline traffic only: no incidents, deploys, tickets or findings
   uv run ops-sim --show-records payments # also print payments' service_metrics record every 5 s
-  uv run ops-sim --show-records checkout # also print each ticket and its answer-key record
+  uv run ops-sim --show-records checkout # also print each ticket, and a HIGH one's answer-key record
 
 payments gets bad deploys and upstream drops from the shared schedule (D-068); web-gateway
 deploys on its own clock, and about 4 in 7 of its deploys are bad: they fail 40 % of requests
 (D-067). Those two produce the metrics and deploys. checkout produces support tickets instead,
 and no metrics, deploys or incidents (D-068): about 4 a minute from the first second, from
-Zendesk and ServiceNow, P1 30 %, P2 30 %, P3 40 %, and half the P1s really HIGH. Each one has an
-answer-key record in `ticket_answer_key` (`opsgen/tickets.py`). `--dry-run` prints a line per
-ticket, with its answer key set apart.
+Zendesk and ServiceNow, P1 30 %, P2 30 %, P3 40 %, and half the P1s really HIGH. Each HIGH one
+gets a record in `answer_key` (`opsgen/tickets.py`). `--dry-run` prints a line per ticket, with
+its truth set apart.
 
 A scanner also reports CVE findings in River Shop's repositories (D-070): about 4 a minute into
 `cve_scans`, 30 % of them critical (CVSS 9.0 or more), and half the critical ones worth patching.
-Each one has an answer-key record in `cve_answer_key` (`opsgen/findings.py`), and `--dry-run`
-prints a line per finding the same way.
+Each critical one gets a record in `answer_key` (`opsgen/findings.py`), and `--dry-run` prints a
+line per finding the same way.
+
+`answer_key` is the one answer key for every use case (D-076): each incident's start and end
+records, and the HIGH tickets and critical findings, with the action each should get. It holds
+the anomalies only, so a ticket or a finding with no record there is a negative.
 
 Live, ops-sim also tails `remediation_decisions`: an agent's correct answer resolves its
 incident on the next tick, and an incident nobody resolves expires at its 35 s cap (D-065).
@@ -60,7 +64,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=SERVICES,
         help=f"Also print SERVICE's records to stderr as they are sent ({', '.join(SERVICES)}): "
         f"{' and '.join(metric_service_names())} print their service_metrics record every 5 s, "
-        "checkout prints each support_tickets record and its ticket_answer_key record. "
+        "checkout prints each support_tickets record and, for a truly HIGH ticket, its answer_key record. "
         "Live and --dry-run only",
     )
     p.add_argument("--creds", help="Path to the credential card (live mode; default: read from credentials.env)")
@@ -107,8 +111,7 @@ def main(argv: list[str] | None = None) -> None:
     initial = load_state(state_path(root))
     sim = Simulation(args.seed, start=aligned_start(time.time()), config=config, initial_state=initial)
     print(
-        "Producing to service_metrics, service_deployments, service_incidents, support_tickets, "
-        "ticket_answer_key, cve_scans and cve_answer_key. Ctrl-C to stop."
+        "Producing to service_metrics, service_deployments, support_tickets, cve_scans and answer_key. Ctrl-C to stop."
     )
     sink = KafkaSink(card)
     print("Reading remediation_decisions: a correct agent answer resolves its incident.")
@@ -118,7 +121,10 @@ def main(argv: list[str] | None = None) -> None:
 
 def _announce(service: str | None) -> None:
     if service in TICKET_SERVICES:
-        sys.stderr.write(f"Showing {service}'s support_tickets and ticket_answer_key records as they are produced.\n")
+        sys.stderr.write(
+            f"Showing {service}'s support_tickets records, and the answer_key records of the HIGH ones, "
+            "as they are produced.\n"
+        )
     elif service:
         sys.stderr.write(f"Showing {service}'s service_metrics record every 5 s, as it is sent.\n")
 

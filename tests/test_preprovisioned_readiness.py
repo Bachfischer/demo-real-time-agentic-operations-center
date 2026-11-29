@@ -64,7 +64,7 @@ def test_one_table_missing(monkeypatch, capsys, card_path):
     out = capsys.readouterr().out
     assert "✓ table service_metrics" in out
     assert "✗ table service_deployments is missing" in out
-    assert "✗ table service_incidents is missing" in out
+    assert "✗ table answer_key is missing" in out
 
 
 def test_table_check_error_prints_question_mark_not_missing(monkeypatch, capsys, card_path):
@@ -109,24 +109,22 @@ def test_the_two_output_tables_are_checked_and_a_missing_one_names_the_platform_
         assert f"✓ table {table}" in out
 
 
-def test_source_tables_includes_service_incidents():
-    # The Phase 5 addition is what motivated discovering this bug: the old SR-based
-    # check wouldn't have caught it at all. Pin it so future table additions remember
-    # the readiness check.
-    assert "service_incidents" in provision.SOURCE_TABLES
+def test_source_tables_includes_the_answer_key():
+    # The Phase 5 addition (service_incidents then, answer_key since D-076) is what motivated
+    # discovering this bug: the old SR-based check wouldn't have caught it at all. Pin it so
+    # future table additions remember the readiness check.
+    assert "answer_key" in provision.SOURCE_TABLES
 
 
-def test_the_ticket_and_cve_source_tables_are_checked_too():
-    # D-068: checkout's tickets and their answer key; D-070: the scanner's findings and theirs.
-    # The generator writes all four.
+def test_the_ticket_cve_and_answer_key_source_tables_are_checked_too():
+    # D-068: checkout's tickets; D-070: the scanner's findings; D-076: the one answer key for
+    # every use case. The generator writes all three.
     assert provision.SOURCE_TABLES == (
         "service_metrics",
         "service_deployments",
-        "service_incidents",
         "support_tickets",
-        "ticket_answer_key",
         "cve_scans",
-        "cve_answer_key",
+        "answer_key",
     )
 
 
@@ -144,7 +142,14 @@ def test_the_ticket_and_cve_output_tables_are_checked_too():
         "critical_cves",
         "patch_decisions",
     )
-    assert len(provision.PLATFORM_TABLES) == 15
+
+
+def test_the_progress_table_is_checked_too():
+    # D-076: Terraform creates progress, the running score, with the other tables and starts the
+    # INSERT that fills it, so a missing one means the apply never finished.
+    assert provision.PROGRESS_TABLE == "progress"
+    assert provision.PLATFORM_TABLES == (*provision.SOURCE_TABLES, *provision.OUTPUT_TABLES, "progress")
+    assert len(provision.PLATFORM_TABLES) == 14
 
 
 def test_a_missing_ticket_output_table_names_the_platform_team(monkeypatch, capsys, card_path):
@@ -156,9 +161,10 @@ def test_a_missing_ticket_output_table_names_the_platform_team(monkeypatch, caps
     assert "✓ table p1_tickets" in out
 
 
-@pytest.mark.parametrize("missing", ["cve_scans", "cve_answer_key", "critical_cves", "patch_decisions"])
+@pytest.mark.parametrize("missing", ["cve_scans", "answer_key", "critical_cves", "patch_decisions", "progress"])
 def test_a_missing_cve_table_names_the_platform_team(monkeypatch, capsys, card_path, missing):
-    # D-070: the four section 6 tables come from the same apply as the others.
+    # D-070: the three section 6 tables come from the same apply as the others, and so do the
+    # answer key and the progress table that score them (D-076).
     present = tuple(t for t in provision.PLATFORM_TABLES if t != missing)
     _patch(monkeypatch, tables=present, model=True)
     assert provision._verify_ready(card_path.parent, card_path) is False

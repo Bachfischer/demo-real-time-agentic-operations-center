@@ -4,14 +4,13 @@ Mirrors the reference simulator: one `AvroSerializer` with `auto.register.schema
 off and `use.latest.version` on resolves whichever subject the `SerializationContext`
 names, so the latest schema Flink registered from the DDL is used for each of
 `service_metrics-value`, `service_deployments-value`, `service_deployments-key`,
-`service_incidents-value`, `support_tickets-value`, `ticket_answer_key-value`,
-`cve_scans-value` and `cve_answer_key-value`.
+`support_tickets-value`, `cve_scans-value` and `answer_key-value`.
 
 - `service_metrics` is append-only with no primary key: the Kafka message key is the
   raw `service_name` string (no key schema), like the reference `car_telemetry`.
-  `service_incidents` and `support_tickets` are keyed the same way; `ticket_answer_key`
-  by the raw `ticket_id` string (D-068). `cve_scans` by the raw `repository` string and
-  `cve_answer_key` by the raw `finding_id` string (D-070).
+  `support_tickets` is keyed the same way (D-068), and `cve_scans` by the raw `repository`
+  string (D-070). `answer_key`, the one answer key for every use case, is keyed by the raw
+  `trace_id` string: the incident, ticket or finding id (D-076).
 - `service_deployments` is a keyed upsert table: the key is Avro-encoded against the
   registered `service_deployments-key` subject (primitive or record, inspected once),
   like the reference `race_standings`.
@@ -37,13 +36,10 @@ from opsgen.tickets import NewTicket
 
 METRICS_TOPIC = "service_metrics"
 DEPLOYMENTS_TOPIC = "service_deployments"
-INCIDENTS_TOPIC = "service_incidents"
 TICKETS_TOPIC = "support_tickets"  # checkout's tickets (D-068)
-ANSWER_KEY_TOPIC = "ticket_answer_key"
 CVE_SCANS_TOPIC = "cve_scans"  # the scanner's findings (D-070)
-CVE_ANSWER_KEY_TOPIC = "cve_answer_key"
-VALUE_TOPICS = (METRICS_TOPIC, DEPLOYMENTS_TOPIC, INCIDENTS_TOPIC, TICKETS_TOPIC, ANSWER_KEY_TOPIC,
-                CVE_SCANS_TOPIC, CVE_ANSWER_KEY_TOPIC)
+ANSWER_KEY_TOPIC = "answer_key"  # the anomalies of every use case and what each should get (D-076)
+VALUE_TOPICS = (METRICS_TOPIC, DEPLOYMENTS_TOPIC, TICKETS_TOPIC, CVE_SCANS_TOPIC, ANSWER_KEY_TOPIC)
 
 
 def key_payload(key_schema_str: str, service_name: str):
@@ -125,28 +121,31 @@ class KafkaSink:
         self._producer.poll(0)
 
     def emit_incident(self, record: dict) -> None:
-        """One ground-truth incident record, keyed by the raw service_name string like
-        service_metrics: service_incidents has no registered key subject."""
-        self._produce(INCIDENTS_TOPIC, "service_name", record)
+        """One incident's answer-key record, its start or its end, keyed by the raw trace_id
+        string (the incident id): answer_key has no registered key subject."""
+        self._produce(ANSWER_KEY_TOPIC, "trace_id", record)
         self._producer.poll(0)
 
     def emit_tickets(self, tickets: list[NewTicket]) -> None:
-        """Each ticket and its answer key, on the same tick: the ticket keyed by its raw
-        service_name, like service_incidents, the answer key by its raw ticket_id, and both at the
-        ticket's event_time. Live mode prints no line for them (only `--show-records checkout`
-        does)."""
+        """Each ticket, and a truly HIGH one's answer-key record, on the same tick: the ticket
+        keyed by its raw service_name, like service_metrics, the answer key by its raw trace_id
+        (the ticket id), and both at the ticket's event_time. A LOW ticket has no answer-key
+        record (D-076). Live mode prints no line for them (only `--show-records checkout` does)."""
         for t in tickets:
             self._produce(TICKETS_TOPIC, "service_name", t.ticket)
-            self._produce(ANSWER_KEY_TOPIC, "ticket_id", t.answer_key)
+            if (key := t.answer_key) is not None:
+                self._produce(ANSWER_KEY_TOPIC, "trace_id", key)
         self._producer.poll(0)
 
     def emit_findings(self, findings: list[NewFinding]) -> None:
-        """Each finding's scan and its answer key, on the same tick: the scan keyed by its raw
-        repository, as support_tickets is by its service, the answer key by its raw finding_id,
-        and both at the finding's event_time. Live mode prints no line for them."""
+        """Each finding's scan, and a critical one's answer-key record, on the same tick: the
+        scan keyed by its raw repository, as support_tickets is by its service, the answer key by
+        its raw trace_id (the finding id), and both at the finding's event_time. A finding that
+        isn't critical has no answer-key record (D-076). Live mode prints no line for them."""
         for f in findings:
             self._produce(CVE_SCANS_TOPIC, "repository", f.scan)
-            self._produce(CVE_ANSWER_KEY_TOPIC, "finding_id", f.answer_key)
+            if (key := f.answer_key) is not None:
+                self._produce(ANSWER_KEY_TOPIC, "trace_id", key)
         self._producer.poll(0)
 
     def emit_event(self, ev) -> None:

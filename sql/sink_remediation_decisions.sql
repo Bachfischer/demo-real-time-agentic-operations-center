@@ -20,11 +20,25 @@
 --
 -- `trigger` and `action` are quoted because they are reserved words in Flink SQL.
 --
--- Append-only and read-uncommitted, like the source tables. Delete cleanup (not
--- compaction) with 24h matches them and is what lets `uv run reset` and
--- `uv run reset-all` empty the topic with delete-records. One bucket keeps the
--- order. IF NOT EXISTS never changes an existing table: a changed DDL needs a
--- DROP TABLE first. D-073 changed it, so the stacks built before it drop this table before
+-- An upsert table, keyed by its two leading columns, window_end and service_name (D-076). Each
+-- service has one agent (D-072), so the key names one decision, and running a 4.3 INSERT a
+-- second time overwrites its decisions instead of adding a second copy. Confluent Cloud
+-- wants the key columns first, so the key is the leading columns and no column moved, and
+-- the 4.3 INSERTs did not change. `uv run reset` writes a tombstone for every key, and Flink
+-- reads a tombstone as a DELETE of its key, so whatever is computed from this table
+-- downstream (the progress statement's score) takes those decisions back out.
+-- 'value.fields-include' = 'all' keeps the key columns in the value too, so ops-sim, ops-wall
+-- and `uv run evaluate` find every column in the value as before; a tombstone has no value,
+-- so only a reader that acts on one decodes the key.
+--
+-- Delete cleanup (not compaction) with 24h stays, as on service_deployments: the upsert comes
+-- from the changelog mode and the key, not from compaction, and `uv run reset-all` still
+-- empties the topic with delete-records, which Kafka rejects on a compact-only topic.
+-- Read-uncommitted, like the source tables. One bucket keeps the order. Not checked live:
+-- whether Confluent Cloud accepts 'value.fields-include' and the key columns first.
+--
+-- IF NOT EXISTS never changes an existing table: a changed DDL needs a DROP TABLE first.
+-- D-073 changed it, and D-076 again, so the stacks built before them drop this table before
 -- the apply that recreates it (platform-team/README.md).
 
 CREATE TABLE IF NOT EXISTS `remediation_decisions` (
@@ -35,15 +49,17 @@ CREATE TABLE IF NOT EXISTS `remediation_decisions` (
   `action` STRING NOT NULL COMMENT 'ROLLBACK, INVESTIGATE_UPSTREAM, OBSERVE, or INVALID',
   `target` STRING COMMENT 'Version for a ROLLBACK from the release agent or the health agent, otherwise null',
   `reason` STRING COMMENT 'The agent explanation, one or two sentences',
-  `raw_response` STRING COMMENT 'The full agent answer, kept for debugging when parsing returns null'
+  `raw_response` STRING COMMENT 'The full agent answer, kept for debugging when parsing returns null',
+  PRIMARY KEY (`window_end`, `service_name`) NOT ENFORCED
 )
-DISTRIBUTED INTO 1 BUCKETS
+DISTRIBUTED BY (`window_end`, `service_name`) INTO 1 BUCKETS
 WITH (
-  'changelog.mode' = 'append',
+  'changelog.mode' = 'upsert',
   'connector' = 'confluent',
   'kafka.cleanup-policy' = 'delete',
   'kafka.consumer.isolation-level' = 'read-uncommitted',
   'kafka.retention.time' = '24 h',
   'scan.startup.mode' = 'earliest-offset',
+  'value.fields-include' = 'all',
   'value.format' = 'avro-registry'
 );

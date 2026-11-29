@@ -13,7 +13,7 @@
 -- succeeded and the answer parsed to one of them, and INVALID otherwise (never null, like
 -- ticket_decisions.action); reason is the classifier's explanation, which lab 5.3
 -- passes on to the responder; raw_response keeps the full answer. Nothing here says what
--- the ticket really is: that is in ticket_answer_key, which no agent reads.
+-- the ticket really is: a truly HIGH one is in answer_key (D-076), which no agent reads.
 --
 -- The same options as p1_tickets, 5 s watermark included. Read-uncommitted matters here
 -- too: a committed reader would see each verdict up to a minute late, and the responder

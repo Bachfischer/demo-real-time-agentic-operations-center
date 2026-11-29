@@ -11,8 +11,8 @@
 -- called once per HIGH row, not once per window. service_error_rate is read from the
 -- earliest offset, so a start replays the table's history, up to 24 hours, through the
 -- model: one call per HIGH row it holds, then the new ones as they come (D-071). After
--- `uv run reset`, which empties the table and drops the agents, it fills again as lab 2.2's
--- INSERT replays; create the agents again (4.2) before you start this.
+-- `uv run reset`, which empties service_error_rate and drops the agents, the table fills
+-- again as lab 2.2's INSERT replays; create the agents again (4.2) before you start this.
 --
 -- An agent that failed (status other than SUCCESS) or answered outside its allowed set
 -- yields action = 'INVALID' (D-007); raw_response always keeps the full answer.

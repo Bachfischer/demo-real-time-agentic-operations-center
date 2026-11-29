@@ -77,16 +77,19 @@ text { font-family: var(--sans); }
 <rect x="190" y="686" width="283" height="20" rx="4" fill="#0D0F12"/>
 <rect x="196" y="692" width="8" height="8" rx="2" fill="#1aa3c9"/>
 <text x="210" y="700.5"><tspan class="t-uc">Code security incidents</tspan><tspan class="t-ucsub"> · critical CVEs</tspan></text>
-<rect x="176" y="840" width="512" height="70" rx="8" fill="none" stroke="#2A2F37"/>
+<rect x="176" y="840" width="264" height="70" rx="8" fill="none" stroke="#2A2F37"/>
 <rect x="186" y="831" width="228" height="18" fill="#0D0F12"/>
 <text class="t-group" x="192" y="844">ground truth · never read by an agent</text>
+<rect x="1340" y="822" width="528" height="96" rx="8" fill="none" stroke="#2A2F37"/>
+<rect x="1350" y="813" width="142" height="18" fill="#0D0F12"/>
+<text class="t-group" x="1356" y="826">score · always running</text>
 <path class="edge" d="M116,520L138,520"/>
-<path class="edge" d="M138,300V884"/>
+<path class="edge" d="M138,300V878"/>
 <path class="edge" d="M138,300L204,300" marker-end="url(#arrow)"/>
 <path class="edge" d="M138,352L204,352" marker-end="url(#arrow)"/>
 <path class="edge" d="M138,610L204,610" marker-end="url(#arrow)"/>
 <path class="edge" d="M138,752L204,752" marker-end="url(#arrow)"/>
-<path class="edge" d="M138,884L176,884" marker-end="url(#arrow)"/>
+<path class="edge" d="M138,878L228.0,878" marker-end="url(#arrow)"/>
 <path class="edge" d="M380,300L400,300"/>
 <path class="edge" d="M380,352L400,352"/>
 <path class="edge" d="M400,352L400,206Q400,196 410,196L430,196" marker-end="url(#arrow)"/>
@@ -109,11 +112,16 @@ text { font-family: var(--sans); }
 <path class="edge" d="M1004,752L1064,752" marker-end="url(#arrow)"/>
 <path class="edge a2a" d="M872.0,779L872.0,951" marker-start="url(#arrow-ext-start)" marker-end="url(#arrow-ext)"/>
 <text class="t-cap" x="882.0" y="869.0">A2A</text>
-<path class="edge" d="M432.0,910L432.0,951" marker-end="url(#arrow)"/>
+<path class="edge" d="M1224,752L1590,752Q1600,752 1600,762L1600,842" marker-end="url(#arrow)"/>
+<path class="edge" d="M1746.0,630L1746.0,790Q1746.0,800 1736.0,800L1610,800Q1600,800 1600,810L1600,842" marker-end="url(#arrow)"/>
+<path class="edge" d="M1840,444L1868,444Q1878,444 1878,454L1878,790Q1878,800 1868,800L1610,800Q1600,800 1600,810L1600,842" marker-end="url(#arrow)"/>
+<path class="edge" d="M388.0,878L550,878Q560,878 560,888L560,1046Q560,1056 570,1056L1590,1056Q1600,1056 1600,1046L1600,878" marker-end="url(#arrow)"/>
+<path class="edge" d="M1618,860L1652,860" marker-end="url(#arrow)"/>
+<path class="edge" d="M308.0,910L308.0,951" marker-end="url(#arrow)"/>
 <path class="edge loop" d="M1746.0,424L1746.0,110Q1746.0,100 1736.0,100L78,100Q68,100 68,110L68,498" marker-end="url(#arrow-amber)"/>
 <rect x="1436.0" y="90" width="260.0" height="20" fill="#08090B"/>
 <text class="t-loop" x="1566.0" y="104.5" text-anchor="middle">a correct decision resolves its incident</text>
-<g><title>ops-sim: the simulator. Writes the four input topics and the three answer keys, and reads remediation_decisions: a correct decision resolves its incident.</title>
+<g><title>ops-sim: the simulator. Writes the four input topics and answer_key, and reads remediation_decisions: a correct decision resolves its incident.</title>
 <rect class="app" x="20" y="498.0" width="96" height="44" rx="10"/>
 <text class="t-name" x="68.0" y="524.5" text-anchor="middle">ops-sim</text>
 <rect x="30" y="491.0" width="26.2" height="14" rx="7" fill="#0D0F12" stroke="#5C626C" stroke-width="1"/><text class="t-tag" x="35" y="501.0">app</text>
@@ -205,7 +213,7 @@ text { font-family: var(--sans); }
 <text class="t-name" x="1144.0" y="614.5" text-anchor="middle">ticket_triage</text>
 <rect x="1074" y="583.0" width="37.0" height="14" rx="7" fill="#0D0F12" stroke="#3A404A" stroke-width="1"/><text class="t-tag" x="1079" y="593.0">topic</text>
 </g>
-<g><title>patch_decisions: Kafka topic. The security agent&#x27;s decision on each finding, and the patch&#x27;s commit.</title>
+<g><title>patch_decisions: Kafka topic. The security agent&#x27;s decision on each finding, and the patch&#x27;s commit. An upsert table, one decision per finding. The progress statement reads it.</title>
 <rect class="topic" x="1064" y="732.0" width="160" height="40" rx="10"/>
 <text class="t-name" x="1144.0" y="756.5" text-anchor="middle">patch_decisions</text>
 <rect x="1074" y="725.0" width="37.0" height="14" rx="7" fill="#0D0F12" stroke="#3A404A" stroke-width="1"/><text class="t-tag" x="1079" y="735.0">topic</text>
@@ -216,30 +224,30 @@ text { font-family: var(--sans); }
 <text class="t-act" x="1426.0" y="625" text-anchor="middle">ROLLBACK · SCALE_OUT · INVESTIGATE_UPSTREAM</text>
 <rect x="1294" y="576.0" width="37.0" height="14" rx="7" fill="#0D0F12" stroke="#F5B544" stroke-width="1"/><text class="t-tag" x="1299" y="586.0">agent</text>
 </g>
-<g><title>remediation_decisions: Kafka topic. Every remediation decision of the release agent and the health agent. ops-sim reads it.</title>
+<g><title>remediation_decisions: Kafka topic. Every remediation decision of the release agent and the health agent. An upsert table, one decision per window. ops-sim and the progress statement read it.</title>
 <rect class="topic" x="1652" y="424.0" width="188" height="40" rx="10"/>
 <text class="t-name" x="1746.0" y="448.5" text-anchor="middle">remediation_decisions</text>
 <rect x="1662" y="417.0" width="37.0" height="14" rx="7" fill="#0D0F12" stroke="#3A404A" stroke-width="1"/><text class="t-tag" x="1667" y="427.0">topic</text>
 </g>
-<g><title>ticket_decisions: Kafka topic. The ticket responder&#x27;s decision on each ticket the classifier called HIGH. ops-sim never reads it.</title>
+<g><title>ticket_decisions: Kafka topic. The ticket responder&#x27;s decision on each ticket the classifier called HIGH. An upsert table, one decision per ticket. The progress statement reads it; ops-sim never does.</title>
 <rect class="topic" x="1652" y="590.0" width="188" height="40" rx="10"/>
 <text class="t-name" x="1746.0" y="614.5" text-anchor="middle">ticket_decisions</text>
 <rect x="1662" y="583.0" width="37.0" height="14" rx="7" fill="#0D0F12" stroke="#3A404A" stroke-width="1"/><text class="t-tag" x="1667" y="593.0">topic</text>
 </g>
-<g><title>service_incidents: Kafka topic. The incidents ops-sim injected into web-gateway and payments.</title>
-<rect class="topic" x="192" y="858.0" width="160" height="40" rx="10"/>
-<text class="t-name" x="272.0" y="882.5" text-anchor="middle">service_incidents</text>
-<rect x="202" y="851.0" width="37.0" height="14" rx="7" fill="#0D0F12" stroke="#3A404A" stroke-width="1"/><text class="t-tag" x="207" y="861.0">topic</text>
+<g><title>answer_key: Kafka topic. The simulator&#x27;s answer key for every use case: each injected incident, each truly HIGH ticket and each critical finding, with the action it should get. No agent reads it.</title>
+<rect class="topic" x="228.0" y="858.0" width="160" height="40" rx="10"/>
+<text class="t-name" x="308.0" y="882.5" text-anchor="middle">answer_key</text>
+<rect x="238.0" y="851.0" width="37.0" height="14" rx="7" fill="#0D0F12" stroke="#3A404A" stroke-width="1"/><text class="t-tag" x="243.0" y="861.0">topic</text>
 </g>
-<g><title>ticket_answer_key: Kafka topic. Each ticket&#x27;s true severity and expected action.</title>
-<rect class="topic" x="362" y="858.0" width="160" height="40" rx="10"/>
-<text class="t-name" x="442.0" y="882.5" text-anchor="middle">ticket_answer_key</text>
-<rect x="372" y="851.0" width="37.0" height="14" rx="7" fill="#0D0F12" stroke="#3A404A" stroke-width="1"/><text class="t-tag" x="377" y="861.0">topic</text>
+<g><title>Flink: the progress statement, the platform&#x27;s, always running (D-076). Regular joins match each anomaly in answer_key with its decision in the three decision tables, and an aggregation counts per use case: anomalies, correct, wrong action and false alarms. A tombstone from uv run reset takes its decision back out of the counts.</title>
+<circle class="op" cx="1600" cy="860" r="18"/>
+<text class="t-cap" x="1572" y="864" text-anchor="end">regular joins · counts per use case:</text>
+<text class="t-cap" x="1572" y="878" text-anchor="end">anomalies, correct, wrong, false alarms</text>
 </g>
-<g><title>cve_answer_key: Kafka topic. Each finding&#x27;s expected decision.</title>
-<rect class="topic" x="532" y="858.0" width="140" height="40" rx="10"/>
-<text class="t-name" x="602.0" y="882.5" text-anchor="middle">cve_answer_key</text>
-<rect x="542" y="851.0" width="37.0" height="14" rx="7" fill="#0D0F12" stroke="#3A404A" stroke-width="1"/><text class="t-tag" x="547" y="861.0">topic</text>
+<g><title>progress: Kafka topic. The running score, one row per use case: anomalies, correct, wrong action and false alarms. The ops wall&#x27;s score table reads it.</title>
+<rect class="topic" x="1652" y="840.0" width="188" height="40" rx="10"/>
+<text class="t-name" x="1746.0" y="864.5" text-anchor="middle">progress</text>
+<rect x="1662" y="833.0" width="37.0" height="14" rx="7" fill="#0D0F12" stroke="#3A404A" stroke-width="1"/><text class="t-tag" x="1667" y="843.0">topic</text>
 </g>
 <g><title>patch agent: External agent (uv run patch-agent), outside Confluent Cloud, called by the security agent over A2A.</title>
 <rect class="external" x="742.0" y="951.0" width="260" height="54" rx="10"/>
@@ -247,11 +255,11 @@ text { font-family: var(--sans); }
 <text class="t-act" x="872.0" y="993" text-anchor="middle">patches the CVE, replies with the commit</text>
 <rect x="752.0" y="944.0" width="118.0" height="14" rx="7" fill="#0D0F12" stroke="#C4A7FF" stroke-width="1"/><text class="t-tag" x="757.0" y="954.0">external agent · A2A</text>
 </g>
-<g><title>ops wall · evaluate: The ops wall shows every topic live; evaluate scores the agents&#x27; answers against the answer keys.</title>
-<rect class="app" x="302.0" y="951.0" width="260" height="54" rx="10"/>
-<text class="t-name" x="432.0" y="977" text-anchor="middle">ops wall · evaluate</text>
-<text class="t-act" x="432.0" y="993" text-anchor="middle">the wall reads every topic</text>
-<rect x="312.0" y="944.0" width="26.2" height="14" rx="7" fill="#0D0F12" stroke="#5C626C" stroke-width="1"/><text class="t-tag" x="317.0" y="954.0">app</text>
+<g><title>ops wall · evaluate: The ops wall shows every topic live, and progress in its score table; evaluate scores the agents&#x27; answers against answer_key.</title>
+<rect class="app" x="178.0" y="951.0" width="260" height="54" rx="10"/>
+<text class="t-name" x="308.0" y="977" text-anchor="middle">ops wall · evaluate</text>
+<text class="t-act" x="308.0" y="993" text-anchor="middle">the wall reads every topic</text>
+<rect x="188.0" y="944.0" width="26.2" height="14" rx="7" fill="#0D0F12" stroke="#5C626C" stroke-width="1"/><text class="t-tag" x="193.0" y="954.0">app</text>
 </g>
 <text class="t-h1" x="24" y="46">River Shop · data flow</text>
 <text class="t-sub" x="24" y="70">From ops-sim's streams through Flink and the agents, and back.</text>

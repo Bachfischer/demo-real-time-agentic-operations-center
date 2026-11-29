@@ -179,7 +179,7 @@ def test_epoch_seconds_formats():
 
 
 def _gen_records(incident_id="INC0001", start=T0, duration=40):
-    """The two service_incidents records the generator writes for one BAD_DEPLOY."""
+    """The two answer_key records the generator writes for one BAD_DEPLOY (D-076)."""
     from opsgen.engine import BAD_DEPLOY
     from opsgen.engine import Incident as GenIncident
     from opsgen.groundtruth import end_record, start_record
@@ -250,6 +250,27 @@ def test_rescale_confidence_widens_symmetric_bounds():
     assert abs(out[1].latency_upper_bound - (50 + 20 * 3.8906 / 3.2905)) < 0.01
 
 
+def test_only_the_web_gateway_and_payments_records_of_the_answer_key_are_incidents():
+    """D-076: answer_key holds every use case's truth. A ServiceNow ticket's id shares the INC
+    prefix with an incident's, so the service tells them apart, not the id. Records written the
+    way ops-sim writes them; a ticket or finding record never has an ended_at, but even one with
+    an ended_at is no incident."""
+    from opsgen.findings import SERVICE as FINDING_SERVICE
+    from opsgen.groundtruth import answer_key_record
+    from opsgen.tickets import SERVICE as TICKET_SERVICE
+
+    start, end = _gen_records("INC0041872")
+    ms = int(T0 * 1000)
+    ticket = answer_key_record(event_time=ms, trace_id="INC0041872", service_name=TICKET_SERVICE,
+                               anomaly_type="HIGH_TICKET", expected_action="ROLLBACK", started_at=ms)  # fmt: skip
+    finding = answer_key_record(event_time=ms, trace_id="SCAN-000123", service_name=FINDING_SERVICE,
+                                anomaly_type="CRITICAL_FINDING", expected_action="PATCH", started_at=ms)  # fmt: skip
+    closed = [{**r, "ended_at": ms + 40_000} for r in (ticket, finding)]
+    [inc] = incidents_from_records([ticket, finding, *closed, start, end])
+    assert (inc.incident_id, inc.service_name, inc.type) == ("INC0041872", "web-gateway", "BAD_DEPLOY")
+    assert incidents_from_records([ticket, finding, *closed]) == []
+
+
 def test_start_and_end_records_make_one_incident_in_either_order():
     start, end = _gen_records()
     assert len(incidents_from_records([start, end])) == 1
@@ -268,7 +289,7 @@ def test_incidents_come_back_in_start_order():
 
 
 def test_incident_timestamps_load_from_kafka_a_dump_or_epoch_millis():
-    """fastavro gives naive datetimes, a --dump-incidents file has ISO text (jsonable),
+    """fastavro gives naive datetimes, a --dump-answer-key file has ISO text (jsonable),
     and the generator's own records carry epoch milliseconds."""
     from datetime import datetime, timezone
 

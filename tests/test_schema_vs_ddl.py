@@ -9,7 +9,8 @@ As registered by Confluent Cloud (checked in Phase 3): TIMESTAMP(3) maps to
 `local-timestamp-millis`, and an upsert table's PRIMARY KEY columns are in the key
 subject only, not in the value.
 
-The two CVE source tables (D-070) copy support_tickets' options, checked here too.
+cve_scans (D-070) and answer_key, the one answer key for every use case (D-076), copy
+support_tickets' options, checked here too.
 
 The two ticket output tables (D-068) have no .avsc (Flink writes them), but they copy
 support_tickets' columns and options, so their DDL is checked against it here too, and so is
@@ -17,6 +18,10 @@ lab 5.3's ticket_decisions (D-073), which carries the ticket's identifiers and t
 responder's decision. So do section 6's two (D-070): critical_cves copies cve_scans, and
 patch_decisions carries the finding, the security agent's decision and the patch agent's
 answer.
+
+The three decisions tables are upsert tables keyed by their leading columns (D-076). Their
+DDL is the append table's with exactly the key added: the primary key, the bucket distributed
+by it, the upsert changelog and every column kept in the value. Nothing else changes.
 """
 
 import json
@@ -31,11 +36,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PAIRS = [
     ("sql/source_service_metrics.sql", "schemas/service_metrics.avsc", None),
     ("sql/source_service_deployments.sql", "schemas/service_deployments.avsc", "schemas/service_deployments_key.avsc"),
-    ("sql/source_service_incidents.sql", "schemas/service_incidents.avsc", None),
     ("sql/source_support_tickets.sql", "schemas/support_tickets.avsc", None),  # D-068
-    ("sql/source_ticket_answer_key.sql", "schemas/ticket_answer_key.avsc", None),
     ("sql/source_cve_scans.sql", "schemas/cve_scans.avsc", None),  # D-070
-    ("sql/source_cve_answer_key.sql", "schemas/cve_answer_key.avsc", None),
+    ("sql/source_answer_key.sql", "schemas/answer_key.avsc", None),  # D-076
 ]
 _PRIMARY_KEY = re.compile(r"PRIMARY KEY \(([^)]*)\)")
 
@@ -118,7 +121,7 @@ def test_ddl_parsed_expected_columns():
     assert len(deps) == 10
 
 
-def test_the_ticket_tables_have_the_specs_columns_in_order():
+def test_the_ticket_table_has_the_specs_columns_in_order():
     # D-068, spec decisions 13 and 14.
     tickets = _ddl_columns((ROOT / "sql/source_support_tickets.sql").read_text())
     assert list(tickets.items()) == [
@@ -130,26 +133,43 @@ def test_the_ticket_tables_have_the_specs_columns_in_order():
         ("subject", "string"),
         ("description", "string"),
     ]
-    answer_key = _ddl_columns((ROOT / "sql/source_ticket_answer_key.sql").read_text())
+
+
+def test_the_answer_key_has_the_specs_columns_in_order():
+    # D-076, the scoring spec's decision 3: exactly these columns, in this order.
+    answer_key = _ddl_columns((ROOT / "sql/source_answer_key.sql").read_text())
     assert list(answer_key.items()) == [
         ("event_time", "local-timestamp-millis"),
-        ("ticket_id", "string"),
-        ("true_severity", "string"),
+        ("trace_id", "string"),
+        ("service_name", "string"),
+        ("anomaly_type", "string"),
         ("expected_action", "string"),
+        ("expected_trigger", "string"),
+        ("started_at", "local-timestamp-millis"),
+        ("deadline", "local-timestamp-millis"),
+        ("ended_at", "local-timestamp-millis"),
     ]
 
 
-@pytest.mark.parametrize("table", ["support_tickets", "ticket_answer_key"])
-def test_the_ticket_tables_take_service_incidents_options(table):
-    # Same WITH options, bucket and watermark as service_incidents; no key columns.
-    def tail(name):
-        sql = (ROOT / f"sql/source_{name}.sql").read_text()
-        return sql[sql.index("  WATERMARK") :]
+def test_every_answer_key_column_has_a_comment_and_the_header_says_who_reads_it():
+    sql = (ROOT / "sql/source_answer_key.sql").read_text()
+    body = sql[sql.index("CREATE TABLE") :]
+    columns = [ln for ln in body.splitlines() if _COLUMN.match(ln)]
+    assert columns and all(" COMMENT '" in ln and ln.count("'") == 2 for ln in columns)
+    header = sql[: sql.index("CREATE TABLE")]
+    assert "FOR THE PROGRESS STATEMENT, THE WALL AND EVALUATE ONLY; NO LAB AND NO AGENT READS IT" in header
+    for column, words in (
+        ("service_name", ("web-gateway", "payments", "checkout", "code-security")),
+        ("anomaly_type", ("BAD_DEPLOY_ERRORS", "BAD_DEPLOY", "UPSTREAM_DROP", "HIGH_TICKET", "CRITICAL_FINDING")),
+        ("expected_action", ("ROLLBACK", "INVESTIGATE_UPSTREAM", "SCALE_OUT", "PATCH", "DISMISS")),
+        ("expected_trigger", ("LATENCY_HIGH", "TRAFFIC_LOW", "ERROR_RATE_HIGH", "NULL")),
+    ):
+        line = re.search(rf"^\s+`{column}` (.+)$", body, re.MULTILINE).group(1)
+        for word in words:
+            assert word in line, (column, word)
 
-    assert tail(table) == tail("service_incidents")
 
-
-def test_the_cve_tables_have_the_specs_columns_in_order():
+def test_the_cve_table_has_the_specs_columns_in_order():
     # D-070, spec decisions 8 and 9.
     scans = _ddl_columns((ROOT / "sql/source_cve_scans.sql").read_text())
     assert list(scans.items()) == [
@@ -163,17 +183,12 @@ def test_the_cve_tables_have_the_specs_columns_in_order():
         ("cvss_score", "double"),
         ("finding", "string"),
     ]
-    answer_key = _ddl_columns((ROOT / "sql/source_cve_answer_key.sql").read_text())
-    assert list(answer_key.items()) == [
-        ("event_time", "local-timestamp-millis"),
-        ("finding_id", "string"),
-        ("expected_action", "string"),
-    ]
 
 
-@pytest.mark.parametrize("table", ["cve_scans", "cve_answer_key"])
-def test_the_cve_tables_take_support_tickets_options(table):
-    # The same WITH options, bucket and 5 s watermark as support_tickets; no key columns.
+@pytest.mark.parametrize("table", ["cve_scans", "answer_key"])
+def test_the_cve_and_answer_key_tables_take_support_tickets_options(table):
+    # The same WITH options, bucket and 5 s watermark as support_tickets; no key columns. The
+    # answer key keeps the options of the three answer keys it replaced (D-076).
     def tail(name):
         sql = (ROOT / f"sql/source_{name}.sql").read_text()
         return sql[sql.index("  WATERMARK") :]
@@ -181,16 +196,59 @@ def test_the_cve_tables_take_support_tickets_options(table):
     assert tail(table) == tail("support_tickets")
 
 
-def test_every_cve_column_has_a_comment_and_the_answer_key_says_who_reads_it():
-    for table in ("cve_scans", "cve_answer_key"):
-        sql = (ROOT / f"sql/source_{table}.sql").read_text()
-        columns = [ln for ln in sql.splitlines() if _COLUMN.match(ln)]
-        assert columns and all(" COMMENT '" in ln for ln in columns), table
-    answer_key = (ROOT / "sql/source_cve_answer_key.sql").read_text()
-    assert "FOR THE WALL AND EVALUATE ONLY" in answer_key
-    action = re.search(r"^\s+`expected_action` (.+)$", answer_key, re.MULTILINE).group(1)
-    for word in ("PATCH", "DISMISS", "NULL"):
-        assert word in action, word
+def test_every_cve_column_has_a_comment():
+    sql = (ROOT / "sql/source_cve_scans.sql").read_text()
+    columns = [ln for ln in sql.splitlines() if _COLUMN.match(ln)]
+    assert columns and all(" COMMENT '" in ln for ln in columns)
+
+
+# D-076, the scoring spec's decision 5: each decisions table is keyed by its leading columns.
+# Confluent Cloud wants the key columns first, so no column moved and no lab changed.
+DECISION_KEYS = {
+    "remediation_decisions": ["window_end", "service_name"],  # one agent per service (D-072)
+    "ticket_decisions": ["event_time", "ticket_id"],
+    "patch_decisions": ["event_time", "finding_id"],
+}
+
+
+def _without_the_key(ddl: str, table: str) -> str:
+    """A decisions table's DDL as it was before D-076 made it an upsert table: without the
+    primary key, with the bucket undistributed, the append changelog and no
+    'value.fields-include'. Each of those four is there exactly once. Any other table comes back
+    as it is."""
+    if table not in DECISION_KEYS:
+        return ddl
+    key = ", ".join(f"`{column}`" for column in DECISION_KEYS[table])
+    for upsert, append in (
+        (f",\n  PRIMARY KEY ({key}) NOT ENFORCED\n)\n", "\n)\n"),
+        (f"\nDISTRIBUTED BY ({key}) INTO 1 BUCKETS\n", "\nDISTRIBUTED INTO 1 BUCKETS\n"),
+        ("  'changelog.mode' = 'upsert',\n", "  'changelog.mode' = 'append',\n"),
+        ("  'value.fields-include' = 'all',\n", ""),
+    ):
+        assert ddl.count(upsert) == 1, (table, upsert)
+        ddl = ddl.replace(upsert, append)
+    return ddl
+
+
+@pytest.mark.parametrize("table", sorted(DECISION_KEYS))
+def test_each_decisions_table_is_keyed_by_its_leading_columns(table):
+    sql = (ROOT / f"sql/sink_{table}.sql").read_text()
+    assert _primary_key(sql) == DECISION_KEYS[table]
+    assert list(_ddl_columns(sql))[: len(DECISION_KEYS[table])] == DECISION_KEYS[table]
+    # Delete cleanup stays, as on service_deployments: reset-all empties every topic with
+    # delete-records, which Kafka rejects on a compact-only topic.
+    assert "'kafka.cleanup-policy' = 'delete'" in sql and "compact'" not in sql
+
+
+def test_remediation_decisions_takes_service_healths_options_with_its_key():
+    # No watermark and no create-time, as before D-076: the options of service_health, the
+    # table the health agent reads, plus the key.
+    def options(sql):
+        return sql[re.search(r"^DISTRIBUTED ", sql, re.MULTILINE).start() :]
+
+    sql = _without_the_key((ROOT / "sql/sink_remediation_decisions.sql").read_text(), "remediation_decisions")
+    assert "WATERMARK" not in sql
+    assert options(sql) == options((ROOT / "sql/sink_service_health.sql").read_text())
 
 
 TICKET_COLUMNS = [
@@ -222,12 +280,13 @@ def test_the_ticket_output_tables_carry_the_ticket_then_the_verdict():
 def test_the_ticket_output_tables_take_support_tickets_options(table):
     # The same WITH options, bucket and 5 s watermark as support_tickets: append-only and
     # read-uncommitted, so the classifier never waits about a minute for a commit (D-063), and
-    # neither does the wall for a ticket decision (D-073).
+    # neither does the wall for a ticket decision (D-073). ticket_decisions adds its key
+    # (D-076), and nothing else.
     def tail(path):
         sql = (ROOT / path).read_text()
         return sql[sql.index("  WATERMARK") :]
 
-    assert tail(f"sql/sink_{table}.sql") == tail("sql/source_support_tickets.sql")
+    assert _without_the_key(tail(f"sql/sink_{table}.sql"), table) == tail("sql/source_support_tickets.sql")
 
 
 def test_the_verdict_is_never_null_and_names_its_three_values():
@@ -328,12 +387,13 @@ def test_the_decision_and_the_patch_status_name_their_three_values(column, value
 def test_the_cve_output_tables_take_support_tickets_options(table):
     # The WITH block of p1_tickets, which is support_tickets': append-only, read-uncommitted
     # so the security agent never waits about a minute for a commit (D-063), delete cleanup,
-    # 24 h, one bucket, and a 5 s watermark on event_time.
+    # 24 h, one bucket, and a 5 s watermark on event_time. patch_decisions adds its key
+    # (D-076), and nothing else.
     def tail(path):
         sql = (ROOT / path).read_text()
         return sql[sql.index("  WATERMARK") :]
 
-    assert tail(f"sql/sink_{table}.sql") == tail("sql/sink_p1_tickets.sql")
+    assert _without_the_key(tail(f"sql/sink_{table}.sql"), table) == tail("sql/sink_p1_tickets.sql")
 
 
 @pytest.mark.parametrize("table", ["critical_cves", "patch_decisions"])

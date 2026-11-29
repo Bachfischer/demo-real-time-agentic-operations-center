@@ -14,7 +14,8 @@
 -- The score says how bad the CVE is; the finding sentence says where the package sits
 -- (shipped in a deployed service or not, the vulnerable code used or not), and that is
 -- what decides whether a critical finding matters. Nothing here says what to do about
--- it; the simulator writes that to cve_answer_key, which the agents never read.
+-- it; the simulator writes that for a critical one to answer_key (D-076), which the agents
+-- never read.
 -- Append-only so the findings can be replayed. No key columns, exactly like
 -- support_tickets: the generator sends the raw repository string as the message key, and
 -- repository stays in the value. (DISTRIBUTED BY HASH would make repository a key column,

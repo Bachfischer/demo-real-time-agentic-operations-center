@@ -3,7 +3,8 @@
 Serves the static frontend and pushes OpsWallState.snapshot() over a websocket
 at ~4 Hz. The HTML is served with no-cache so a browser never holds a stale JS
 across runs. A /healthz endpoint summarises the consumer connection for the
-"empty dashboard, no reason given" case.
+"empty dashboard, no reason given" case. /data-flow serves docs/data-flow.html,
+which the header's "Data flow" link opens over the wall (D-075).
 """
 
 from __future__ import annotations
@@ -23,6 +24,9 @@ from scripts.opswall.state import SECURITY_ROW, OpsWallState
 logger = logging.getLogger("ops-wall.server")
 
 STATIC_DIR = Path(__file__).parent / "static"
+# The data-flow diagram, generated into docs/ by .scratch/data-flow/build.py. Read on
+# every request, like the index, so a rebuild shows on the next open.
+DATA_FLOW = Path(__file__).resolve().parents[2] / "docs" / "data-flow.html"
 PUSH_INTERVAL_SEC = 0.25  # 4 Hz, matches F1 pit wall
 NO_CACHE = {"Cache-Control": "no-cache, no-store, must-revalidate"}
 
@@ -48,6 +52,10 @@ def create_app(state: OpsWallState) -> FastAPI:
     @app.get("/")
     async def index() -> HTMLResponse:
         return HTMLResponse((STATIC_DIR / "index.html").read_text(), headers=NO_CACHE)
+
+    @app.get("/data-flow")
+    async def data_flow() -> HTMLResponse:
+        return HTMLResponse(DATA_FLOW.read_text(encoding="utf-8"), headers=NO_CACHE)
 
     @app.get("/healthz")
     async def healthz() -> dict:

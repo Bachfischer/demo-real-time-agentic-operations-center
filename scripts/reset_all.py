@@ -4,30 +4,34 @@ The full wipe, archived (D-071): until D-071 this was `uv run reset`. Troublesho
 the continuous workshop never needs it in the normal flow. It:
 
 1. refuses to run while a local `uv run ops-sim` is still producing (`--force` overrides);
-2. stops the developer's running Flink statements and waits until they are gone;
+2. stops the developer's running Flink statements, the platform's progress INSERT among them
+   (D-076), and waits until they are gone;
 3. drops the five agents, section 4's `release_agent` and `health_agent`, section 5's
    `ticket_classifier` and `ticket_responder` and section 6's `security_agent`, then lab
    6.2's `patch_agent_tool` and `patch_agent_connection`, in that order, since each uses the
    next (D-070). `CREATE AGENT`, `CREATE TOOL` and `CREATE CONNECTION` have no
    `IF NOT EXISTS`, so labs 4.2, 5.2, 5.3, 6.2 and 6.3 could not be run again otherwise;
-4. empties fifteen topics, all with delete cleanup: the seven source topics (checkout's
-   `support_tickets` and `ticket_answer_key`, D-068, and the scanner's `cve_scans` and
-   `cve_answer_key`, D-070, among them) and the eight lab output topics
+4. empties fourteen topics, all with delete cleanup: the five source topics (checkout's
+   `support_tickets`, D-068, the scanner's `cve_scans`, D-070, and `answer_key`, D-076, among
+   them), the eight lab output topics
    (`service_error_rate`, `service_health`, `remediation_decisions`, section 5's
    `p1_tickets`, `ticket_triage` and `ticket_decisions` (D-073), and section 6's
-   `critical_cves` and `patch_decisions`);
+   `critical_cves` and `patch_decisions`), and `progress`, the platform's running score
+   (D-076);
 5. deletes the generator's persisted state (versions, incident counter, ticket numbers and
-   finding number). Step 4 already emptied the ground truth: it lives in the
-   `service_incidents`, `ticket_answer_key` and `cve_answer_key` topics (D-046).
+   finding number). Step 4 already emptied the ground truth: it lives in the `answer_key`
+   topic (D-076).
 
-The output tables are the platform team's (Terraform creates them, D-050), so they are
-emptied, never dropped: a dropped table would not come back. Nothing is rebuilt
-automatically afterwards: run the lab INSERTs again. `--keep-source` skips the seven source
+The output tables and `progress` are the platform team's (Terraform creates them, D-050), so
+they are emptied, never dropped: a dropped table would not come back. Nothing is rebuilt
+automatically afterwards: run the lab INSERTs again, and have the platform team re-apply,
+which starts the progress INSERT again. `--keep-source` skips the five source
 topics in step 4 and keeps the state file in step 5: the kept topics hold the incidents,
 versions, tickets and findings it counts past, so the next ops-sim never reuses an incident
 id (D-046), a version (D-067), a ticket id (D-068) or a finding id (D-070) next to them. The
 output topics are always emptied, because they would otherwise hold duplicates once their
-INSERTs run again. Everything reports whether it worked; anything that didn't exits nonzero.
+INSERTs run again, and so is `progress`, whose score starts over with its INSERT. Everything
+reports whether it worked; anything that didn't exits nonzero.
 To reset the lab output and the agents while ops-sim keeps producing, use `uv run reset`.
 """
 
@@ -45,7 +49,7 @@ from scripts.common.credentials import resolve_card
 from scripts.common.flink import TERMINAL_PHASES, FlinkSession, wait_until_gone
 from scripts.common.lab_objects import drop_lab_objects
 from scripts.common.paths import get_project_root
-from scripts.common.topics import OUTPUT_TOPICS, SOURCE_TOPICS, empty_topics
+from scripts.common.topics import OUTPUT_TOPICS, PROGRESS_TOPIC, SOURCE_TOPICS, empty_topics
 
 OPS_SIM_TOKENS = ("ops-sim", "opsgen.cli", "opsgen")
 STATEMENTS_GONE_TIMEOUT = 60  # seconds
@@ -119,10 +123,12 @@ def main(argv: list[str] | None = None) -> None:
     problems += drop_lab_objects(session, label="aiops-reset")
     if not args.keep_source:
         problems += empty_topics(card, SOURCE_TOPICS, "Emptying the source topics...")
-    problems += empty_topics(card, OUTPUT_TOPICS, "Emptying the output topics (the tables stay)...")
+    problems += empty_topics(
+        card, (*OUTPUT_TOPICS, PROGRESS_TOPIC), "Emptying the output topics and the score (the tables stay)..."
+    )
 
     # Local generator state: its counters number past what the source topics hold, so it goes
-    # with them (the ground truth lives in service_incidents, ticket_answer_key and cve_answer_key).
+    # with them (the ground truth lives in answer_key, D-076).
     if args.keep_source:
         print("\nKept the generator's persisted state, so ops-sim numbers past the kept source topics.")
     else:
@@ -135,6 +141,7 @@ def main(argv: list[str] | None = None) -> None:
     print("\nReset complete. The output tables are still there, and nothing was rebuilt: start `uv run ops-sim`,")
     print("then run the lab INSERTs (2.2, 2.5, 4.3, 5.1, 5.2, 5.3, 6.1 and 6.4) again,")
     print("and create the agents again in labs 4.2, 5.2, 5.3, 6.2 (the patch agent's connection and tool) and 6.3.")
+    print("The platform's progress INSERT, the running score, was stopped too: ask your platform team to re-apply.")
 
 
 if __name__ == "__main__":

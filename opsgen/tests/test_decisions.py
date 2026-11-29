@@ -29,7 +29,8 @@ from opsgen.engine import Decision
 ROOT = Path(__file__).resolve().parents[2]
 
 # remediation_decisions as Confluent Cloud registers it from sql/sink_remediation_decisions.sql:
-# TIMESTAMP(3) as local-timestamp-millis (D-027), NOT NULL columns bare, the rest nullable.
+# TIMESTAMP(3) as local-timestamp-millis (D-027), NOT NULL columns bare, the rest nullable. The
+# value keeps the key columns too ('value.fields-include' = 'all', D-076).
 DECISIONS_SCHEMA = json.dumps({
     "type": "record", "name": "record", "namespace": "org.apache.flink.avro.generated",
     "fields": [
@@ -96,14 +97,14 @@ def test_a_live_decision_decodes_with_window_end_in_epoch_seconds(registry):
 
 
 class _Msg:
-    def __init__(self, value=None, error=None):
-        self._value, self._error = value, error
+    def __init__(self, value=None, error=None, key=None):
+        self._value, self._error, self._key = value, error, key
 
     def value(self):
         return self._value
 
     def key(self):
-        return None
+        return self._key
 
     def error(self):
         return self._error
@@ -203,6 +204,31 @@ def test_a_record_that_does_not_decode_is_skipped_with_one_warning(registry):
     finally:
         feed.stop()
     assert log.getvalue().count("skipped") == 1, log.getvalue()
+
+
+def test_a_tombstone_is_skipped_before_decoding_and_without_a_warning(registry):
+    # D-076: remediation_decisions is an upsert table keyed by (window_end, service_name), and
+    # `uv run reset` deletes its decisions with tombstones: a key and no value. ops-sim has
+    # nothing to decide on one, so the feed skips it before the deserializer sees it, says
+    # nothing, and reads on.
+    first, second = _live_rows()[:2]
+    deserializer, decoded = make_deserializer(registry), []
+
+    def recording(value, ctx):
+        decoded.append(value)
+        return deserializer(value, ctx)
+
+    tombstone = _Msg(None, key=b"\x00\x00\x00\x00\x02the raw key bytes")
+    consumer = _FakeConsumer([_Msg(_value(registry, first)), tombstone, _Msg(_value(registry, second))])
+    log = io.StringIO()
+    feed = decisions.DecisionFeed({}, consumer=consumer, deserializer=recording, log=log, retry_seconds=0.01)
+    try:
+        assert consumer.idle.wait(5), "the feed stopped at the tombstone"
+        assert feed.drain() == _expected([first, second])
+    finally:
+        feed.stop()
+    assert len(decoded) == 2 and None not in decoded
+    assert log.getvalue() == ""
 
 
 class _UnreachableAtFirst(_FakeConsumer):
@@ -356,7 +382,7 @@ def test_the_driver_ticks_with_the_drained_decisions_and_emits_the_end_on_that_t
     [sample] = [r for kind, r in sink.out if kind == "metrics" and r["service_name"] == "payments"]
     assert 0.5 < sample["latency_ms"] / METRIC_SERVICES_BY_NAME["payments"].median_latency_ms < 2  # normal again (x4)
     [end] = [r for kind, r in sink.out if kind == "incident"]
-    assert (end["incident_id"], end["ended_at"]) == ("INC0001", tick_ms)
+    assert (end["trace_id"], end["ended_at"]) == ("INC0001", tick_ms)
     [event] = [ev for kind, ev in sink.out if kind == "event"]
     assert event.incident.resolved_by == "health_agent ROLLBACK"
 

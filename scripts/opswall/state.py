@@ -6,14 +6,28 @@ One ``OpsWallState`` is shared between the Kafka consumer threads, which call
 by one lock; the write methods are tiny so contention is negligible.
 
 The appliers keep the raw facts: one health row and one error-rate row per window, one
-decision per window and agent, one incident per id, one ``service_metrics`` sample per
-second, and each version change.
+decision per window (``remediation_decisions``' key, D-076), one incident per id, one
+``service_metrics`` sample per second, and each version change.
 ``snapshot(now)`` derives everything the page shows from them, so the page only draws
 and the counting is tested here (D-054). Deriving
 at snapshot time also lets a late row or decision reshape what is drawn (records can land
 out of order, and the consumer reads ``read_uncommitted``, so a row an aborted Flink
 transaction wrote comes again when the statement replays, D-063).
 
+The three decision tables are upsert tables (D-076), and ``uv run reset`` deletes every
+decision with a tombstone. The consumer hands each tombstone's key to ``delete_decision``,
+``delete_ticket_decision`` or ``delete_patch_decision``, which forget that decision: a metric
+decision by ``(window_end, service_name)``, a ticket's answer by ``ticket_id``, a finding's
+decision by ``finding_id``. What the decision closed opens again, since the snapshot derives it,
+and the replay's record for the same key counts like a first one. Between two live records for
+one key, the first write time is kept and the newer content wins, as before (D-063).
+
+- The **answer key** is one topic for every use case, ``answer_key`` (D-076), with one record
+  per anomaly and nothing for a negative. ``apply_answer_key`` sends each record on by its
+  ``service_name``: for web-gateway and payments it is an injected incident (two records, its
+  start and its end, tied by ``trace_id``), for checkout a truly HIGH ticket, for
+  ``code-security`` a critical finding. A ticket with no record is LOW, and a finding with no
+  record isn't critical.
 - A **run** is consecutive flagged windows of one service for one trigger (latency
   high, traffic high, traffic low from ``service_health``; error rate high from
   ``service_error_rate``, D-067), counting only windows whose ``window_end`` is in the
@@ -68,13 +82,14 @@ transaction wrote comes again when the statement replays, D-063).
 - A **ticket** is one record per ``ticket_id``, filled in from five topics in any order: its
   fields (``support_tickets``), when lab 5.1 routed it (the ``p1_tickets`` record's Kafka
   timestamp), the classifier's verdict and reason and when it gave them (``ticket_triage``),
-  its true severity and expected action (``ticket_answer_key``), and the responder's action
-  and reason and when it gave them (a ``ticket_decisions`` record, lab 5.3, and its Kafka
-  timestamp). The responder has its own table, one per use case (D-073), so its decisions come
-  in on their own topic, through ``apply_ticket_decision``, and never reach ``apply_decision``:
-  a ticket decision can't close a metric block, count as a false alarm or set a metric row's
-  status. Until D-073 the responder wrote ``remediation_decisions`` (D-068), and
-  ``apply_decision`` had to send every record with a ``ticket_id`` to its ticket instead.
+  for a truly HIGH one its expected action (``answer_key``; a ticket without a record there is
+  LOW, D-076), and the responder's action and reason and when it gave them (a
+  ``ticket_decisions`` record, lab 5.3, and its Kafka timestamp). The responder has its own
+  table, one per use case (D-073), so its decisions come in on their own topic, through
+  ``apply_ticket_decision``, and never reach ``apply_decision``: a ticket decision can't close
+  a metric block, count as a false alarm or set a metric row's status. Until D-073 the
+  responder wrote ``remediation_decisions`` (D-068), and ``apply_decision`` had to send every
+  record with a ``ticket_id`` to its ticket instead.
 - A ticket row's **runs** (the chart's last 2 minutes): the classifier's, from the ``p1_tickets``
   record to the verdict ("High in 4s"), and for a HIGH verdict the responder's, from the
   verdict to the decision ("Scale out in 6s"). A run with no answer is open ("Working 3s")
@@ -93,11 +108,11 @@ transaction wrote comes again when the statement replays, D-063).
   rows. It is no service, so it is built by its own function, not from ``opsgen.services``. A
   **finding** is one record per ``finding_id``, filled in from four topics in any order, as a
   ticket is: its fields (``cve_scans``), when lab 6.1 routed it (the ``critical_cves`` record's
-  Kafka timestamp), what it should get (``cve_answer_key``), and the security agent's decision
-  with the patch agent's commit, start and finish and the reply they came in (a
-  ``patch_decisions`` record, lab 6.4, and its Kafka timestamp). ``patch_decisions`` never goes
-  through ``apply_decision`` either: ``remediation_decisions`` holds the section 4 agents'
-  decisions and nothing else (D-070, D-073).
+  Kafka timestamp), what it should get if it is critical (``answer_key``, D-076), and the
+  security agent's decision with the patch agent's commit, start and finish and the reply they
+  came in (a ``patch_decisions`` record, lab 6.4, and its Kafka timestamp).
+  ``patch_decisions`` never goes through ``apply_decision`` either: ``remediation_decisions``
+  holds the section 4 agents' decisions and nothing else (D-070, D-073).
 - Its **runs**: the security agent's, from the ``critical_cves`` record (the finding's
   ``event_time`` if only the decision has come) to the decision: "Patched in 12s", "Dismissed
   in 8s", "Patch agent unreachable" (``FAILED``, and an ``INVALID`` whose answer is Flink's
@@ -115,6 +130,16 @@ transaction wrote comes again when the statement replays, D-063).
   finding -> decision, and finding -> the patch's finish for the ``PATCHED`` ones. Its list is
   the newest 5 findings and the count of the last 10 minutes; its marks are the findings of the
   last 2 minutes, critical or not.
+
+The **score** (``score``, D-076) is the one thing on the page the wall doesn't count. Flink keeps
+it in ``progress``, one row per use case, as ``answer_key`` names them (web-gateway, payments,
+checkout and ``code-security``), each with its anomalies, correct answers, wrong actions and false
+alarms over everything the topics hold. ``apply_progress`` keeps the latest record per
+``service_name``, and ``delete_progress`` zeroes a use case on its tombstone. The snapshot carries
+the four rows in that order, each with the name the page shows (the security row's is
+``SECURITY_NAME``), and their Total, which the wall adds up because ``progress`` has no Total
+row. A use case with no record yet shows zeros. The score is a running total, not the last 10
+minutes, so ``trim()`` leaves it alone; the Issues panels stay the live view.
 
 State stores absolute epoch seconds everywhere. The snapshot turns positions into the
 axis-relative seconds the page draws with: ``t - (now - CHART_SECONDS)``, clipped to
@@ -134,7 +159,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from opsgen.finding_templates import DISMISS, PATCH
-from opsgen.services import SERVICES, TICKET_SERVICES
+from opsgen.findings import SERVICE as FINDING_SERVICE
+from opsgen.services import SERVICES, TICKET_SERVICES, metric_service_names
 from opsgen.tickets import HIGH, LOW, SOURCES, SOURCES_BY_CODE
 
 HISTORY_SECONDS = 600  # what the state keeps and the Issues panel counts over: the last 10 minutes
@@ -259,8 +285,12 @@ class Ticket:
     verdict: str | None = None          # ticket_triage.severity: HIGH, LOW or INVALID (lab 5.2)
     verdict_reason: str | None = None
     classified_at: float | None = None  # the ticket_triage record's Kafka timestamp
-    true_severity: str | None = None    # ticket_answer_key: HIGH or LOW
-    expected_action: str | None = None
+    # HIGH once its answer_key record has come, LOW without one: only a truly HIGH ticket has a
+    # record (D-076). ops-sim writes it on the ticket's own tick, so a HIGH ticket reads LOW for
+    # a moment at most. Nothing on the page shows this field (the Issues panel only counts the
+    # HIGH ones), so the wall takes absence as LOW at once rather than waiting a few seconds.
+    true_severity: str = LOW
+    expected_action: str | None = None  # answer_key's, for a truly HIGH ticket
     action: str | None = None           # ticket_decisions.action: the responder's (lab 5.3, D-073)
     action_reason: str | None = None
     answered_at: float | None = None    # the ticket_decisions record's Kafka timestamp
@@ -278,7 +308,7 @@ class Finding:
     fixed_version: str | None = None
     cvss_score: float | None = None
     critical_at: float | None = None       # the critical_cves record's Kafka timestamp (lab 6.1)
-    expected_action: str | None = None     # cve_answer_key: PATCH or DISMISS; None when not critical
+    expected_action: str | None = None     # answer_key's: PATCH or DISMISS; None when not critical (D-076)
     action: str | None = None              # the security agent's (lab 6.4): PATCH, DISMISS or INVALID
     reason: str | None = None
     patch_status: str | None = None        # PATCHED, FAILED or N/A, worked out by lab 6.4
@@ -345,6 +375,8 @@ class OpsWallState:
         self._services = _seeded_services()
         self._tickets: dict[str, Ticket] = {}  # by ticket_id
         self._findings: dict[str, Finding] = {}  # by finding_id (D-070)
+        # progress's counts by service_name, under the snapshot's names for them (D-076)
+        self._progress: dict[str, dict[str, int]] = {}
         self._connection_errors: dict[str, dict] = {}  # topic -> {code, detail, ts}
 
     # ---- writes ---------------------------------------------------------------
@@ -433,39 +465,65 @@ class OpsWallState:
         mark = _decision(record, we, at, agent)
         with self._lock:
             s = self._services[name]
-            # One decision per window and agent. The newer record wins, but the answer keeps
-            # the moment it was first written.
+            # One decision per window, the table's key (window_end, service_name), D-076: a second
+            # record for it replaces the first, whichever agent wrote it. The newer record wins,
+            # but the answer keeps the moment it was first written.
             for i, d in enumerate(s.decisions):
-                if d.window_end == mark.window_end and d.agent == agent:
+                if _ms(d.window_end) == _ms(mark.window_end):
                     mark.at = min(d.at, mark.at)
                     s.decisions[i] = mark
                     return
             s.decisions.append(mark)
 
-    def apply_incident(self, record: dict) -> None:
-        name = record.get("service_name")
-        if not name or name not in self._services:
-            return
-        iid = record.get("incident_id")
-        if not iid:
+    def delete_decision(self, key: dict) -> None:
+        """A ``remediation_decisions`` tombstone's key, ``(window_end, service_name)`` (D-076):
+        ``uv run reset`` deleted that window's decision, so the wall forgets it. The block it
+        closed opens again, or goes once its wait is over, and the tile and the Issues panel
+        follow, all derived at snapshot time (D-054). The replay's decision on the window then
+        counts like a first one, written when the replay wrote it."""
+        name, we = key.get("service_name"), _to_seconds(key.get("window_end"))
+        if name not in self._services or we is None:
             return
         with self._lock:
             s = self._services[name]
-            ev = IncidentEvent(
-                event_time=_to_seconds(record.get("event_time")) or 0.0,
-                incident_id=iid,
-                incident_type=record.get("incident_type") or "UNKNOWN",
-                started_at=_to_seconds(record.get("started_at")) or 0.0,
-                ended_at=_to_seconds(record.get("ended_at")),
-                expected_trigger=record.get("expected_trigger") or "",
-                expected_action=record.get("expected_action") or "",
-            )
-            for i, prior in enumerate(s.incidents):
-                if prior.incident_id == iid:
-                    # End record arriving after start; keep the later ended_at.
-                    s.incidents[i] = ev if ev.ended_at is not None else prior
-                    return
-            s.incidents.append(ev)
+            s.decisions = [d for d in s.decisions if _ms(d.window_end) != _ms(we)]
+
+    def apply_answer_key(self, record: dict) -> None:
+        """One ``answer_key`` record (D-076): the ground truth of one anomaly, sent on by its
+        ``service_name``, its id the ``trace_id``. A web-gateway or payments record is an
+        incident's start or end; a checkout record says its ticket is truly HIGH, with the
+        action it should get; a ``code-security`` record says what its critical finding should
+        get. Incident ids and ServiceNow ticket ids share the INC prefix, so an id is only ever
+        looked up within its own kind. Another service_name is nothing the wall draws."""
+        name, trace_id = record.get("service_name"), record.get("trace_id")
+        if not name or not trace_id:
+            return
+        with self._lock:
+            if name in TICKET_SERVICES:
+                self._ticket_truth(trace_id, record)
+            elif name == FINDING_SERVICE:
+                self._finding_truth(trace_id, record)
+            elif name in self._services:
+                self._incident_truth(self._services[name], trace_id, record)
+
+    def _incident_truth(self, s: ServiceState, iid: str, record: dict) -> None:
+        """An incident's start or end record, as ``answer_key`` names its columns: the
+        ``trace_id`` is its id and the ``anomaly_type`` its type. Call under the lock."""
+        ev = IncidentEvent(
+            event_time=_to_seconds(record.get("event_time")) or 0.0,
+            incident_id=iid,
+            incident_type=record.get("anomaly_type") or "UNKNOWN",
+            started_at=_to_seconds(record.get("started_at")) or 0.0,
+            ended_at=_to_seconds(record.get("ended_at")),
+            expected_trigger=record.get("expected_trigger") or "",
+            expected_action=record.get("expected_action") or "",
+        )
+        for i, prior in enumerate(s.incidents):
+            if prior.incident_id == iid:
+                # End record arriving after start; keep the later ended_at.
+                s.incidents[i] = ev if ev.ended_at is not None else prior
+                return
+        s.incidents.append(ev)
 
     def apply_metric(self, record: dict) -> None:
         """One ``service_metrics`` sample. Samples stay in ``event_time`` order (a late one is
@@ -518,15 +576,15 @@ class OpsWallState:
                 ticket.verdict_reason = record.get("reason")
                 ticket.classified_at = _earliest(ticket.classified_at, _written(kafka_ts, ticket))
 
-    def apply_answer_key(self, record: dict) -> None:
-        """One ``ticket_answer_key`` record: what the ticket really is, for the Issues panel."""
-        with self._lock:
-            ticket = self._ticket(record)
-            if ticket is not None:
-                if ticket.event_time is None:
-                    ticket.event_time = _to_seconds(record.get("event_time"))
-                ticket.true_severity = record.get("true_severity")
-                ticket.expected_action = record.get("expected_action")
+    def _ticket_truth(self, tid: str, record: dict) -> None:
+        """A ticket's ``answer_key`` record, from ``apply_answer_key``: the ticket is truly HIGH,
+        and should get the record's action, for the Issues panel. A LOW ticket has no record
+        (D-076). Its ``started_at`` is the ticket's ``event_time``. Call under the lock."""
+        ticket = self._tickets.setdefault(tid, Ticket(tid))
+        if ticket.event_time is None:
+            ticket.event_time = _to_seconds(record.get("started_at"))
+        ticket.true_severity = HIGH
+        ticket.expected_action = record.get("expected_action")
 
     def apply_ticket_decision(self, record: dict, kafka_ts: float | None = None) -> None:
         """One ``ticket_decisions`` record (lab 5.3): the responder's action and reason, kept on
@@ -543,6 +601,17 @@ class OpsWallState:
                 ticket.action = record.get("action") or INVALID
                 ticket.action_reason = record.get("reason")
                 ticket.answered_at = _earliest(ticket.answered_at, _written(kafka_ts, ticket))
+
+    def delete_ticket_decision(self, key: dict) -> None:
+        """A ``ticket_decisions`` tombstone's key, ``(event_time, ticket_id)`` (D-076): ``uv run
+        reset`` deleted the responder's answer, so the ticket forgets its action, its reason and
+        when it came. The ticket keeps the rest: its fields, the classifier's verdict and its
+        answer key. Its responder run is open again until the replay's answer comes, which counts
+        like a first one."""
+        with self._lock:
+            ticket = self._tickets.get(key.get("ticket_id"))
+            if ticket is not None:
+                ticket.action = ticket.action_reason = ticket.answered_at = None
 
     def _ticket(self, record: dict) -> Ticket | None:
         """The ticket a record is about, made on its first record. Call under the lock."""
@@ -570,14 +639,14 @@ class OpsWallState:
                 _fill(finding, record, FINDING_FIELDS)
                 finding.critical_at = _earliest(finding.critical_at, _written(kafka_ts, finding))
 
-    def apply_cve_answer_key(self, record: dict) -> None:
-        """One ``cve_answer_key`` record: what the finding should get, for the Issues panel."""
-        with self._lock:
-            finding = self._finding(record)
-            if finding is not None:
-                if finding.event_time is None:
-                    finding.event_time = _to_seconds(record.get("event_time"))
-                finding.expected_action = record.get("expected_action")
+    def _finding_truth(self, fid: str, record: dict) -> None:
+        """A finding's ``answer_key`` record, from ``apply_answer_key``: what the critical finding
+        should get, for the Issues panel. A finding that isn't critical has no record (D-076).
+        Its ``started_at`` is the finding's ``event_time``. Call under the lock."""
+        finding = self._findings.setdefault(fid, Finding(fid))
+        if finding.event_time is None:
+            finding.event_time = _to_seconds(record.get("started_at"))
+        finding.expected_action = record.get("expected_action")
 
     def apply_patch_decision(self, record: dict, kafka_ts: float | None = None) -> None:
         """One ``patch_decisions`` record (lab 6.4): the security agent's decision and the
@@ -597,12 +666,51 @@ class OpsWallState:
                 finding.card_failed = str(record.get("raw_response") or "").startswith(CARD_FAILED_ANSWER)
                 finding.decided_at = _earliest(finding.decided_at, _written(kafka_ts, finding))
 
+    def delete_patch_decision(self, key: dict) -> None:
+        """A ``patch_decisions`` tombstone's key, ``(event_time, finding_id)`` (D-076): ``uv run
+        reset`` deleted the security agent's decision, so the finding forgets it and all it
+        brought: the action and reason, the patch's status, commit, times and reply, and when it
+        came. The finding keeps its fields, lab 6.1's routing and its answer key. Our run is open
+        again and the external bar goes until the replay's decision comes, which counts like a
+        first one."""
+        with self._lock:
+            finding = self._findings.get(key.get("finding_id"))
+            if finding is not None:
+                finding.action = finding.reason = finding.patch_status = finding.commit_sha = None
+                finding.patch_started_at = finding.patch_finished_at = finding.reply = None
+                finding.card_failed = False
+                finding.decided_at = None
+
     def _finding(self, record: dict) -> Finding | None:
         """The finding a record is about, made on its first record. Call under the lock."""
         fid = record.get("finding_id")
         if not fid:
             return None
         return self._findings.setdefault(fid, Finding(fid))
+
+    # The score (D-076): progress's rows, one per use case, which Flink's progress INSERT keeps
+    # counting over everything in the topics. The wall only shows them.
+
+    def apply_progress(self, record: dict) -> None:
+        """One ``progress`` record: a use case's four counts, which replace the ones before. The
+        latest record wins, with no first write time kept as a decision keeps one (D-063): the
+        INSERT rewrites the row on every change, so the newest is the score, and a count an
+        aborted transaction wrote is overwritten by the replay's next one. A service_name that
+        isn't one of the four is nothing the table shows."""
+        name = record.get("service_name")
+        if name not in SCORE_SERVICES:
+            return
+        counts = {key: int(record.get(column) or 0) for column, key in SCORE_COUNTS.items()}
+        with self._lock:
+            self._progress[name] = counts
+
+    def delete_progress(self, key: dict) -> None:
+        """A ``progress`` tombstone's key, ``service_name``: Flink deleted the use case's row, so
+        it shows zeros again. That happens only when every scored row of that use case is
+        retracted, which a reset never does (its anomalies stay); ``reset-all`` empties the topic
+        with delete-records, which writes no tombstone."""
+        with self._lock:
+            self._progress.pop(key.get("service_name"), None)
 
     def record_error(self, topic: str, code: str, detail: str) -> None:
         with self._lock:
@@ -617,7 +725,9 @@ class OpsWallState:
     def trim(self, now: float) -> None:
         """Drop entries whose anchor time is older than ``now - history_seconds - margin``: an
         incident by its end, or by its start while it is open (an incident whose end record
-        never came leaves the wall here). The feed calls this every 10 s."""
+        never came leaves the wall here). The feed calls this every 10 s. The score is left
+        alone: it is a running total over everything in the topics, not the last 10 minutes
+        (D-076)."""
         cutoff = now - self.history_seconds - RETAIN_MARGIN_SECONDS
         with self._lock:
             for s in self._services.values():
@@ -660,6 +770,7 @@ class OpsWallState:
                 "updatedAt": now,
                 "connectionErrors": dict(self._connection_errors),
                 "services": services,
+                "score": _score_json(self._progress),  # the table under the rows (D-076)
             }
 
 
@@ -988,10 +1099,11 @@ def _source_name(code: str | None) -> str | None:
 
 def _ticket_issues(tickets: list[Ticket], now: float) -> dict:
     """A ticket service's Issues panel (spec decision 36), over the tickets created in the
-    last 10 minutes: injected, the P1s whose answer key says HIGH; detected, those the
-    classifier called HIGH; missed, those it called LOW or INVALID, or hasn't called 30 s
-    after the ticket; the median ticket -> HIGH verdict, and ticket -> the responder's
-    action, whatever it is. A LOW ticket called HIGH, and a wrong action, are evaluate's."""
+    last 10 minutes: injected, the P1s that are truly HIGH (an ``answer_key`` record; a ticket
+    without one is LOW, D-076); detected, those the classifier called HIGH; missed, those it
+    called LOW or INVALID, or hasn't called 30 s after the ticket; the median ticket -> HIGH
+    verdict, and ticket -> the responder's action, whatever it is. A LOW ticket called HIGH,
+    and a wrong action, are evaluate's."""
     injected = [t for t in tickets if t.priority == "P1" and t.true_severity == HIGH
                 and t.event_time is not None and now - RECEIVED_SECONDS <= t.event_time <= now]
     detected = [t for t in injected if t.verdict == HIGH]
@@ -1327,6 +1439,28 @@ def _patch_line(answer) -> str | None:
     """The answer's Patch line without its label, or None."""
     m = PATCH_LINE.search(answer) if isinstance(answer, str) else None
     return (m.group(1).strip() or None) if m else None
+
+
+# ---- the score table (D-076) ----------------------------------------------------------
+
+# progress's four service_names, the table's rows top to bottom: the metric services, the ticket
+# service, then the findings' code-security, from the same lists the progress INSERT is tested
+# against (tests/test_progress_sql.py), so no name is spelt here.
+SCORE_SERVICES = (*metric_service_names(), *TICKET_SERVICES, FINDING_SERVICE)
+# The name the page shows for each, as the rows name themselves: a service its service_name, the
+# security row "Code security incidents". The page holds no service names (D-068).
+SCORE_NAMES = {FINDING_SERVICE: SECURITY_NAME}
+# progress's count columns, in its order, and the snapshot's names for them.
+SCORE_COUNTS = {"anomalies": "anomalies", "correct": "correct", "wrong_action": "wrongAction",
+                "false_alarms": "falseAlarms"}
+
+
+def _score_json(progress: dict[str, dict[str, int]]) -> dict:
+    """The score table: a row per use case, zeros until its first ``progress`` record, then the
+    Total, which the wall adds up because ``progress`` has none."""
+    zeros = dict.fromkeys(SCORE_COUNTS.values(), 0)
+    rows = [{"name": SCORE_NAMES.get(name, name), **progress.get(name, zeros)} for name in SCORE_SERVICES]
+    return {"rows": rows, "total": {key: sum(r[key] for r in rows) for key in zeros}}
 
 
 def _block_json(b: _Block, now: float, rel) -> dict:

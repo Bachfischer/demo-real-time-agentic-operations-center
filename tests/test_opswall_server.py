@@ -1,4 +1,5 @@
-"""/healthz reports the state; /ws pushes a snapshot on connect; /static serves no-store."""
+"""/healthz reports the state; /ws pushes a snapshot on connect; /static serves no-store;
+/data-flow serves the diagram."""
 
 from __future__ import annotations
 
@@ -7,7 +8,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from scripts.opswall.server import create_app
+from scripts.opswall.server import DATA_FLOW, create_app
 from scripts.opswall.state import OpsWallState
 
 
@@ -46,6 +47,17 @@ def test_index_returns_html_with_no_cache(client):
     assert "<" in r.text
 
 
+def test_data_flow_serves_the_diagram_with_no_cache(client):
+    # The header's "Data flow" link opens it over the wall in an iframe (D-075).
+    c, _ = client
+    r = c.get("/data-flow")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/html")
+    assert "no-store" in r.headers["cache-control"]
+    assert r.text == DATA_FLOW.read_text(encoding="utf-8")
+    assert "River Shop · data flow" in r.text
+
+
 def test_static_assets_served_no_store(client):
     c, _ = client
     r = c.get("/static/index.html")
@@ -81,3 +93,11 @@ def test_websocket_sends_a_snapshot_on_connect(client):
         assert (security["marks"], security["runs"], security["openCriticals"]) == ([], [], 0)
         assert [lane["name"] for lane in security["lanes"]] == ["Security agent", "External agent"]
         assert security["lanes"][1]["detail"] == "LangGraph · A2A"  # under its name in the gutter (issue 13)
+        # the score table under the rows (D-076): progress's four use cases, zeros before its first
+        # record, and their Total
+        zeros = {"anomalies": 0, "correct": 0, "wrongAction": 0, "falseAlarms": 0}
+        assert snap["score"] == {
+            "rows": [{"name": name, **zeros}
+                     for name in ("web-gateway", "payments", "checkout", "Code security incidents")],
+            "total": zeros,
+        }

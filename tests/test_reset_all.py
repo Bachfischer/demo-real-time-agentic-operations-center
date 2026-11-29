@@ -3,37 +3,41 @@ driven through `main(argv)` against a fake Flink session and a fake Kafka admin 
 `install_fakes` fixture in tests/conftest.py).
 
 The pinned lists matter: the output tables are the platform team's, so `reset-all` empties
-their topics and never drops them, and it must purge every source topic the generator writes to."""
+their topics and never drops them, and it must purge every source topic the generator writes to.
+It stops the platform's progress INSERT with every running statement and empties `progress` too
+(D-076), so the score starts over when the platform team re-applies."""
+
+from pathlib import Path
 
 import pytest
 
 from opsgen.state import state_path
 from scripts import reset_all as reset
 from scripts.common.lab_objects import LAB_AGENTS
-from scripts.reset_all import OUTPUT_TOPICS, SOURCE_TOPICS
+from scripts.reset_all import OUTPUT_TOPICS, PROGRESS_TOPIC, SOURCE_TOPICS
 
-ALL_TOPICS = (*SOURCE_TOPICS, *OUTPUT_TOPICS)
+ALL_TOPICS = (*SOURCE_TOPICS, *OUTPUT_TOPICS, PROGRESS_TOPIC)
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def statement(name: str, sql: str, phase: str = "RUNNING") -> dict:
     return {"name": name, "sql": sql, "phase": phase}
 
 
-def test_source_topics_include_service_incidents():
-    assert "service_incidents" in SOURCE_TOPICS
+def test_source_topics_include_the_answer_key():
+    assert "answer_key" in SOURCE_TOPICS
 
 
 def test_source_topics_are_exactly_the_generator_streams():
-    # Mirror of opsgen/kafka_io.py: the seven topics the KafkaSink writes to, checkout's tickets
-    # and their answer key (D-068) and the scanner's findings and theirs (D-070) included.
+    # Mirror of opsgen/kafka_io.py: the five topics the KafkaSink writes to, checkout's tickets
+    # (D-068), the scanner's findings (D-070) and the one answer key for all of them (D-076)
+    # included.
     assert set(SOURCE_TOPICS) == {
         "service_metrics",
         "service_deployments",
-        "service_incidents",
         "support_tickets",
-        "ticket_answer_key",
         "cve_scans",
-        "cve_answer_key",
+        "answer_key",
     }
 
 
@@ -70,15 +74,30 @@ def run_reset(install_fakes):
     return run
 
 
-def test_empties_all_fifteen_topics(run_reset):
-    assert len(ALL_TOPICS) == 15
+def test_empties_all_fourteen_topics(run_reset):
+    # The five source topics, the eight output topics and progress, the running score (D-076).
+    assert len(ALL_TOPICS) == 14
     h = run_reset()
     assert sorted(h.admin.emptied) == sorted(ALL_TOPICS)
+    # The decision topics too, with delete-records: they keep delete cleanup, and reset-all deletes
+    # every statement downstream of them, so no tombstone is needed (D-076).
+    assert h.kafka.produced == []
 
 
-def test_keep_source_empties_only_the_output_topics(run_reset):
+def test_keep_source_empties_only_the_output_topics_and_the_score(run_reset):
     h = run_reset("--keep-source")
-    assert sorted(h.admin.emptied) == sorted(OUTPUT_TOPICS)
+    assert sorted(h.admin.emptied) == sorted((*OUTPUT_TOPICS, PROGRESS_TOPIC))
+
+
+def test_stops_the_progress_insert_and_says_the_platform_team_must_re_apply(run_reset, capsys):
+    # D-076: reset-all deletes every running statement, the platform's progress INSERT included,
+    # and only the platform team's apply starts it again.
+    progress_insert = (ROOT / "sql/insert_progress.sql").read_text()
+    h = run_reset(statements=[statement("insert-progress", progress_insert)])
+    assert ("deleted", "insert-progress") in h.events
+    assert PROGRESS_TOPIC in h.admin.emptied
+    tail = capsys.readouterr().out.split("Reset complete.", 1)[1]
+    assert "progress INSERT, the running score, was stopped too: ask your platform team to re-apply" in tail
 
 
 def test_drops_the_agents_then_the_tool_then_the_connection_and_never_a_table(run_reset):

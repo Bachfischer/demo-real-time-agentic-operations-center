@@ -16,9 +16,11 @@ tickets never move another service's schedule for a seed. Ids look native, one c
 source: `ZD-48215`, `ZD-48216`, ... and `INC0041872`, ... (seven digits). The counters are in
 the generator state file (D-046), so a restart never reuses an id.
 
-Each ticket is two records on the same tick: the ticket (`support_tickets`, the seven columns
-the agents read) and its answer key (`ticket_answer_key`: the true severity, and the expected
-action or null), which only the wall and `evaluate` read.
+Each ticket is a `support_tickets` record: the seven columns the agents read. A truly HIGH one
+also gets an `answer_key` record on the same tick (`HIGH_TICKET`, with its expected action),
+which the agents never read (D-076). A LOW one gets none: its absence from the topic says it is
+LOW. The clock still keeps every ticket's true severity, for ops-sim's console line and its
+`--simulate` counts.
 """
 
 from __future__ import annotations
@@ -28,10 +30,12 @@ from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from opsgen.distributions import poisson
+from opsgen.groundtruth import answer_key_record
 from opsgen.services import TICKET_SERVICES
 from opsgen.ticket_templates import ACTIONS, HIGH, LOW, TEMPLATES, Template, fill
 
 SERVICE = TICKET_SERVICES[0]  # checkout
+ANOMALY_TYPE = "HIGH_TICKET"  # a truly HIGH ticket's anomaly_type in answer_key (D-076)
 RATE = 1 / 15  # tickets a second, the Poisson mean of each tick
 PRIORITIES = ("P1", "P2", "P3")
 PRIORITY_WEIGHTS = (0.30, 0.30, 0.40)
@@ -59,11 +63,28 @@ SOURCES_BY_CODE = {s.code: s for s in SOURCES}
 
 
 class NewTicket(NamedTuple):
-    """One ticket as the simulator writes it: the `support_tickets` record and its
-    `ticket_answer_key` record, both on the same tick."""
+    """One ticket as the simulator draws it: the `support_tickets` record and what the ticket
+    really is. The truth stays here, never read back from a published record, because only a
+    truly HIGH ticket publishes it (D-076)."""
 
     ticket: dict
-    answer_key: dict
+    true_severity: str  # HIGH | LOW
+    expected_action: str | None  # one of ACTIONS for HIGH, None for LOW
+
+    @property
+    def answer_key(self) -> dict | None:
+        """Its `answer_key` record, on the ticket's own tick: a HIGH ticket's expected action,
+        keyed by its ticket id. None for a LOW ticket, which publishes nothing."""
+        if self.true_severity != HIGH:
+            return None
+        return answer_key_record(
+            event_time=self.ticket["event_time"],
+            trace_id=self.ticket["ticket_id"],
+            service_name=self.ticket["service_name"],
+            anomaly_type=ANOMALY_TYPE,
+            expected_action=self.expected_action,
+            started_at=self.ticket["event_time"],
+        )
 
 
 def _by_category() -> dict[tuple[str, str, str | None], tuple[Template, ...]]:
@@ -110,10 +131,4 @@ class TicketClock:
             "subject": subject,
             "description": description,
         }
-        answer_key = {
-            "event_time": event_time_ms,
-            "ticket_id": tid,
-            "true_severity": severity,
-            "expected_action": action,
-        }
-        return NewTicket(ticket, answer_key)
+        return NewTicket(ticket, severity, action)

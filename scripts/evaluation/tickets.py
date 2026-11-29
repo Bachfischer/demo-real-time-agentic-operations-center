@@ -1,23 +1,35 @@
 """Score the ticket pipeline (D-068): `p1_tickets` (lab 5.1), `ticket_triage` (lab 5.2) and
 `ticket_decisions` (lab 5.3), against the tickets the generator filed (`support_tickets`) and its
-answer key (`ticket_answer_key`). D-068 had the responder write into `remediation_decisions` next
-to the metric agents; D-073 gave it its own table, shaped by its input (the ticket, then the
-decision), so no reader has to tell a ticket row from a window row any more.
+answer key, the `checkout` records of `answer_key` (D-076; until then `ticket_answer_key`, which
+held every ticket). D-068 had the responder write into `remediation_decisions` next to the metric
+agents; D-073 gave it its own table, shaped by its input (the ticket, then the decision), so no
+reader has to tell a ticket row from a window row any more.
 
 Pure functions over plain data, so they're unit-tested offline. The definitions are:
 
+- **True severity.** HIGH when the answer key holds a record for the ticket, LOW when it
+  holds none (D-076): the answer key lists the anomalies only, so a record's absence is what
+  says a ticket is LOW. The generator writes the record on the ticket's own tick, so its absence
+  is reliable within a second, and the default range leaves out the last 100 s anyway.
 - **Scored tickets.** The P1 tickets, by the priority they were filed with, created in the
-  scored range (the metric half's) and found in the answer key.
+  scored range (the metric half's). Until D-076 a ticket also had to be found in the answer key,
+  which then held every ticket; now that it holds the HIGH ones only, a P1 ticket with no record
+  is scored as LOW, and that is how the classifier is judged on the LOW tickets.
 - **Verdict.** The `severity` of the ticket's first `ticket_triage` record: HIGH, LOW or
   INVALID. A ticket with no triage record written by the end of the range plus 30 s is
   **never classified**, which usually means the 5.2 INSERT isn't running; a record read
   without a Kafka timestamp always counts. A verdict is right when it equals the true severity,
   so INVALID and never classified count as wrong. Classifier accuracy = right verdicts /
   scored tickets.
-- **Answers.** A ticket's answer is its first `ticket_decisions` row by Kafka timestamp (file
-  order for rows read without one). For really-HIGH tickets classified HIGH: answered or not,
-  and right when the action is the expected one (INVALID covers a failed call or an action
-  outside the three). Responder accuracy = right actions / answered.
+- **Answers.** A ticket's answer is its `ticket_decisions` row. The table is an upsert table
+  keyed by `(event_time, ticket_id)` (D-076), and `evaluate` hands over its rows after upsert
+  semantics, so a ticket has one row: the latest value written for it. A 5.3 INSERT started
+  again without `uv run reset` replays `ticket_triage` from the earliest offset (D-071) and
+  overwrites the first answer instead of adding a second; a reset's tombstone takes the answer
+  away until the replay writes it again. The responder's timing comes from that row's Kafka
+  timestamp. For really-HIGH tickets classified HIGH: answered or not, and right when the action
+  is the expected one (INVALID covers a failed call or an action outside the three). Responder
+  accuracy = right actions / answered.
   - An answer to a really-LOW ticket called HIGH (a classifier false alarm) is **unexpected**,
     and not scored against the responder.
   - An answer to a ticket with no HIGH verdict is a **routing error**: the 5.3 INSERT reads
@@ -39,9 +51,11 @@ Pure functions over plain data, so they're unit-tested offline. The definitions 
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from statistics import median
 
+from opsgen.services import TICKET_SERVICES
 from scripts.common.topic_reader import KAFKA_TIMESTAMP, epoch_seconds
 from scripts.evaluation.decisions import INVALID, INVESTIGATE_UPSTREAM, ROLLBACK
 from scripts.evaluation.detection import NO_DATA, UNLOGGED_TAIL_SECONDS
@@ -87,19 +101,25 @@ class Ticket:
 
 @dataclass(frozen=True)
 class AnswerKey:
-    """A `ticket_answer_key` row: what the ticket really is."""
+    """A ticket's `answer_key` record (D-076): the ticket is really HIGH, and this is the action
+    it calls for. There is no LOW record; a ticket without one is LOW."""
 
     ticket_id: str
-    true_severity: str
     expected_action: str | None = None
 
     @classmethod
     def from_record(cls, rec: dict) -> AnswerKey:
-        return cls(
-            ticket_id=rec["ticket_id"],
-            true_severity=_text(rec.get("true_severity")),
-            expected_action=_text(rec.get("expected_action")) or None,
-        )
+        """The topic names its columns for every use case, so the ticket id is its `trace_id`."""
+        return cls(ticket_id=rec["trace_id"], expected_action=_text(rec.get("expected_action")) or None)
+
+
+def answer_keys_from_records(records: Iterable[dict]) -> list[AnswerKey]:
+    """The truly HIGH tickets in a set of `answer_key` records (D-076), read from the topic or
+    from a `--dump-answer-key` file: the records of the ticket service, checkout. The others
+    are incidents and findings. The service tells them apart, not the id: a ServiceNow ticket id
+    shares the INC prefix with an incident id. The services come from ops-sim, which writes the
+    records, as on the ops wall."""
+    return [AnswerKey.from_record(r) for r in records if r.get("service_name") in TICKET_SERVICES and r.get("trace_id")]
 
 
 @dataclass(frozen=True)
@@ -163,12 +183,12 @@ def _text(v: str | None) -> str:
 
 @dataclass
 class TicketTables:
-    """The five ticket tables, parsed: what the generator filed (`support_tickets`), its answer
-    key (`ticket_answer_key`), and what labs 5.1 (`p1_tickets`), 5.2 (`ticket_triage`) and 5.3
-    (`ticket_decisions`) wrote."""
+    """The ticket tables, parsed: what the generator filed (`support_tickets`), its answer key
+    (the `checkout` records of `answer_key`, D-076), and what labs 5.1 (`p1_tickets`), 5.2
+    (`ticket_triage`) and 5.3 (`ticket_decisions`) wrote."""
 
     tickets: list[Ticket]
-    answer_keys: list[AnswerKey]
+    answer_keys: list[AnswerKey]  # the truly HIGH tickets only; every other ticket is LOW
     p1_rows: list[Ticket]
     triage: list[Triage]
     decisions: list[TicketDecision]
@@ -184,9 +204,18 @@ def default_range(tickets: list[Ticket], minutes: float) -> tuple[float, float]:
 @dataclass
 class TicketResult:
     ticket: Ticket
-    truth: AnswerKey
+    answer_key: AnswerKey | None  # None for a really-LOW ticket, which has no record (D-076)
     triage: Triage | None = None
-    decision: TicketDecision | None = None  # the responder's first answer
+    decision: TicketDecision | None = None  # the responder's answer: the ticket's ticket_decisions row
+
+    @property
+    def truth(self) -> str:
+        """The true severity: HIGH with an answer-key record, LOW without one (D-076)."""
+        return LOW if self.answer_key is None else HIGH
+
+    @property
+    def expected_action(self) -> str | None:
+        return None if self.answer_key is None else self.answer_key.expected_action
 
     @property
     def verdict(self) -> str | None:
@@ -195,16 +224,16 @@ class TicketResult:
 
     @property
     def classified_right(self) -> bool:
-        return self.verdict == self.truth.true_severity
+        return self.verdict == self.truth
 
     @property
     def to_answer(self) -> bool:
         """Really HIGH and classified HIGH: the responder should answer it."""
-        return self.truth.true_severity == HIGH and self.verdict == HIGH
+        return self.truth == HIGH and self.verdict == HIGH
 
     @property
     def answered_right(self) -> bool:
-        return self.decision is not None and self.decision.action == self.truth.expected_action
+        return self.decision is not None and self.decision.action == self.expected_action
 
 
 @dataclass
@@ -219,7 +248,7 @@ class TicketReport:
     @property
     def matrix(self) -> Counter:
         """(true severity, verdict) counts; the verdict is None for never classified."""
-        return Counter((r.truth.true_severity, r.verdict) for r in self.results)
+        return Counter((r.truth, r.verdict) for r in self.results)
 
     @property
     def classified_right(self) -> int:
@@ -303,23 +332,24 @@ def score_tickets(tables: TicketTables, range_from: float, range_to: float) -> T
         if t.written_at is None or t.written_at <= cutoff:
             verdicts.setdefault(t.ticket_id, t)
     in_span = {t.ticket_id for t in tickets if range_from <= t.event_time < range_to}
+    # One row per ticket after upsert semantics (D-076), listed in the order they were written. Rows
+    # that repeat a ticket can only come from a dump made before D-076: the latest written wins, as
+    # upsert would have it.
     scoped = sorted((d for d in tables.decisions if d.ticket_id in in_span), key=_written)
-    answers: dict[str, TicketDecision] = {}
-    for d in scoped:
-        answers.setdefault(d.ticket_id, d)
+    answers = {d.ticket_id: d for d in scoped}
     rep = TicketReport(range_from, range_to)
     rep.leaks = _leaks(tickets, tables.p1_rows, triage, range_from, range_to)
     for tid, d in answers.items():
-        truth, verdict = keys.get(tid), any_verdict.get(tid)
+        verdict = any_verdict.get(tid)
         if verdict is None or verdict.severity != HIGH:
             rep.routing_errors.append(d)
-        elif truth is not None and truth.true_severity == LOW:
+        elif tid not in keys:  # really LOW: the answer key has no record for it (D-076)
             rep.unexpected.append(d)
     for t in sorted(tickets, key=lambda t: t.event_time):
-        if t.priority != "P1" or not (range_from <= t.event_time < range_to) or t.ticket_id not in keys:
+        if t.priority != "P1" or not (range_from <= t.event_time < range_to):
             continue
         tid = t.ticket_id
-        rep.results.append(TicketResult(t, keys[tid], verdicts.get(tid), answers.get(tid)))
+        rep.results.append(TicketResult(t, keys.get(tid), verdicts.get(tid), answers.get(tid)))
     return rep
 
 

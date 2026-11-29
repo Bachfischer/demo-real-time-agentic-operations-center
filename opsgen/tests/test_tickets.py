@@ -1,4 +1,5 @@
-"""checkout's support tickets (D-068): the templates, the ticket clock and the answer key."""
+"""checkout's support tickets (D-068): the templates, the ticket clock and the answer key, where
+only the truly HIGH ones go (D-076)."""
 
 import io
 import json
@@ -118,10 +119,10 @@ def test_about_4_tickets_a_minute_with_the_spec_mix():
     assert prio["P2"] / n == pytest.approx(0.30, abs=0.02)
     assert prio["P3"] / n == pytest.approx(0.40, abs=0.02)
     p1 = [t for t in tickets if t.ticket["priority"] == "P1"]
-    high = [t for t in p1 if t.answer_key["true_severity"] == "HIGH"]
+    high = [t for t in p1 if t.true_severity == "HIGH"]
     assert len(high) / len(p1) == pytest.approx(0.5, abs=0.04)
-    assert all(t.answer_key["true_severity"] == "LOW" for t in tickets if t.ticket["priority"] != "P1")
-    actions = Counter(t.answer_key["expected_action"] for t in high)
+    assert all(t.true_severity == "LOW" for t in tickets if t.ticket["priority"] != "P1")
+    actions = Counter(t.expected_action for t in high)
     assert set(actions) == {"ROLLBACK", "SCALE_OUT", "INVESTIGATE_UPSTREAM"}
     assert all(c / len(high) == pytest.approx(1 / 3, abs=0.05) for c in actions.values())
     sources = Counter(t.ticket["source"] for t in tickets)
@@ -132,7 +133,17 @@ def test_about_4_tickets_a_minute_with_the_spec_mix():
 # --- in the simulation ----------------------------------------------------------------------
 
 TICKET_FIELDS = {"event_time", "ticket_id", "source", "service_name", "priority", "subject", "description"}
-ANSWER_KEY_FIELDS = {"event_time", "ticket_id", "true_severity", "expected_action"}
+ANSWER_KEY_FIELDS = [
+    "event_time",
+    "trace_id",
+    "service_name",
+    "anomaly_type",
+    "expected_action",
+    "expected_trigger",
+    "started_at",
+    "deadline",
+    "ended_at",
+]
 
 
 def _sim_tickets(sim, seconds, start=0):
@@ -140,28 +151,46 @@ def _sim_tickets(sim, seconds, start=0):
     return [(now, t) for k in range(seconds) for now in [sim.start + start + k] for t in sim.tick(now).tickets]
 
 
-def test_every_ticket_has_its_answer_key_on_the_same_tick():
+def test_only_a_high_ticket_has_an_answer_key_and_on_the_same_tick():
+    # D-076: anomalies only. A LOW ticket publishes nothing, so its absence says it is LOW.
     sim = Simulation(1, start=1_800_000_000.0)
     tickets = _sim_tickets(sim, 1800)
     assert len(tickets) > 60
-    for now, (ticket, key) in tickets:
-        assert set(ticket) == TICKET_FIELDS and set(key) == ANSWER_KEY_FIELDS
-        assert ticket["event_time"] == key["event_time"] == round(now * 1000)  # the tick itself
-        assert ticket["ticket_id"] == key["ticket_id"]
+    assert {t.true_severity for _, t in tickets} == {"HIGH", "LOW"}
+    for now, t in tickets:
+        ticket, key = t.ticket, t.answer_key
+        assert set(ticket) == TICKET_FIELDS
+        assert ticket["event_time"] == round(now * 1000)  # the tick itself
         assert ticket["service_name"] == "checkout"
         assert ticket["subject"] and ticket["description"] and "{" not in ticket["description"]
-        assert (key["expected_action"] is None) == (key["true_severity"] == "LOW")
+        assert (t.expected_action is None) == (t.true_severity == "LOW")
+        if t.true_severity == "LOW":
+            assert key is None
+            continue
+        assert list(key) == ANSWER_KEY_FIELDS
+        assert key == {
+            "event_time": ticket["event_time"],
+            "trace_id": ticket["ticket_id"],
+            "service_name": "checkout",
+            "anomaly_type": "HIGH_TICKET",
+            "expected_action": t.expected_action,
+            "expected_trigger": None,
+            "started_at": ticket["event_time"],
+            "deadline": None,
+            "ended_at": None,
+        }
 
 
 def test_the_records_have_the_fields_of_their_avsc():
     avsc = Path(__file__).resolve().parents[2] / "schemas"
-    for name, fields in (("support_tickets", TICKET_FIELDS), ("ticket_answer_key", ANSWER_KEY_FIELDS)):
-        schema = json.loads((avsc / f"{name}.avsc").read_text())
-        assert {f["name"] for f in schema["fields"]} == fields, name
+    schema = json.loads((avsc / "support_tickets.avsc").read_text())
+    assert {f["name"] for f in schema["fields"]} == TICKET_FIELDS
+    schema = json.loads((avsc / "answer_key.avsc").read_text())
+    assert [f["name"] for f in schema["fields"]] == ANSWER_KEY_FIELDS
 
 
 def test_ids_count_up_per_source_from_the_designs_next_ones():
-    tickets = [t for _, (t, _) in _sim_tickets(Simulation(2, start=0.0), 900)]
+    tickets = [t for _, (t, *_) in _sim_tickets(Simulation(2, start=0.0), 900)]
     zendesk = [t["ticket_id"] for t in tickets if t["source"] == "ZENDESK"]
     servicenow = [t["ticket_id"] for t in tickets if t["source"] == "SERVICENOW"]
     assert zendesk[:3] == ["ZD-48215", "ZD-48216", "ZD-48217"]
@@ -171,11 +200,11 @@ def test_ids_count_up_per_source_from_the_designs_next_ones():
 def test_ids_never_repeat_through_a_restart_from_the_state_file(tmp_path):
     path = state_path(tmp_path)
     first = Simulation(1, start=0.0)
-    before = [t["ticket_id"] for _, (t, _) in _sim_tickets(first, 1200)]
+    before = [t["ticket_id"] for _, (t, *_) in _sim_tickets(first, 1200)]
     save_state(path, first.state_snapshot())
     # the restarted generator has the same seed, so it would draw the same sources again
     second = Simulation(1, start=5000.0, initial_state=load_state(path))
-    after = [t["ticket_id"] for _, (t, _) in _sim_tickets(second, 1200)]
+    after = [t["ticket_id"] for _, (t, *_) in _sim_tickets(second, 1200)]
     assert len(before) > 40 and len(after) > 40
     assert len(set(before + after)) == len(before) + len(after)
     assert f"ZD-{48215 + sum(i.startswith('ZD-') for i in before)}" in after  # carries on
@@ -194,7 +223,7 @@ def test_live_saves_the_counters_on_every_tick_with_a_ticket(tmp_path):
 def test_a_state_file_without_ticket_counters_starts_at_the_defaults():
     # A state file saved before D-068 has versions and the incident counter only.
     saved = {"services": {"payments": {"version": "2.9.4"}}, "incident_counter": 3}
-    tickets = [t for _, (t, _) in _sim_tickets(Simulation(2, start=0.0, initial_state=saved), 900)]
+    tickets = [t for _, (t, *_) in _sim_tickets(Simulation(2, start=0.0, initial_state=saved), 900)]
     assert min(t["ticket_id"] for t in tickets if t["source"] == "ZENDESK") == "ZD-48215"
     assert min(t["ticket_id"] for t in tickets if t["source"] == "SERVICENOW") == "INC0041872"
 

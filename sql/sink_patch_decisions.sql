@@ -1,4 +1,4 @@
--- Output table: patch_decisions (the security agent's decision on each critical finding, append-only)
+-- Output table: patch_decisions (the security agent's decision on each critical finding, upsert)
 --
 -- SINGLE SOURCE OF TRUTH for the patch_decisions schema. The platform team's Terraform
 -- (platform-team/modules/developer/statements.tf) creates this table together with the
@@ -17,14 +17,31 @@
 -- asked to invent a commit). commit_sha and the patch's start and finish are parsed out of
 -- the patch agent's reply, which the security agent copies into its Patch: line, and are
 -- null unless they parse. raw_response keeps the full answer. Nothing here says what the
--- finding really called for: that is in cve_answer_key, which no agent reads.
+-- finding really called for: that is in answer_key (D-076), which no agent reads.
 --
--- The same options as critical_cves, 5 s watermark included. Read-uncommitted matters here
--- too: a committed reader would see each decision up to a minute late (D-063), and the
--- wall would draw it that much later. Delete cleanup (not compaction) with 24h is what lets
--- `uv run reset` and `uv run reset-all` empty the topic with delete-records. One bucket
--- keeps the order. IF NOT EXISTS never changes an existing table: a changed DDL needs a
--- DROP TABLE first.
+-- An upsert table, keyed by its two leading columns, event_time and finding_id (D-076): one
+-- decision per finding, and the finding's own event_time never changes, so running lab 6.4 a
+-- second time overwrites its decisions instead of adding a second copy. Confluent Cloud
+-- wants the key columns first, so the key is the leading columns and no column moved, and
+-- lab 6.4 did not change. The key makes event_time and finding_id NOT NULL, as Flink does for
+-- every primary-key column (service_deployments' service_name too): critical_cves always has
+-- both, and a null one would fail the INSERT. `uv run reset` writes a tombstone for every key,
+-- and Flink reads a tombstone as a DELETE of its key, so whatever is computed from this table
+-- downstream (the progress statement's score) takes those decisions back out.
+-- 'value.fields-include' = 'all' keeps the key columns in the value too, so ops-wall and the
+-- Real-Time Context Engine find every column in the value as before; a tombstone has no
+-- value, so only a reader that acts on one decodes the key.
+--
+-- Otherwise the options of critical_cves, 5 s watermark included. Read-uncommitted matters
+-- here too: a committed reader would see each decision up to a minute late (D-063), and the
+-- wall would draw it that much later. Delete cleanup (not compaction) with 24h stays, as on
+-- service_deployments: the upsert comes from the changelog mode and the key, not from
+-- compaction, and `uv run reset-all` still empties the topic with delete-records, which Kafka
+-- rejects on a compact-only topic. One bucket keeps the order. Not checked live: whether
+-- Confluent Cloud accepts 'value.fields-include' and the key columns first, and what the
+-- Real-Time Context Engine serves from an upsert topic. IF NOT EXISTS never changes an
+-- existing table: a changed DDL needs a DROP TABLE first, and D-076 changed it
+-- (platform-team/README.md).
 
 CREATE TABLE IF NOT EXISTS `patch_decisions` (
   `event_time` TIMESTAMP(3) COMMENT 'When the scanner reported the finding, copied from critical_cves',
@@ -39,16 +56,18 @@ CREATE TABLE IF NOT EXISTS `patch_decisions` (
   `patch_started_at` TIMESTAMP(3) COMMENT 'When the patch agent started, from its reply; null unless parsed',
   `patch_finished_at` TIMESTAMP(3) COMMENT 'When the patch agent finished, from its reply; null unless parsed',
   `raw_response` STRING COMMENT 'The full security agent answer, kept for debugging when parsing returns null',
-  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND,
+  PRIMARY KEY (`event_time`, `finding_id`) NOT ENFORCED
 )
-DISTRIBUTED INTO 1 BUCKETS
+DISTRIBUTED BY (`event_time`, `finding_id`) INTO 1 BUCKETS
 WITH (
-  'changelog.mode' = 'append',
+  'changelog.mode' = 'upsert',
   'connector' = 'confluent',
   'kafka.cleanup-policy' = 'delete',
   'kafka.consumer.isolation-level' = 'read-uncommitted',
   'kafka.message-timestamp-type' = 'create-time',
   'kafka.retention.time' = '24 h',
   'scan.startup.mode' = 'earliest-offset',
+  'value.fields-include' = 'all',
   'value.format' = 'avro-registry'
 );
