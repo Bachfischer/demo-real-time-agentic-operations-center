@@ -34,7 +34,7 @@ from scripts.patchagent.reply import (
     format_reply,
 )
 
-LAB_62 = Path(__file__).resolve().parents[1] / "sql" / "6.2_patch_agent_tool.sql"
+LAB_62 = Path(__file__).resolve().parents[1] / "sql" / "code-security" / "6.2_patch_agent_tool.sql"
 LINE = "PATCH checkout CVE-2026-41234 urllib3 1.26.4 -> 1.26.18"
 PUBLIC_URL = "https://patch-demo.example.dev"
 STARTED = datetime(2026, 12, 8, 11, 42, 3, 120_000, tzinfo=timezone.utc)

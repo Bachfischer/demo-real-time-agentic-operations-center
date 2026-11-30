@@ -2,7 +2,9 @@
 
 The card carries everything `ops-sim`, `ops-wall`, `reset`, `setup-rtce` and the Flink
 workspace need. On the pre-provisioned track the Flink and RTCE credentials are the
-developer's own Global key; the Kafka and Schema Registry keys are their own too.
+developer's own Global key; the Kafka and Schema Registry keys are their own too. A card for
+a shared environment carries one more line, `AIOPS_SHARED_ENV=1`, and its `.md` says what
+that changes (D-079).
 """
 
 from __future__ import annotations
@@ -10,9 +12,23 @@ from __future__ import annotations
 from pathlib import Path
 
 from scripts.common import deployment_meta as meta
-from scripts.common.credentials import set_active_card
+from scripts.common.credentials import SHARED_ENV_FIELD, is_shared_env, set_active_card
 from scripts.common.paths import credentials_dir
 from scripts.common.ui import display_value
+
+# What a participant in a shared environment needs to know before their first statement. The
+# card's pool is the platform pool, whose statements the score depends on; the generator
+# is the presenter's, since a second one would double every source topic.
+SHARED_ENV_SECTION = (
+    "## Shared environment\n\n"
+    "Every team works in this one environment, on the same tables.\n\n"
+    "- Run your own statements on your team's pool, `RIVER-OOPS-DEMO-<team>-pool`: pick it in the "
+    "Console or in VS Code. `AIOPS_COMPUTE_POOL_ID` below is the platform pool, which runs the "
+    "platform's statements.\n"
+    "- The presenter runs the generator and the ops wall. Don't start `uv run ops-sim` yourself.\n"
+    "- To start over, run `uv run reset --use-case <web-gateway|payments|checkout|code-security>`. "
+    "It cleans only that use case, and your teammates' work on it too.\n\n"
+)
 
 
 def _rtce_endpoint(region: str, org_id: str, env_id: str, cluster_id: str) -> str:
@@ -29,13 +45,14 @@ def card_fields(prefix: str, email: str, out: dict, region: str) -> dict[str, st
 
     `out` carries flat keys plus a nested `attendee_credentials` for the Kafka/SR
     secrets, so the same shape serves whether it came from Terraform outputs or the
-    pre-provisioned deploy's REST lookups.
+    pre-provisioned deploy's REST lookups. A truthy `shared_env` adds AIOPS_SHARED_ENV=1
+    as the last field; without it the fields are exactly what they were before D-079.
     """
     ac = out.get("attendee_credentials", {})
     cluster_id = out.get("cluster_id", "") or ac.get("cluster_id", "")
     env_id = out.get("environment_id", "")
     env_url = ac.get("environment_url", "") or f"https://confluent.cloud/environments/{env_id}"
-    return {
+    fields = {
         "AIOPS_PREFIX": prefix,
         "AIOPS_OWNER_EMAIL": email,
         "AIOPS_ENVIRONMENT_ID": env_id,
@@ -58,6 +75,9 @@ def card_fields(prefix: str, email: str, out: dict, region: str) -> dict[str, st
         "AIOPS_RTCE_API_KEY": out.get("rtce_api_key", ""),
         "AIOPS_RTCE_API_SECRET": out.get("rtce_api_secret", ""),
     }
+    if out.get("shared_env"):
+        fields[SHARED_ENV_FIELD] = "1"
+    return fields
 
 
 def _write_env(creds_dir: Path, prefix: str, fields: dict[str, str]) -> Path:
@@ -71,15 +91,12 @@ def _write_env(creds_dir: Path, prefix: str, fields: dict[str, str]) -> Path:
 
 def _write_md(creds_dir: Path, prefix: str, fields: dict[str, str]) -> Path:
     path = creds_dir / f"{prefix}.md"
-    rows = [
-        f"| `{k}` | {display_value(k, v)} |"
-        for k, v in fields.items()
-        if k not in ("AIOPS_PREFIX",)
-    ]
+    rows = [f"| `{k}` | {display_value(k, v)} |" for k, v in fields.items() if k not in ("AIOPS_PREFIX",)]
     body = (
         f"# Credential card: {prefix}\n\n"
         f"Workshop sign-in: open {fields.get('AIOPS_ENVIRONMENT_URL', '')}\n\n"
-        "Secrets are masked here; the full values are in the matching `.env` file "
+        + (SHARED_ENV_SECTION if is_shared_env(fields) else "")
+        + "Secrets are masked here; the full values are in the matching `.env` file "
         "(keep it private — never commit it).\n\n"
         "| Field | Value |\n|---|---|\n" + "\n".join(rows) + "\n"
     )

@@ -1,0 +1,86 @@
+output "cluster_id" {
+  value = confluent_kafka_cluster.main.id
+}
+
+# The platform pool, RIVER-OOPS-DEMO-pool, which runs every statement here.
+output "compute_pool_id" {
+  value = confluent_flink_compute_pool.main.id
+}
+
+# Its name, for shared-env's workshop output, so the name has one copy.
+output "compute_pool_name" {
+  value = confluent_flink_compute_pool.main.display_name
+}
+
+locals {
+  # The labs' statements that exist: all sixteen with deploy_labs, none without (D-069), or
+  # with create_patch_agent_connection alone, lab 6.2's connection (D-079).
+  lab_statements = {
+    for key, list in {
+      insert_service_error_rate     = confluent_flink_statement.insert_service_error_rate
+      insert_service_health         = confluent_flink_statement.insert_service_health
+      create_release_agent          = confluent_flink_statement.create_release_agent
+      create_health_agent           = confluent_flink_statement.create_health_agent
+      insert_release_agent          = confluent_flink_statement.insert_release_agent
+      insert_health_agent           = confluent_flink_statement.insert_health_agent
+      insert_p1_tickets             = confluent_flink_statement.insert_p1_tickets
+      create_ticket_classifier      = confluent_flink_statement.create_ticket_classifier
+      insert_ticket_classifier      = confluent_flink_statement.insert_ticket_classifier
+      create_ticket_responder       = confluent_flink_statement.create_ticket_responder
+      insert_ticket_responder       = confluent_flink_statement.insert_ticket_responder
+      insert_critical_cves          = confluent_flink_statement.insert_critical_cves
+      create_patch_agent_connection = confluent_flink_statement.create_patch_agent_connection
+      create_patch_agent_tool       = confluent_flink_statement.create_patch_agent_tool
+      create_security_agent         = confluent_flink_statement.create_security_agent
+      insert_security_agent         = confluent_flink_statement.insert_security_agent
+    } : key => list[0] if length(list) > 0
+  }
+}
+
+# A test can't reach resources inside a module, so the roots' tests read the
+# statements' catalog, pool, principal and SQL from here. The name is the statement's fixed one
+# (D-077), as listed in the Console. The progress INSERT is listed always (D-076), the labs'
+# statements only when deploy_labs is on (D-069), and lab 6.2's connection also when
+# create_patch_agent_connection is (D-079).
+output "flink_statements" {
+  value = {
+    for key, s in merge({
+      service_metrics       = confluent_flink_statement.create_service_metrics_table
+      service_deployments   = confluent_flink_statement.create_service_deployments_table
+      answer_key            = confluent_flink_statement.create_answer_key_table
+      support_tickets       = confluent_flink_statement.create_support_tickets_table
+      cve_scans             = confluent_flink_statement.create_cve_scans_table
+      service_error_rate    = confluent_flink_statement.create_service_error_rate_table
+      service_health        = confluent_flink_statement.create_service_health_table
+      remediation_decisions = confluent_flink_statement.create_remediation_decisions_table
+      p1_tickets            = confluent_flink_statement.create_p1_tickets_table
+      ticket_triage         = confluent_flink_statement.create_ticket_triage_table
+      ticket_decisions      = confluent_flink_statement.create_ticket_decisions_table
+      critical_cves         = confluent_flink_statement.create_critical_cves_table
+      patch_decisions       = confluent_flink_statement.create_patch_decisions_table
+      progress              = confluent_flink_statement.create_progress_table
+      llm_textgen_model     = confluent_flink_statement.llm_textgen_model
+      insert_progress       = confluent_flink_statement.insert_progress
+    }, local.lab_statements) :
+    key => {
+      name         = s.statement_name
+      catalog      = s.properties["sql.current-catalog"]
+      database     = s.properties["sql.current-database"]
+      compute_pool = s.compute_pool[0].id
+      principal    = s.principal[0].id
+      statement    = s.statement
+    }
+  }
+}
+
+# The topics the Real-Time Context Engine serves (D-070), by topic, with the environment and
+# cluster each is in, for the root's tests.
+output "rtce_topics" {
+  value = {
+    for t in [confluent_rtce_topic.patch_decisions] :
+    t.topic_name => {
+      environment = t.environment[0].id
+      cluster     = t.kafka_cluster[0].id
+    }
+  }
+}

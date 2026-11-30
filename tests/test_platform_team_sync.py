@@ -1,4 +1,4 @@
-"""platform-team/ must work when copied out of the repo, so its developer module
+"""platform-team/ must work when copied out of the repo, so its workshop_stack module
 carries its own copies of the fourteen CREATE TABLE statements (five source tables, answer_key
 the one answer key since D-076, eight output tables, ticket_decisions the last to come,
 D-073, and progress, the running score, D-076), of the progress INSERT (D-076) and of the labs'
@@ -8,8 +8,10 @@ come from D-070).
 This test keeps those copies in step with the single source of truth in sql/ (the tables
 with whitespace normalized, the INSERTs and agents character for character, apart from lab
 6.2's endpoint, which is patch_agent_url), the labs' statements behind deploy_labs and the
-progress INSERT not, the statements chained in the order they are created in, and the
-Real-Time Context Engine on patch_decisions once its table exists (D-070)."""
+progress INSERT not, lab 6.2's connection also behind create_patch_agent_connection, which the
+shared root sets for the presenter's patch agent (D-079), the statements chained in the order
+they are created in, and the Real-Time Context Engine on patch_decisions once its table exists
+(D-070)."""
 
 import re
 import textwrap
@@ -20,7 +22,7 @@ import pytest
 from scripts.patchagent.app import PLACEHOLDER
 
 ROOT = Path(__file__).resolve().parents[1]
-STATEMENTS_TF = ROOT / "platform-team/modules/developer/statements.tf"
+STATEMENTS_TF = ROOT / "platform-team/modules/workshop_stack/statements.tf"
 
 # (table, the sql/ file its CREATE TABLE is the source of truth for)
 COPIED_TABLES = (
@@ -29,14 +31,14 @@ COPIED_TABLES = (
     ("answer_key", "sql/source_answer_key.sql"),  # D-076
     ("support_tickets", "sql/source_support_tickets.sql"),  # D-068
     ("cve_scans", "sql/source_cve_scans.sql"),  # D-070
-    ("service_error_rate", "sql/sink_service_error_rate.sql"),  # D-067
-    ("service_health", "sql/sink_service_health.sql"),
+    ("service_error_rate", "sql/web-gateway/sink_service_error_rate.sql"),  # D-067
+    ("service_health", "sql/payments/sink_service_health.sql"),
     ("remediation_decisions", "sql/sink_remediation_decisions.sql"),
-    ("p1_tickets", "sql/sink_p1_tickets.sql"),  # D-068: labs 5.1 and 5.2
-    ("ticket_triage", "sql/sink_ticket_triage.sql"),
-    ("ticket_decisions", "sql/sink_ticket_decisions.sql"),  # D-073: lab 5.3
-    ("critical_cves", "sql/sink_critical_cves.sql"),  # D-070: labs 6.1 and 6.4
-    ("patch_decisions", "sql/sink_patch_decisions.sql"),
+    ("p1_tickets", "sql/checkout/sink_p1_tickets.sql"),  # D-068: labs 5.1 and 5.2
+    ("ticket_triage", "sql/checkout/sink_ticket_triage.sql"),
+    ("ticket_decisions", "sql/checkout/sink_ticket_decisions.sql"),  # D-073: lab 5.3
+    ("critical_cves", "sql/code-security/sink_critical_cves.sql"),  # D-070: labs 6.1 and 6.4
+    ("patch_decisions", "sql/code-security/sink_patch_decisions.sql"),
     ("progress", "sql/sink_progress.sql"),  # D-076: the running score
 )
 
@@ -48,22 +50,22 @@ COPIED_PLATFORM_STATEMENTS = (("insert_progress", "sql/insert_progress.sql"),)
 # file holds two statements, the connection and then the tool, so it is listed twice, in the
 # file's order (D-070).
 COPIED_LAB_STATEMENTS = (
-    ("insert_service_error_rate", "sql/2.2_service_error_rate.sql"),
-    ("insert_service_health", "sql/2.5_service_health.sql"),
-    ("create_release_agent", "sql/4.2_release_agent.sql"),
-    ("create_health_agent", "sql/4.2_health_agent.sql"),  # D-072: one agent per use case
-    ("insert_release_agent", "sql/4.3_insert_release_agent.sql"),
-    ("insert_health_agent", "sql/4.3_insert_health_agent.sql"),
-    ("insert_p1_tickets", "sql/5.1_p1_tickets.sql"),
-    ("create_ticket_classifier", "sql/5.2_ticket_classifier.sql"),
-    ("insert_ticket_classifier", "sql/5.2_insert_ticket_classifier.sql"),
-    ("create_ticket_responder", "sql/5.3_ticket_responder.sql"),
-    ("insert_ticket_responder", "sql/5.3_insert_ticket_responder.sql"),
-    ("insert_critical_cves", "sql/6.1_critical_cves.sql"),  # D-070
-    ("create_patch_agent_connection", "sql/6.2_patch_agent_tool.sql"),
-    ("create_patch_agent_tool", "sql/6.2_patch_agent_tool.sql"),
-    ("create_security_agent", "sql/6.3_security_agent.sql"),
-    ("insert_security_agent", "sql/6.4_insert_security_agent.sql"),
+    ("insert_service_error_rate", "sql/web-gateway/2.2_service_error_rate.sql"),
+    ("insert_service_health", "sql/payments/2.5_service_health.sql"),
+    ("create_release_agent", "sql/web-gateway/4.2_release_agent.sql"),
+    ("create_health_agent", "sql/payments/4.2_health_agent.sql"),  # D-072: one agent per use case
+    ("insert_release_agent", "sql/web-gateway/4.3_insert_release_agent.sql"),
+    ("insert_health_agent", "sql/payments/4.3_insert_health_agent.sql"),
+    ("insert_p1_tickets", "sql/checkout/5.1_p1_tickets.sql"),
+    ("create_ticket_classifier", "sql/checkout/5.2_ticket_classifier.sql"),
+    ("insert_ticket_classifier", "sql/checkout/5.2_insert_ticket_classifier.sql"),
+    ("create_ticket_responder", "sql/checkout/5.3_ticket_responder.sql"),
+    ("insert_ticket_responder", "sql/checkout/5.3_insert_ticket_responder.sql"),
+    ("insert_critical_cves", "sql/code-security/6.1_critical_cves.sql"),  # D-070
+    ("create_patch_agent_connection", "sql/code-security/6.2_patch_agent_tool.sql"),
+    ("create_patch_agent_tool", "sql/code-security/6.2_patch_agent_tool.sql"),
+    ("create_security_agent", "sql/code-security/6.3_security_agent.sql"),
+    ("insert_security_agent", "sql/code-security/6.4_insert_security_agent.sql"),
 )
 
 # The one place a copy differs from its file (D-070): lab 6.2's endpoint placeholder, which
@@ -199,7 +201,7 @@ def test_every_statement_of_a_copied_lab_file_is_copied():
     for sql_path in dict.fromkeys(p for _, p in COPIED_STATEMENTS):
         copies = [r for r, p in COPIED_STATEMENTS if p == sql_path]
         assert len(_lab_statements_from_sql(ROOT / sql_path)) == len(copies), sql_path
-    statements = _lab_statements_from_sql(ROOT / "sql/6.2_patch_agent_tool.sql")
+    statements = _lab_statements_from_sql(ROOT / "sql/code-security/6.2_patch_agent_tool.sql")
     assert [s.split("\n", 1)[0] for s in statements] == [
         "CREATE CONNECTION `patch_agent_connection`",
         "CREATE TOOL `patch_agent_tool`",
@@ -209,7 +211,7 @@ def test_every_statement_of_a_copied_lab_file_is_copied():
 def test_the_patch_agent_url_is_lab_6_2s_endpoint():
     """D-070, spec decision 30: the connection's endpoint is the root variable patch_agent_url
     in place of 6.2's placeholder, which appears once in the file and nowhere in Terraform."""
-    sql = (ROOT / "sql/6.2_patch_agent_tool.sql").read_text()
+    sql = (ROOT / "sql/code-security/6.2_patch_agent_tool.sql").read_text()
     assert sql.count(PLACEHOLDER) == 1
     assert f"'endpoint' = '{PLACEHOLDER}'" in sql
     assert f"'endpoint' = '{PATCH_AGENT_URL}'" in _lab_heredoc("create_patch_agent_connection")
@@ -225,15 +227,35 @@ def test_no_copied_lab_file_holds_a_terraform_template_sequence(sql_path):
     assert "${" not in text and "%{" not in text
 
 
-@pytest.mark.parametrize("resource", [r for r, _ in COPIED_LAB_STATEMENTS])
+# Lab 6.2's connection is the one lab statement a root can ask for on its own (D-079): the shared
+# root creates it, to the presenter's patch agent, with the labs off. The team writes the tool.
+CONNECTION = "create_patch_agent_connection"
+_COUNT = re.compile(r"^  count += (.*)$", re.MULTILINE)
+
+
+@pytest.mark.parametrize("resource", [r for r, _ in COPIED_LAB_STATEMENTS if r != CONNECTION])
 def test_each_lab_statement_runs_only_with_deploy_labs(resource):
     """D-069: attendees write these statements themselves, so a workshop apply creates none."""
-    assert "\n  count = var.deploy_labs ? 1 : 0\n" in _resource_bodies()[resource]
+    assert _COUNT.findall(_resource_bodies()[resource]) == ["var.deploy_labs ? 1 : 0"]
+
+
+def test_lab_6_2s_connection_runs_with_deploy_labs_or_on_its_own():
+    """D-079: in a shared environment the platform team's Terraform creates the connection to the
+    presenter's patch agent, with no other lab statement; the code-security team runs 6.2's
+    CREATE TOOL. The precondition on patch_agent_url covers both ways in."""
+    body = _resource_bodies()[CONNECTION]
+    assert _COUNT.findall(body) == ["var.deploy_labs || var.create_patch_agent_connection ? 1 : 0"]
+    assert 'condition     = var.patch_agent_url != ""' in body
 
 
 def test_only_the_lab_statements_are_behind_deploy_labs():
     behind = {name for name, body in _resource_bodies().items() if "var.deploy_labs" in body}
     assert behind == {r for r, _ in COPIED_LAB_STATEMENTS}
+
+
+def test_only_the_connection_can_be_created_without_deploy_labs():
+    asked_for = {name for name, body in _resource_bodies().items() if "var.create_patch_agent_connection" in body}
+    assert asked_for == {CONNECTION}
 
 
 def test_the_progress_insert_runs_in_every_environment():
@@ -250,7 +272,11 @@ def test_the_statements_run_one_after_another_sources_then_outputs_then_the_mode
     then the output tables in the order the labs fill them (D-073's ticket_decisions after
     ticket_triage, and D-070's two after it), D-076's progress, the model, and the progress
     INSERT, which reads answer_key and the three decision tables. D-069: then the labs'
-    statements, in lab order, section 6's five after 5.3's INSERT (D-070)."""
+    statements, in lab order, section 6's five after 5.3's INSERT (D-070).
+
+    D-079: the chain holds when lab 6.2's connection is created on its own, too. Terraform
+    orders on the resource blocks, and a block with count 0 is still a node in its graph, so the
+    connection waits for insert_progress through the twelve empty lab statements before it."""
     bodies = _resource_bodies()
     after = {}
     for name, body in bodies.items():

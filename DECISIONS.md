@@ -4127,6 +4127,12 @@ upsert table keyed by `(event_time, finding_id)`: a second run of 6.4 overwrites
 and `uv run reset` deletes them with a tombstone per key instead of emptying the topic.
 `evaluate` still has no CVE half, but the progress statement scores the findings.
 
+**Amended by D-079.** "On each laptop, the presenter's as the fallback" now holds for
+per-developer environments only. In a shared environment the presenter's patch agent, behind a
+tunnel started before the apply, is the only one, and the shared root's Terraform creates lab
+6.2's connection to it (`patch_agent_url`, `create_patch_agent_connection`): the code-security
+team runs only 6.2's `CREATE TOOL`, and no reset drops that connection there.
+
 ### D-071 · DECISION · `uv run reset` empties the output topics for another try; every INSERT reads from the earliest offset
 **What.** Participants should be able to reset again and again while they improve their
 algorithms: the output topics emptied, the topics ops-sim writes left alone, and every
@@ -5147,6 +5153,15 @@ decision per window and service on the wall), D-069 (Terraform runs one INSERT i
 environment), D-072 (no `two_agents`, no "One agent per window", no two-agent check) and D-073
 (a ticket's answer is its row; fourteen tables and fourteen topics on the wall).
 
+**Amended by D-079.** The per-service reset left out of scope exists: `uv run reset --use-case
+<web-gateway|payments|checkout|code-security>` does what the plain reset does for one use case.
+For web-gateway and payments it tombstones only their own keys in `remediation_decisions`:
+`tombstone_topics(..., service_name=)` decodes each key and keeps those whose `service_name` is
+the use case. The score's semantics don't change: that service's `correct`, `wrong_action` and
+`false_alarms` drop to 0 and climb back as its statements replay. In a shared environment one
+progress INSERT scores every team, a plain `reset` refuses, and `reset-all` refuses without
+`--presenter`.
+
 ### D-077 · DECISION · Every Terraform statement has a fixed name: its resource name with hyphens
 **What.** The platform team's Terraform left `statement_name` unset, so the provider gave each
 statement a generated `tf-…` name. The Console, `confluent flink statement list` and `uv run
@@ -5185,6 +5200,12 @@ header); `platform-team/README.md` (the statements' names, "If the apply stops",
 one-time `-replace`); `tests/test_platform_team_sync.py`
 (`test_each_statement_is_named_after_its_resource`); the fake statement names in
 `tests/test_reset.py` and `tests/test_reset_all.py`.
+
+**Amended by D-079.** "Every developer has their own" environment is no longer the only case:
+a shared environment (`platform-team/shared-env/`) calls `modules/workshop_stack` once, so it
+holds one set of the 16 platform names, plus `create-patch-agent-connection` with
+`patch_agent_url` and no other lab statement, and the names still can't collide. The statements live in `platform-team/modules/workshop_stack/statements.tf`, and every
+address gains `.module.workshop_stack`. `uv run reset --use-case` matches SQL too, never names.
 
 ### D-078 · DECISION · The ops wall's rows show their record as JSON beside their table; a chart's hot mark dims the rest
 **What.** How the ops wall's tooltips work on the list rows and the metric charts, from the design
@@ -5244,3 +5265,292 @@ snapshot frozen) and passed 41 of 41 checks in headless Chrome at 1440 × 1200:
 - going from the plot onto a row hands over to the row's tooltip;
 - at 900 px the lists' tooltips go left and the score table's under or over the row, all in the window;
 - no page errors.
+
+### D-079 · DECISION · A shared workshop environment: three teams in one cluster, a scoped reset and presenter guards
+**What.** `platform-team/` gives every person their own environment: one stack per email, each
+with its own cluster, pool, fourteen tables, model and progress INSERT, and a deploy that finds
+"your" environment by a name built from your email. The hackathon on 2026-12-08 has three teams
+in **one** environment, which the platform team provisions once, with the tables, the model and
+the scoring statement in place, and every participant EnvironmentAdmin on it. The per-developer
+path stays, for later workshops and for the presenter's demo environment. Sharing one cluster
+broke three assumptions in the Python tooling:
+- `uv run reset` deletes every lab statement it recognises in the environment, so it would
+  wipe every team's work;
+- any card holder could start a second live ops-sim, which doubles everyone's source data, or
+  run `reset-all`, which stops every running statement, `insert-progress` included;
+- the deploy picked an environment by the email-named pattern or a prompt, so the presenter,
+  an OrganizationAdmin who sees every environment, landed silently in their own
+  `<name>-xxxx_env`.
+
+A follow-up the same day (issue 07): each code-security team was to create lab 6.2's connection
+to the presenter's patch agent itself, with the URL the presenter handed out.
+
+Spec: `.scratch/shared-workshop-env/spec.md` (decisions 20–24 for the follow-up).
+**Options.** Decided with the user in a grilling session on 2026-11-30 (five rounds). The
+branches that mattered:
+- One cluster for every team, a cluster per team, or one cluster with each team's tables under
+  a prefix. → One cluster, one set of fourteen tables, one `insert-progress`. **Per-team
+  clusters** were rejected: reset lists statements across the whole environment, so it would
+  need a filter anyway; each cluster's ops-sim reacts to its own cluster's decisions (D-065), so
+  it would take one sim per cluster; and the ops wall and the deploy would have to handle
+  several clusters. **Namespacing the tables by prefix** was rejected because it means
+  rewriting every lab and the sim's topic names.
+- How the teams share one set of tables. → One use case per team, payments (the ARIMA use case)
+  as the joker for a team that finishes early. The use cases already have their own output
+  tables and their own row in `progress`, keyed by service; the only table two of them share is
+  `remediation_decisions`, between web-gateway and payments, under different keys. So a reset
+  that can clean up one use case is enough.
+- A mode of the per-developer root, or a second root. → A second root with its own state and
+  tfvars, and what the two have in common in a module both call.
+- How the deploy knows the environment is shared: a `--shared` flag, a marker resource, or the
+  team pools. → The team pools, which it already fetches.
+
+Out of scope: per-team scoring statements and an ops wall that reads several clusters; a
+score-only reset; restricting participants to their team's pool (FlinkDeveloper per pool); the
+deploy asking "which team?"; and the participants' walkthrough, which isn't in this repo.
+**Choice.**
+- **`platform-team/modules/workshop_stack`**, given an environment's ID and name, owns
+  everything the two roots have in common: the cluster `RIVER-OOPS-DEMO-CLUSTER`, the Schema
+  Registry and Flink region lookups, the platform pool `RIVER-OOPS-DEMO-pool`, the 60 s pause,
+  the 16 platform statements and the RTCE topic, and the labs' 16 behind `deploy_labs`,
+  unchanged. `statements.tf` moved there, so there is still one copy of every statement, and
+  `tests/test_platform_team_sync.py` reads it there. `modules/developer` keeps the environment
+  and its binding, and calls the module. This differs slightly from the session's wording ("a
+  module that takes the cluster and pool as inputs"): both roots need the same cluster and pool
+  under the same fixed names, so the module owns them. No `moved` blocks: the user recreates
+  environments freely. The module also outputs `compute_pool_name`, and every
+  `flink_statements` entry names its `compute_pool` and holds its `statement`, for the shared
+  root's output and tests. Its `create_patch_agent_connection` input (bool, no default) turns
+  on lab 6.2's connection alone: its count is `var.deploy_labs ||
+  var.create_patch_agent_connection ? 1 : 0`, and every other lab statement keeps
+  `var.deploy_labs`. The per-developer stack passes `false`.
+- **`platform-team/shared-env/`**, a second root:
+  - Inputs: `confluent_cloud_api_key` and `_secret`, an OrganizationAdmin Global key, as
+    today; `environment_name`, required and used as-is; `participant_emails`, a flat list,
+    instructors included, each already a user, with today's duplicate check and no sanitizer,
+    since nothing is named after an email; `teams`, with no default (at least one, distinct
+    case-insensitively, each fit for a pool name); `region`, `flink_max_cfu` and
+    `csp_hosted_model`, with today's defaults; and `patch_agent_url`, optional (`""`), with the
+    per-developer validation (a scheme, no trailing slash). No `deploy_labs`, and no team
+    membership or use-case assignment.
+  - Resources: one environment (Stream Governance ESSENTIALS); `workshop_stack` with
+    `deploy_labs = false` and `create_patch_agent_connection = var.patch_agent_url != ""`, so
+    with a URL also lab 6.2's connection, on the platform pool; one
+    `RIVER-OOPS-DEMO-<team>-pool` per team, each with
+    `max_cfu = flink_max_cfu`; and one EnvironmentAdmin binding per participant on `User:<id>`,
+    never through an SSO group mapping. Every participant can see and change every team's work.
+  - Outputs: `workshop`, one block with the environment's name, ID and Console URL, the cluster
+    ID, the patch agent's endpoint (or `none`), every pool's name and ID (the platform pool
+    first) and the participants bound, with no per-person rows; and `validation`, the
+    `service_metrics` schema link.
+- **The deploy.**
+  - `uv run deploy --track pre-provisioned --environment <name-or-id>` takes an exact ID, else
+    an exact name, and beats the single-environment shortcut, the pattern and the prompt. It
+    never prompts: no match, or a name several environments share, stops and lists the
+    environments to choose from.
+  - With `--environment`, a card for another environment stops the deploy: "run `uv run
+    destroy` first". This check runs whenever the card file exists, not only when its keys are
+    reusable (a deviation): re-minting into the new environment would also switch silently.
+  - A pool named `RIVER-OOPS-DEMO-<x>-pool` beside the platform pool (`TEAM_POOL_NAME`) puts
+    `AIOPS_SHARED_ENV=1` in the card as its last line, and a "Shared environment" section in
+    its `.md`: use your team's pool, the presenter runs the generator, start over with
+    `--use-case`. The card keeps the platform pool as `AIOPS_COMPUTE_POOL_ID`. A per-developer
+    card is byte for byte what it was.
+  - In a shared environment the deploy skips "Start the generator now?" and says the presenter
+    runs the generator.
+- **`uv run reset --use-case web-gateway|payments|checkout|code-security`** cleans one use
+  case. `USE_CASES` in `scripts/reset.py` gives each one its output tables, its lab objects and
+  the decision table it shares; the rest is worked out from those, with no branch for any one
+  use case.
+
+  | use case | statements deleted (any phase) | objects dropped | topics |
+  |---|---|---|---|
+  | web-gateway | INSERT INTO service_error_rate; the INSERT INTO remediation_decisions naming `release_agent`; CREATE AGENT release_agent | release_agent | empty service_error_rate; tombstone web-gateway's keys in remediation_decisions |
+  | payments | INSERT INTO service_health; the INSERT INTO remediation_decisions naming `health_agent`; CREATE AGENT health_agent | health_agent | empty service_health; tombstone payments' keys in remediation_decisions |
+  | checkout | INSERTs into p1_tickets, ticket_triage, ticket_decisions; both CREATE AGENTs | ticket_classifier, ticket_responder | empty p1_tickets, ticket_triage; tombstone all of ticket_decisions |
+  | code-security | INSERTs into critical_cves, patch_decisions; CREATE CONNECTION/TOOL/AGENT | security_agent, patch_agent_tool, patch_agent_connection | empty critical_cves; tombstone all of patch_decisions |
+  | code-security, shared environment | INSERTs into critical_cves, patch_decisions; CREATE TOOL/AGENT (Terraform's CREATE CONNECTION stays) | security_agent, patch_agent_tool | empty critical_cves; tombstone all of patch_decisions |
+
+  The sources, `answer_key`, `progress` and `insert-progress` stay, as for the plain reset. The
+  score keeps D-076's semantics: that service's `correct`, `wrong_action` and `false_alarms`
+  drop to 0, `anomalies` keeps counting, and the score climbs back as the re-run statements
+  replay from the earliest offset. `--use-case` works in every environment; without it, reset
+  is what it was. An INSERT into `remediation_decisions` that names neither agent belongs to no
+  use case: only the plain reset deletes it.
+- **The guards.** When the card has `AIOPS_SHARED_ENV=1` (`is_shared_env` in
+  `scripts/common/credentials.py`), live `ops-sim` and `reset-all` refuse without
+  `--presenter`, and `reset` refuses without `--use-case`, with no `--presenter` way past it.
+  Each guard sits right after its command loads the card and before anything connects, and
+  exits 1 with an `Error:` line saying why and a line saying what to run instead. Nothing else
+  is guarded: `setup-rtce`, `destroy`, `evaluate`, `ops-wall` and `patch-agent` touch nothing
+  shared, and `ops-sim --dry-run` needs no card. `reset-all`'s local ops-sim check stays as it
+  was: `--force` gets past it, `--presenter` doesn't.
+- **The workshop.** The presenter runs the only live ops-sim, the screen-shared ops wall and the
+  patch-agent tunnel. One patch agent serves the whole code-security team, because it keeps no
+  per-user state.
+- **The presenter's patch agent** (issue 07, the user's decisions 20–24). The presenter or the
+  platform team starts `uv run patch-agent --public-url <tunnel URL>` and its tunnel before the
+  apply, the same way as for the demo environment, with no tunnel product required, and puts
+  the URL in `patch_agent_url`. The apply then creates only the connection, a character-exact
+  copy of 6.2's first statement with the URL filled in; the team runs 6.2's `CREATE TOOL`, then
+  6.3 and 6.4. Without the URL there is no connection, and a later apply with it adds one.
+  In a shared environment no reset drops the connection: `reset --use-case code-security`
+  leaves it and Terraform's `create-patch-agent-connection` statement alone and still deletes
+  the tool's statement, and `reset-all --presenter` keeps it and says so (its COMPLETED
+  statement survives anyway). Per-developer resets are unchanged. The rule is
+  `SHARED_ENV_KEEPS` and `resettable` in `scripts/common/lab_objects.py`; `scope()` in
+  `scripts/reset.py` is the one place it changes a use case, with code-security's
+  `shared_next_steps`. The connection stays on the single `depends_on` chain: with the labs
+  off, its `depends_on` points at a count-0 resource, which is still a node in Terraform's
+  graph, so it waits for `insert_progress` through the twelve empty lab statements. A new
+  tunnel URL means dropping the agent, the tool and the connection, applying with `-replace` on
+  the connection's statement, and creating the tool and the agent again
+  (`shared-env/README.md`, "If the tunnel URL changes"). Participants do sections 2–6; sections 7–9 (RTCE, Lightning) are out for
+  them, but the RTCE topic on `patch_decisions` is still created. Instructors rehearse in the
+  per-developer root's `demo` workspace. The shared environment gets one fresh apply for the
+  workshop and isn't touched before then.
+- **Docs.** `platform-team/shared-env/README.md`, for the platform team, the participants and
+  the presenter. No `GLOSSARY.md`.
+**Why.**
+- **One cluster**, because reset, ops-sim, the ops wall and the deploy all assume one cluster
+  per environment, and the use cases already split the tables and the score by service. The
+  missing piece was a reset for one use case, and D-076's keyed tombstones already allowed it.
+- **A second root**, so the per-developer root keeps its place, its state and its behaviour,
+  and the module keeps one copy of every statement for both.
+- **Detection by the team pools**, because the pools are what makes an environment shared, the
+  deploy already lists them, and a flag or a marker could disagree with them.
+- **Guards, not permissions**: every participant needs EnvironmentAdmin for their own
+  statements. The harm is a command run in the wrong environment: a second sim doubles every
+  team's sources, and a plain reset or `reset-all` wipes every team's work.
+- **The platform pool stays in the card**, because only the readiness check and reset's DROPs
+  use it, and keeping it there needs no "which team?" question.
+- **Terraform creates the presenter's connection**, because the URL is known before the apply
+  and one connection serves the whole team: participants need no URL, the demo environment
+  already works this way, and keeping it out of every reset means a team can't take it away
+  from itself, since only the platform team's apply creates it again.
+**Not checked live.** Everything was tested offline: `uv run pytest`, and `terraform test` with
+every provider mocked. Nothing ran against Confluent Cloud: no plan, no apply. After the apply,
+check:
+- that the org's Flink quotas allow `len(teams) + 1` pools of `flink_max_cfu` (default 10) in
+  one environment and region: 4 pools for 3 teams;
+- that a participant's key, EnvironmentAdmin on the environment, lists the team pools from
+  `/fcpm/v2/compute-pools`, so their card says shared, and that a participant who sees only that
+  environment lands in it;
+- that Flink registers `remediation_decisions`' key with `service_name` as a field, so a scoped
+  reset tombstones only its own service's keys, and that this brings only that service's row of
+  `progress` down and back up;
+- a per-developer stack applied before this change, the `demo` workspace included: with no
+  `moved` blocks, its next plan destroys its 20 workshop resources (36 with `deploy_labs`) and
+  creates them again under `.module.workshop_stack`, and a new statement can fail with 409 on
+  its fixed name (D-077). Both READMEs say to destroy and apply again instead;
+- that the connection's statement completes against the presenter's live tunnel, and that
+  Confluent orders it after `insert_progress` in a real apply. The order was checked only in
+  a mocked `terraform test` apply with `TF_LOG=trace`: the apply graph links the connection to
+  `insert_progress` through the empty lab nodes, and the walk starts it only after them.
+**Impact.** Seven issues under `.scratch/shared-workshop-env/issues/`. `uv run pytest`: 1105
+passed before; 03 added 41 (1146), 04 added 46 (1192), 05 added 31 (1223), 1223 after 06, and
+07 added a net 18 (1241). `terraform test`: the per-developer root passes 27 runs after 01 (26
+before), with 51 assertions after 01 and 53 after 02 (49 before) and 5 `expect_failures`
+through 06; 07 brings it to 31 runs, 59 assertions and 6 `expect_failures`. `shared-env/`
+passes 13 after 02 (15 assertions, 7 `expect_failures`) and 16 after 07 (21 assertions, 9
+`expect_failures`); `fmt`, `init -backend=false` and `validate` offline in both roots.
+
+Issue 01 (`workshop_stack`): `platform-team/modules/workshop_stack/main.tf`, `outputs.tf`,
+`variables.tf` and `versions.tf` (new), and `statements.tf`, moved from `modules/developer/`
+with `confluent_environment.main.*` replaced by `var.environment_id` and
+`var.environment_name`; `platform-team/modules/developer/main.tf`, `outputs.tf`, `variables.tf`
+and `versions.tf`; the root `main.tf` header; `platform-team/tests/workshop_stack.tftest.hcl`
+(new: the runs on moved resources) and `developer_module.tftest.hcl`; the header lines of
+`sql/source_answer_key.sql`, `source_cve_scans.sql`, `source_service_metrics.sql`,
+`source_support_tickets.sql`, `sink_critical_cves.sql`, `sink_p1_tickets.sql`,
+`sink_patch_decisions.sql`, `sink_progress.sql`, `sink_remediation_decisions.sql`,
+`sink_service_error_rate.sql`, `sink_service_health.sql`, `sink_ticket_decisions.sql` and
+`sink_ticket_triage.sql`; `platform-team/README.md` (three `-replace` addresses and the Files
+table). Tests: `tests/test_platform_team_sync.py` (the new path).
+
+Issue 02 (`shared-env/`): `platform-team/shared-env/versions.tf`, `providers.tf`,
+`variables.tf`, `main.tf`, `outputs.tf`, `terraform.tfvars.example` and
+`tests/shared_env.tftest.hcl` (all new); `modules/workshop_stack/outputs.tf`
+(`compute_pool_name`, `compute_pool` in `flink_statements`) and its `main.tf` header;
+`modules/developer/outputs.tf` (a comment); `platform-team/tests/workshop_stack.tftest.hcl`
+(+2 assertions).
+
+Issue 03 (the deploy): `deploy.py` (`--environment`); `scripts/preprovisioned/lookup.py`
+(`TEAM_POOL_NAME`, `Resources.shared`, `choose_environment(..., wanted)`,
+`UnknownEnvironmentError`), `provision.py` (`_refuse_another_environment`, `wanted` through
+`_mint` and `_build`, the shared output and no generator prompt); `scripts/common/card.py`
+(`SHARED_ENV_SECTION`, the last field) and `credentials.py` (`SHARED_ENV_FIELD`,
+`is_shared_env`). Tests: `tests/test_preprovisioned_lookup.py`, `test_card_and_meta.py` and
+`test_preprovisioned_deploy.py` (new).
+
+Issue 04 (`reset --use-case`): `scripts/reset.py` (`UseCase`, `USE_CASES`, `--use-case`, the
+scoped messages and next steps); `scripts/common/topics.py` (`tombstone_topics(...,
+service_name=)`, `key_deserializer`), `lab_objects.py` (`drop_lab_objects(..., only=)`),
+`topic_reader.py` (`decode_key`, moved here, and `schema_registry`); `scripts/opswall/consumer.py`
+(imports `decode_key`; `ruff format`). Tests: `tests/test_reset.py` (+46) and
+`tests/conftest.py` (a Schema Registry seam).
+
+Issue 05 (`--presenter`): `opsgen/cli.py` and `scripts/reset_all.py` (`--presenter`, the guard,
+`SHARED_ENV_REFUSAL`; reset-all imports `USE_CASES` from `scripts.reset` for its message),
+`scripts/reset.py` (the guard). Tests: `tests/test_presenter_guards.py` (new) and
+`opsgen/tests/test_output.py` (the pinned flag set).
+
+Issue 06 (this entry and the docs): `DECISIONS.md` (this entry, and "Amended by D-079" in D-076
+and D-077); `platform-team/shared-env/README.md` (new); `platform-team/README.md` (a pointer
+to `shared-env/`, what `modules/developer` and `modules/workshop_stack` each hold, the
+recreated stacks under "Updating stacks you built earlier", rehearsing here, and
+`--environment` for the demo). The labs' "start over" notes now name their use case:
+`sql/2.2_service_error_rate.sql`, `2.5_service_health.sql`, `4.3_insert_release_agent.sql`,
+`5.1_p1_tickets.sql`, `6.1_critical_cves.sql`, `6.3_security_agent.sql` and
+`6.4_insert_security_agent.sql` say `uv run reset --use-case <service>`, which works in every
+environment, and what that reset drops. They are leading comments, which the sync test strips,
+so `statements.tf` is unchanged.
+
+Issue 07 (the presenter's patch agent): `platform-team/modules/workshop_stack/variables.tf`
+(`create_patch_agent_connection`), `statements.tf` (the connection's count, its comments and
+precondition message, the header's counts and the chain note), `outputs.tf` (`statement` in
+every `flink_statements` entry); `modules/developer/main.tf` (passes `false`) and `outputs.tf`
+(a comment); `platform-team/shared-env/variables.tf` (`patch_agent_url`), `main.tf` (the header
+and the module call), `outputs.tf` (the patch agent's line), `terraform.tfvars.example` and
+`README.md` (the tunnel first, the plan count, the COMPLETED connection, the code-security team,
+the runbook, "If the tunnel URL changes", troubleshooting); `platform-team/README.md` (the
+module's Files row); `scripts/common/lab_objects.py` (`SHARED_ENV_KEEPS`, `resettable`,
+`drop_lab_objects(..., shared=)` and its heading), `scripts/reset.py` (`scope`,
+`shared_next_steps`, `shared` through the helpers), `scripts/reset_all.py` (keeps the
+connection in a shared environment); the leading comments of `sql/6.1_critical_cves.sql`,
+`6.2_patch_agent_tool.sql`, `6.3_security_agent.sql` and `6.4_insert_security_agent.sql`; this
+entry, and "Amended by D-079" in D-070. Tests: `tests/test_platform_team_sync.py` (the count),
+`tests/test_reset.py`, `tests/test_presenter_guards.py`,
+`platform-team/tests/workshop_stack.tftest.hcl`, `environments.tftest.hcl` and
+`shared-env/tests/shared_env.tftest.hcl`.
+
+Amends D-070 (in a shared environment the presenter's patch agent is the only one, and
+Terraform creates its connection), D-076 (its out-of-scope per-service reset is now `reset
+--use-case`) and D-077 (one set of the fixed names per environment, the shared one included;
+`statements.tf` moved).
+
+### D-080 · DECISION · sql/ holds only the end-to-end statements, one folder per service
+**What.** `sql/` held the walkthrough's stepping stones beside the statements the end-to-end
+flow runs: the 2.1 joins, the 2.2 error-rate query without its INSERT, the 2.3 windowing and
+the 2.4 detection queries, and the developer checks in `sql/checks/` (D-026). Nothing deploys
+or runs them: the hackathon has no participant guide and no live check pass, so they only
+had to be kept in step with the INSERTs.
+**Choice.** Delete them (the four 2.1 files, `2.2_error_rate.sql`, the two 2.3 files, the two
+2.4 files and `sql/checks/`), and put each remaining statement in its service's folder:
+`sql/web-gateway/` (service_error_rate, lab 2.2, the release agent and its INSERT),
+`sql/payments/` (service_health, lab 2.5, the health agent and its INSERT), `sql/checkout/`
+(its three output tables and labs 5.1 to 5.3) and `sql/code-security/` (its two output tables
+and labs 6.1 to 6.4). At the top stay the five source tables, since ops-sim writes them all,
+`support_tickets` and `cve_scans` included, and what more than one service uses:
+`sink_remediation_decisions.sql`, `sink_progress.sql` and `insert_progress.sql`. File names are unchanged and stay unique across the folders, so the
+tests find a file by its name (`SQL.rglob(name)`).
+**Why.** The repo holds what the platform team and the presenter deploy, and a folder per
+service matches the use cases `uv run reset --use-case` already scopes by (D-079).
+**Impact.** `tests/test_sql_pipeline.py` keeps its checks on the two INSERTs and loses the ones
+that only kept the step files in step (the shared CTEs, each INSERT equal to its query, the
+2.1 joins, the windowing step). The checks' one test in `tests/test_agent_sql.py` keeps its
+lab 6.4 half. `opsgen/tests/test_engine.py` reads the detector config from lab 2.5 and
+`tests/test_opswall_state.py` the threshold from lab 2.2. `scripts/patchagent/app.py` reads lab
+6.2 from `sql/code-security/`. Paths in `statements.tf`'s comments, the schemas' docs,
+`scripts/evaluate.py`'s hints and the SQL headers follow the move. Supersedes D-026; older
+entries keep the old paths.

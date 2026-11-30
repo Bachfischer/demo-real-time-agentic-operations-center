@@ -130,9 +130,9 @@ REMEDIATION_DECISIONS = "remediation_decisions"
 ANSWER_KEY = "answer_key"  # D-076: the ground truth for both halves
 SUPPORT_TICKETS = "support_tickets"
 OPS_SIM = "Run ops-sim"
-FILL_P1_TICKETS = "Run the INSERT in sql/5.1_p1_tickets.sql"
-FILL_TICKET_TRIAGE = "Run the INSERT in sql/5.2_insert_ticket_classifier.sql"
-FILL_TICKET_DECISIONS = "Run the INSERT in sql/5.3_insert_ticket_responder.sql"
+FILL_P1_TICKETS = "Run the INSERT in sql/checkout/5.1_p1_tickets.sql"
+FILL_TICKET_TRIAGE = "Run the INSERT in sql/checkout/5.2_insert_ticket_classifier.sql"
+FILL_TICKET_DECISIONS = "Run the INSERT in sql/checkout/5.3_insert_ticket_responder.sql"
 FP_TARGET_PER_HOUR = 1.0
 FRESH_START_TARGET = 1
 
@@ -268,7 +268,7 @@ def _load_rows(args, root: Path) -> list[dict]:
         return []
     records = _read_table(args.topic, args.creds, root)
     if records is None:
-        _missing(args.topic, "sql/2.5_service_health.sql")
+        _missing(args.topic, "sql/payments/2.5_service_health.sql")
         return []
     if args.dump:
         _dump(records, args.dump)
@@ -284,7 +284,7 @@ def _load_error_rate_rows(args, root: Path) -> list[dict]:
         return []
     records = _read_table(args.error_rate_topic, args.creds, root)
     if records is None:
-        _missing(args.error_rate_topic, "sql/2.2_service_error_rate.sql")
+        _missing(args.error_rate_topic, "sql/web-gateway/2.2_service_error_rate.sql")
         return []
     if args.dump_error_rate:
         _dump(records, args.dump_error_rate)
@@ -442,7 +442,7 @@ def main(argv: list[str] | None = None) -> None:
         else:
             console.print(
                 f"\n[dim]No decisions from the metric agents in `{args.decisions_topic}` yet — the decision "
-                f"half is skipped. Run the agent INSERTs (sql/4.3_insert_*.sql) to fill it.[/dim]"
+                f"half is skipped. Run the agent INSERTs (sql/*/4.3_insert_*.sql) to fill it.[/dim]"
             )
 
     if tickets is not None:

@@ -785,7 +785,7 @@ def test_the_threshold_line_is_lab_2_2s_rule():
     import re
     from pathlib import Path
 
-    sql = (Path(__file__).resolve().parents[1] / "sql/2.2_error_rate.sql").read_text()
+    sql = (Path(__file__).resolve().parents[1] / "sql/web-gateway/2.2_service_error_rate.sql").read_text()
     (share,) = re.findall(r"error_count >= ([\d.]+) \* traffic_count", sql)
     assert ERROR_RATE_THRESHOLD_PCT == pytest.approx(100 * float(share))
     assert OpsWallState().snapshot(now=NOW)["errorThresholdPct"] == ERROR_RATE_THRESHOLD_PCT
@@ -2026,7 +2026,7 @@ def test_the_critical_line_is_lab_6_1s_rule():
 
     from scripts.opswall.state import CRITICAL_CVSS
 
-    sql = (Path(__file__).resolve().parents[1] / "sql/6.1_critical_cves.sql").read_text()
+    sql = (Path(__file__).resolve().parents[1] / "sql/code-security/6.1_critical_cves.sql").read_text()
     (score,) = re.findall(r"`cvss_score` >= ([\d.]+)", sql)
     assert CRITICAL_CVSS == float(score)
 

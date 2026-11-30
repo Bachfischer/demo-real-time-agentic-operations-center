@@ -1,7 +1,7 @@
 -- Source table: cve_scans (CVE scan findings in River Shop's repositories, append-only)
 --
 -- SINGLE SOURCE OF TRUTH for the cve_scans schema. The platform team's
--- Terraform (platform-team/modules/developer/statements.tf) creates this table;
+-- Terraform (platform-team/modules/workshop_stack/statements.tf) creates this table;
 -- the generator (opsgen) writes to it, lab 6.1 routes its critical findings, and the
 -- dashboard (ops-wall) reads from it. The .avsc copy in schemas/ is for --dry-run and
 -- the schema-vs-DDL drift test only (tests/test_schema_vs_ddl.py), never for live

@@ -1,8 +1,8 @@
 -- Score table: progress (the running score, one row per use case, upsert)
 --
 -- SINGLE SOURCE OF TRUTH for the progress schema. The platform team's Terraform
--- (platform-team/modules/developer/statements.tf) creates this table and then starts the INSERT
--- in sql/insert_progress.sql, which keeps it filled from answer_key and the three decision
+-- (platform-team/modules/workshop_stack/statements.tf) creates this table and then starts the
+-- INSERT in sql/insert_progress.sql, which keeps it filled from answer_key and the three decision
 -- tables. Both run in every environment, not behind deploy_labs: the score belongs to the
 -- platform, like the tables, and no lab writes it. ops-wall reads it for its score table. (D-076)
 --

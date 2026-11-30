@@ -1,0 +1,49 @@
+# Copy to terraform.tfvars (gitignored) and fill in. Or leave the key and secret
+# out of this file and export TF_VAR_confluent_cloud_api_key and
+# TF_VAR_confluent_cloud_api_secret instead.
+
+# A Global API key owned by an OrganizationAdmin. It also signs every Flink
+# statement, which is why it must be Global rather than a Cloud key.
+confluent_cloud_api_key    = "<organization-admin-global-api-key>"
+confluent_cloud_api_secret = "<organization-admin-global-api-secret>"
+
+# The one environment's display name, used as-is: letters, digits, "_" and "-",
+# starting and ending with a letter or digit. The presenter passes it to
+# `uv run deploy --track pre-provisioned --environment <name>`; participants see
+# only this environment, so their deploy finds it without the flag.
+environment_name = "river-oops-workshop"
+
+# One email per person, instructors included. Each must already be a user in
+# the org (SSO first sign-in or an accepted invitation). Emails are compared
+# case-insensitively, so list each person once. Each one becomes EnvironmentAdmin
+# on the environment, and can see and change every team's work.
+participant_emails = [
+  "jane.doe@example.com",
+  "john.smith@example.com",
+]
+
+# One name per team, at least one. Each team gets a Flink compute pool,
+# RIVER-OOPS-DEMO-<team>-pool, so a name is letters, digits, "_" and "-",
+# starting with a letter or digit. Names are compared case-insensitively.
+teams = [
+  "team-1",
+  "team-2",
+  "team-3",
+]
+
+# Lab 6.2's connection: the URL of the tunnel in front of the presenter's patch
+# agent. Start the tunnel first: the presenter runs
+# `uv run patch-agent --public-url <tunnel URL>` behind its tunnel before the
+# apply, and keeps both up for the whole workshop (README, step 2). Paste the URL
+# as the tunnel prints it, with its scheme and no trailing slash, such as
+# https://example.trycloudflare.com. Delete the line for no connection yet: a
+# later apply with it set adds the connection (1 to add).
+patch_agent_url = "<tunnel URL>"
+
+# Optional; these are the defaults. The cluster and every pool go in the one
+# region, so check the CSP Hosted model AND the Real-Time Context Engine /
+# Lightning Tables are available there (AWS only, ~11 regions). flink_max_cfu is
+# the ceiling for each pool, the platform pool included.
+# region           = "us-east-1"
+# flink_max_cfu    = 10
+# csp_hosted_model = "anthropic.claude-sonnet-4-6"

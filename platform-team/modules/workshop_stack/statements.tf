@@ -5,16 +5,19 @@
 # remediation_decisions; section 5's p1_tickets and ticket_triage, D-068, and
 # ticket_decisions, D-073; section 6's critical_cves and patch_decisions, D-070), progress,
 # the running score, the model, and the INSERT that keeps progress filled (D-076): 16
-# statements. patch_decisions also gets its RTCE topic (D-070). With that, main.tf's five
-# resources and the root's name suffix, that is 23 resources per developer. A demo environment
-# (deploy_labs = true, D-069) also gets the labs' 16 statements, at the end of this file: 32
-# statements, 39 resources.
+# statements. patch_decisions also gets its RTCE topic (D-070). With main.tf's three resources
+# (the cluster, the pool and the settle pause), that is 20 resources in this module; a
+# per-developer stack (modules/developer) adds the environment, its binding and the root's name
+# suffix, 23 resources per developer. A demo environment (deploy_labs = true, D-069) also gets
+# the labs' 16 statements, at the end of this file: 32 statements, 36 resources here, 39 per
+# developer. A shared environment with the presenter's patch agent (create_patch_agent_connection,
+# D-079) gets only one of them, lab 6.2's connection: 17 statements, 21 resources here.
 # Each statement is signed with the Global key and runs as that key's owner (principal_id).
 #
 # Each statement has a fixed name (D-077): its resource name with hyphens, such as
 # create-service-metrics-table or insert-progress. The Console, `confluent flink statement
 # list` and `uv run reset` then say what a statement is, instead of a generated tf-<id>. A name
-# is unique within an environment, and every developer has their own. Two consequences:
+# is unique within an environment, and each stack has its own environment. Two consequences:
 # - The provider can't rename a statement: a changed name fails in place, so apply with
 #   `-replace`.
 # - A name can't be taken twice. When the provider's double POST answers 409 ("already
@@ -26,21 +29,24 @@
 # there (e.g. after terminal statements are auto-deleted at 30 days). The same property
 # means a changed DDL never reaches an existing table: DROP TABLE it first, then apply again.
 #
-# The CREATE TABLE bodies are copied from the files in sql/ (source_*.sql and sink_*.sql),
-# the single source of truth for every schema, because this folder must work when copied
-# out of the repo, and so is the progress INSERT (sql/insert_progress.sql).
+# The CREATE TABLE bodies are copied from the files in sql/ and its service folders
+# (source_*.sql and sink_*.sql), the single source of truth for every schema, because this
+# folder must work when copied out of the repo, and so is the progress INSERT
+# (sql/insert_progress.sql).
 # tests/test_platform_team_sync.py catches drift between these heredocs and the sql/ files.
 #
 # The statements are chained with depends_on in one line (D-037), in the order of this
 # file: the source tables, then the output tables in the order the labs fill them, progress,
 # the model, the progress INSERT, and then the labs' statements in lab order. The RTCE topic
 # hangs off the chain, after patch_decisions' table. tests/test_platform_team_sync.py checks
-# the chain.
+# the chain. A lab statement that is off (count 0) still holds its place: Terraform orders the
+# resource blocks, not their instances, so lab 6.2's connection on its own (D-079) still waits
+# for the progress INSERT, through the twelve empty statements before it.
 
 resource "confluent_flink_statement" "create_service_metrics_table" {
   statement_name = "create-service-metrics-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -72,7 +78,7 @@ resource "confluent_flink_statement" "create_service_metrics_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -82,7 +88,7 @@ resource "confluent_flink_statement" "create_service_metrics_table" {
 resource "confluent_flink_statement" "create_service_deployments_table" {
   statement_name = "create-service-deployments-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -118,7 +124,7 @@ resource "confluent_flink_statement" "create_service_deployments_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -128,7 +134,7 @@ resource "confluent_flink_statement" "create_service_deployments_table" {
 resource "confluent_flink_statement" "create_answer_key_table" {
   statement_name = "create-answer-key-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -164,7 +170,7 @@ resource "confluent_flink_statement" "create_answer_key_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -174,7 +180,7 @@ resource "confluent_flink_statement" "create_answer_key_table" {
 resource "confluent_flink_statement" "create_support_tickets_table" {
   statement_name = "create-support-tickets-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -208,7 +214,7 @@ resource "confluent_flink_statement" "create_support_tickets_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -218,7 +224,7 @@ resource "confluent_flink_statement" "create_support_tickets_table" {
 resource "confluent_flink_statement" "create_cve_scans_table" {
   statement_name = "create-cve-scans-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -254,7 +260,7 @@ resource "confluent_flink_statement" "create_cve_scans_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -264,7 +270,7 @@ resource "confluent_flink_statement" "create_cve_scans_table" {
 resource "confluent_flink_statement" "create_service_error_rate_table" {
   statement_name = "create-service-error-rate-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -301,7 +307,7 @@ resource "confluent_flink_statement" "create_service_error_rate_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -311,7 +317,7 @@ resource "confluent_flink_statement" "create_service_error_rate_table" {
 resource "confluent_flink_statement" "create_service_health_table" {
   statement_name = "create-service-health-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -355,7 +361,7 @@ resource "confluent_flink_statement" "create_service_health_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -365,7 +371,7 @@ resource "confluent_flink_statement" "create_service_health_table" {
 resource "confluent_flink_statement" "create_remediation_decisions_table" {
   statement_name = "create-remediation-decisions-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -400,7 +406,7 @@ resource "confluent_flink_statement" "create_remediation_decisions_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -410,7 +416,7 @@ resource "confluent_flink_statement" "create_remediation_decisions_table" {
 resource "confluent_flink_statement" "create_p1_tickets_table" {
   statement_name = "create-p1-tickets-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -444,7 +450,7 @@ resource "confluent_flink_statement" "create_p1_tickets_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -454,7 +460,7 @@ resource "confluent_flink_statement" "create_p1_tickets_table" {
 resource "confluent_flink_statement" "create_ticket_triage_table" {
   statement_name = "create-ticket-triage-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -491,7 +497,7 @@ resource "confluent_flink_statement" "create_ticket_triage_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -501,7 +507,7 @@ resource "confluent_flink_statement" "create_ticket_triage_table" {
 resource "confluent_flink_statement" "create_ticket_decisions_table" {
   statement_name = "create-ticket-decisions-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -537,7 +543,7 @@ resource "confluent_flink_statement" "create_ticket_decisions_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -547,7 +553,7 @@ resource "confluent_flink_statement" "create_ticket_decisions_table" {
 resource "confluent_flink_statement" "create_critical_cves_table" {
   statement_name = "create-critical-cves-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -583,7 +589,7 @@ resource "confluent_flink_statement" "create_critical_cves_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -593,7 +599,7 @@ resource "confluent_flink_statement" "create_critical_cves_table" {
 resource "confluent_flink_statement" "create_patch_decisions_table" {
   statement_name = "create-patch-decisions-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -634,7 +640,7 @@ resource "confluent_flink_statement" "create_patch_decisions_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -654,7 +660,7 @@ resource "confluent_rtce_topic" "patch_decisions" {
   topic_name  = "patch_decisions"
 
   environment {
-    id = confluent_environment.main.id
+    id = var.environment_id
   }
 
   kafka_cluster {
@@ -670,7 +676,7 @@ resource "confluent_rtce_topic" "patch_decisions" {
 resource "confluent_flink_statement" "create_progress_table" {
   statement_name = "create-progress-table"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -702,7 +708,7 @@ resource "confluent_flink_statement" "create_progress_table" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -724,7 +730,7 @@ locals {
 resource "confluent_flink_statement" "llm_textgen_model" {
   statement_name = "llm-textgen-model"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -733,10 +739,10 @@ resource "confluent_flink_statement" "llm_textgen_model" {
     secret = var.confluent_cloud_api_secret
   }
 
-  statement = "CREATE MODEL IF NOT EXISTS `${confluent_environment.main.display_name}`.`${confluent_kafka_cluster.main.display_name}`.`llm_textgen_model` INPUT (prompt STRING) OUTPUT (response STRING) WITH (${local.llm_textgen_with});"
+  statement = "CREATE MODEL IF NOT EXISTS `${var.environment_name}`.`${confluent_kafka_cluster.main.display_name}`.`llm_textgen_model` INPUT (prompt STRING) OUTPUT (response STRING) WITH (${local.llm_textgen_with});"
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -760,7 +766,7 @@ resource "confluent_flink_statement" "llm_textgen_model" {
 resource "confluent_flink_statement" "insert_progress" {
   statement_name = "insert-progress"
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -857,7 +863,7 @@ resource "confluent_flink_statement" "insert_progress" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
@@ -865,7 +871,9 @@ resource "confluent_flink_statement" "insert_progress" {
 }
 
 # The labs' sixteen statements, for a demo environment only (D-069): off unless deploy_labs
-# is true, because attendees write these statements themselves in the workshop. Each is copied
+# is true, because attendees write these statements themselves in the workshop. The one
+# exception is lab 6.2's connection, which create_patch_agent_connection also turns on, for a
+# shared environment, where the presenter runs the one patch agent (D-079). Each is copied
 # from its sql/ file, from the statement's first line to its end (lab 6.2's file holds two,
 # the connection and the tool, D-070), and tests/test_platform_team_sync.py checks the copies
 # character for character. The one difference is lab 6.2's endpoint, patch_agent_url.
@@ -889,14 +897,14 @@ resource "confluent_flink_statement" "insert_progress" {
 # so after it re-apply with -replace on the five create_*_agent statements and lab 6.2's
 # connection and tool: platform-team/README.md, "A demo environment".
 
-# Lab 2.2 (sql/2.2_service_error_rate.sql): web-gateway's error-rate rule, written to service_error_rate.
+# Lab 2.2 (sql/web-gateway/2.2_service_error_rate.sql): web-gateway's error-rate rule, written to service_error_rate.
 resource "confluent_flink_statement" "insert_service_error_rate" {
   count = var.deploy_labs ? 1 : 0
 
   statement_name = "insert-service-error-rate"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -959,21 +967,21 @@ resource "confluent_flink_statement" "insert_service_error_rate" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.insert_progress]
 }
 
-# Lab 2.5 (sql/2.5_service_health.sql): payments' ARIMA detection, written to service_health.
+# Lab 2.5 (sql/payments/2.5_service_health.sql): payments' ARIMA detection, written to service_health.
 resource "confluent_flink_statement" "insert_service_health" {
   count = var.deploy_labs ? 1 : 0
 
   statement_name = "insert-service-health"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1069,21 +1077,21 @@ resource "confluent_flink_statement" "insert_service_health" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.insert_service_error_rate]
 }
 
-# Lab 4.2 (sql/4.2_release_agent.sql): the release agent, web-gateway's agent (D-072).
+# Lab 4.2 (sql/web-gateway/4.2_release_agent.sql): the release agent, web-gateway's agent (D-072).
 resource "confluent_flink_statement" "create_release_agent" {
   count = var.deploy_labs ? 1 : 0
 
   statement_name = "create-release-agent"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1128,21 +1136,21 @@ resource "confluent_flink_statement" "create_release_agent" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.insert_service_health]
 }
 
-# Lab 4.2 (sql/4.2_health_agent.sql): the health agent, payments' agent (D-072).
+# Lab 4.2 (sql/payments/4.2_health_agent.sql): the health agent, payments' agent (D-072).
 resource "confluent_flink_statement" "create_health_agent" {
   count = var.deploy_labs ? 1 : 0
 
   statement_name = "create-health-agent"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1198,14 +1206,14 @@ resource "confluent_flink_statement" "create_health_agent" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.create_release_agent]
 }
 
-# Lab 4.3 (sql/4.3_insert_release_agent.sql): web-gateway's error-rate breaches to the release
+# Lab 4.3 (sql/web-gateway/4.3_insert_release_agent.sql): web-gateway's error-rate breaches to the release
 # agent. Lab 4.3 is two INSERTs, one per use case (D-072).
 resource "confluent_flink_statement" "insert_release_agent" {
   count = var.deploy_labs ? 1 : 0
@@ -1213,7 +1221,7 @@ resource "confluent_flink_statement" "insert_release_agent" {
   statement_name = "insert-release-agent"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1260,14 +1268,14 @@ resource "confluent_flink_statement" "insert_release_agent" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.create_health_agent]
 }
 
-# Lab 4.3 (sql/4.3_insert_health_agent.sql): every payments anomaly to the health agent, with
+# Lab 4.3 (sql/payments/4.3_insert_health_agent.sql): every payments anomaly to the health agent, with
 # the trigger worked out once, traffic before latency (D-072).
 resource "confluent_flink_statement" "insert_health_agent" {
   count = var.deploy_labs ? 1 : 0
@@ -1275,7 +1283,7 @@ resource "confluent_flink_statement" "insert_health_agent" {
   statement_name = "insert-health-agent"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1344,21 +1352,21 @@ resource "confluent_flink_statement" "insert_health_agent" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.insert_release_agent]
 }
 
-# Lab 5.1 (sql/5.1_p1_tickets.sql): the P1 tickets, copied to p1_tickets.
+# Lab 5.1 (sql/checkout/5.1_p1_tickets.sql): the P1 tickets, copied to p1_tickets.
 resource "confluent_flink_statement" "insert_p1_tickets" {
   count = var.deploy_labs ? 1 : 0
 
   statement_name = "insert-p1-tickets"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1375,21 +1383,21 @@ resource "confluent_flink_statement" "insert_p1_tickets" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.insert_health_agent]
 }
 
-# Lab 5.2 (sql/5.2_ticket_classifier.sql): the ticket classifier.
+# Lab 5.2 (sql/checkout/5.2_ticket_classifier.sql): the ticket classifier.
 resource "confluent_flink_statement" "create_ticket_classifier" {
   count = var.deploy_labs ? 1 : 0
 
   statement_name = "create-ticket-classifier"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1450,21 +1458,21 @@ resource "confluent_flink_statement" "create_ticket_classifier" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.insert_p1_tickets]
 }
 
-# Lab 5.2 (sql/5.2_insert_ticket_classifier.sql): every P1 to the classifier, its verdict to ticket_triage.
+# Lab 5.2 (sql/checkout/5.2_insert_ticket_classifier.sql): every P1 to the classifier, its verdict to ticket_triage.
 resource "confluent_flink_statement" "insert_ticket_classifier" {
   count = var.deploy_labs ? 1 : 0
 
   statement_name = "insert-ticket-classifier"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1502,21 +1510,21 @@ resource "confluent_flink_statement" "insert_ticket_classifier" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.create_ticket_classifier]
 }
 
-# Lab 5.3 (sql/5.3_ticket_responder.sql): the ticket responder.
+# Lab 5.3 (sql/checkout/5.3_ticket_responder.sql): the ticket responder.
 resource "confluent_flink_statement" "create_ticket_responder" {
   count = var.deploy_labs ? 1 : 0
 
   statement_name = "create-ticket-responder"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1583,21 +1591,21 @@ resource "confluent_flink_statement" "create_ticket_responder" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.insert_ticket_classifier]
 }
 
-# Lab 5.3 (sql/5.3_insert_ticket_responder.sql): every HIGH verdict to the responder, its answer to ticket_decisions (D-073).
+# Lab 5.3 (sql/checkout/5.3_insert_ticket_responder.sql): every HIGH verdict to the responder, its answer to ticket_decisions (D-073).
 resource "confluent_flink_statement" "insert_ticket_responder" {
   count = var.deploy_labs ? 1 : 0
 
   statement_name = "insert-ticket-responder"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1640,21 +1648,21 @@ resource "confluent_flink_statement" "insert_ticket_responder" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.create_ticket_responder]
 }
 
-# Lab 6.1 (sql/6.1_critical_cves.sql): the critical findings, copied to critical_cves.
+# Lab 6.1 (sql/code-security/6.1_critical_cves.sql): the critical findings, copied to critical_cves.
 resource "confluent_flink_statement" "insert_critical_cves" {
   count = var.deploy_labs ? 1 : 0
 
   statement_name = "insert-critical-cves"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1672,28 +1680,32 @@ resource "confluent_flink_statement" "insert_critical_cves" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.insert_ticket_responder]
 }
 
-# Lab 6.2 (sql/6.2_patch_agent_tool.sql), its first statement: the connection to the presenter's
+# Lab 6.2 (sql/code-security/6.2_patch_agent_tool.sql), its first statement: the connection to the presenter's
 # patch-agent. Its endpoint is patch_agent_url, the tunnel's URL, in place of the file's
 # placeholder: the one place a copy differs from its file. The password is in the SQL text, as
 # in the file, and so in the state and the Console: Flink requires a username and a password
 # on an A2A connection, and patch-agent checks neither.
+# It runs with deploy_labs, or on its own with create_patch_agent_connection: in a shared
+# environment (shared-env/, D-079) the platform team creates it, and the code-security team
+# runs only 6.2's CREATE TOOL on it. No reset drops it there (scripts/common/lab_objects.py).
 # A new patch_agent_url changes the statement, so Terraform replaces it, and CREATE CONNECTION
-# fails while the connection exists (ALTER CONNECTION changes only credentials): start the demo
-# over with the new URL (README, "A demo environment").
+# fails while the connection exists (ALTER CONNECTION changes only credentials): drop it first,
+# then apply with -replace (README, "A demo environment"; shared-env/README.md, "If the tunnel
+# URL changes").
 resource "confluent_flink_statement" "create_patch_agent_connection" {
-  count = var.deploy_labs ? 1 : 0
+  count = var.deploy_labs || var.create_patch_agent_connection ? 1 : 0
 
   statement_name = "create-patch-agent-connection"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1713,30 +1725,39 @@ resource "confluent_flink_statement" "create_patch_agent_connection" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   # A precondition, not a validation on patch_agent_url: a validation can read deploy_labs
-  # only from Terraform 1.9.
+  # only from Terraform 1.9. The shared root sets create_patch_agent_connection only with a
+  # URL, so there it never fails.
   lifecycle {
     precondition {
       condition     = var.patch_agent_url != ""
-      error_message = "deploy_labs needs patch_agent_url: the URL of the tunnel in front of the presenter's `uv run patch-agent`, which lab 6.2's connection points at (README, \"A demo environment\")."
+      error_message = "deploy_labs (or create_patch_agent_connection) needs patch_agent_url: the URL of the tunnel in front of the presenter's `uv run patch-agent`, which lab 6.2's connection points at (README, \"A demo environment\")."
     }
   }
 
+  # On its own, with the labs off, insert_critical_cves has no instance, but its block is still
+  # a node in Terraform's graph, with its own depends_on: so the connection still waits for the
+  # progress INSERT and every platform statement before it, as the one chain wants (D-037).
+  # Checked offline (D-079), in a mocked `terraform test` apply of shared-env/ with a URL and
+  # TF_LOG=trace: in the apply graph the connection waits on insert_critical_cves' (expand)
+  # node, that on insert_ticket_responder's, and so on back to the insert_progress instance;
+  # the walk starts the connection only once insert_progress and the twelve empty lab nodes
+  # have finished.
   depends_on = [confluent_flink_statement.insert_critical_cves]
 }
 
-# Lab 6.2 (sql/6.2_patch_agent_tool.sql), its second statement: the patch agent as a tool.
+# Lab 6.2 (sql/code-security/6.2_patch_agent_tool.sql), its second statement: the patch agent as a tool.
 resource "confluent_flink_statement" "create_patch_agent_tool" {
   count = var.deploy_labs ? 1 : 0
 
   statement_name = "create-patch-agent-tool"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1757,21 +1778,21 @@ resource "confluent_flink_statement" "create_patch_agent_tool" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.create_patch_agent_connection]
 }
 
-# Lab 6.3 (sql/6.3_security_agent.sql): the security agent, which calls the tool on PATCH.
+# Lab 6.3 (sql/code-security/6.3_security_agent.sql): the security agent, which calls the tool on PATCH.
 resource "confluent_flink_statement" "create_security_agent" {
   count = var.deploy_labs ? 1 : 0
 
   statement_name = "create-security-agent"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1857,14 +1878,14 @@ resource "confluent_flink_statement" "create_security_agent" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
   depends_on = [confluent_flink_statement.create_patch_agent_tool]
 }
 
-# Lab 6.4 (sql/6.4_insert_security_agent.sql): every critical finding to the security agent, its
+# Lab 6.4 (sql/code-security/6.4_insert_security_agent.sql): every critical finding to the security agent, its
 # decision to patch_decisions.
 resource "confluent_flink_statement" "insert_security_agent" {
   count = var.deploy_labs ? 1 : 0
@@ -1872,7 +1893,7 @@ resource "confluent_flink_statement" "insert_security_agent" {
   statement_name = "insert-security-agent"
 
   organization { id = data.confluent_organization.main.id }
-  environment { id = confluent_environment.main.id }
+  environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
   principal { id = var.principal_id }
   rest_endpoint = data.confluent_flink_region.main.rest_endpoint
@@ -1930,7 +1951,7 @@ resource "confluent_flink_statement" "insert_security_agent" {
   EOT
 
   properties = {
-    "sql.current-catalog"  = confluent_environment.main.display_name
+    "sql.current-catalog"  = var.environment_name
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 

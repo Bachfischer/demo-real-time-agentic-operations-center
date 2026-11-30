@@ -2,10 +2,11 @@
 
 The pre-provisioned deploy starts from nothing but the Global key it mints for the
 developer. Everything else is derived from it: the owning user ID and email; the
-environment the platform team created (found by the `<sanitized local part>-<4 hex>_env`
-name when the key can see several); and the resources inside it (the cluster and Flink
-pool by their fixed names, the environment's Schema Registry, the region's Flink
-endpoint). Nothing here creates anything.
+environment the platform team created (the one `--environment` names, else the
+`<sanitized local part>-<4 hex>_env` name when the key can see several); and the resources
+inside it (the cluster and Flink pool by their fixed names, the environment's Schema
+Registry, the region's Flink endpoint, and whether team pools beside the platform pool make
+it a shared environment). Nothing here creates anything.
 
 `choose_environment` and `sanitize_local_part` are pure so the decision is testable
 without HTTP; the fetchers are thin wrappers over the Confluent Cloud REST API.
@@ -26,9 +27,14 @@ TIMEOUT = 30
 # alphanumeric; the platform module leaves room for the "-<4 hex>_env" suffix.
 MAX_LOCAL_PART = 40
 
-# What platform-team/modules/developer names the two resources it builds per developer.
+# What platform-team/modules/workshop_stack names the cluster and the platform pool, in every
+# per-developer environment and in a shared one.
 CLUSTER_NAME = "RIVER-OOPS-DEMO-CLUSTER"
 POOL_NAME = "RIVER-OOPS-DEMO-pool"
+# What platform-team/shared-env names each team's pool (D-079). Only a shared environment has
+# them, so one beside the platform pool is how the deploy tells the two kinds apart, with no
+# flag and no marker resource. The `.+` needs a team name, so the platform pool never matches.
+TEAM_POOL_NAME = re.compile(r"^RIVER-OOPS-DEMO-.+-pool$")
 
 # crn://confluent.cloud/organization=<id>/environment=env-…/…
 _ORG_IN_CRN = re.compile(r"/organization=([^/]+)")
@@ -59,6 +65,10 @@ NO_ENVIRONMENT_MESSAGE = (
 )
 
 
+class UnknownEnvironmentError(SystemExit):
+    """`--environment` names no visible environment, or a name several share."""
+
+
 class NotProvisionedError(SystemExit):
     pass
 
@@ -76,6 +86,8 @@ class Resources:
     schema_registry_id: str
     schema_registry_url: str
     flink_rest_endpoint: str
+    # Team pools beside the platform pool: the card gets AIOPS_SHARED_ENV=1 (D-079).
+    shared: bool = False
 
 
 def sanitize_local_part(email: str) -> str:
@@ -91,11 +103,14 @@ def sanitize_local_part(email: str) -> str:
     return name
 
 
-def choose_environment(envs: list[Environment], email: str) -> Choice:
-    """Pick the developer's environment. No I/O. One visible -> it; several -> the one
-    named `<sanitized>-<4 hex>_env`, else a candidate list; none -> NoEnvironmentError."""
+def choose_environment(envs: list[Environment], email: str, wanted: str | None = None) -> Choice:
+    """Pick the developer's environment. No I/O. `wanted` (an ID, else an exact name) ->
+    that one or UnknownEnvironmentError; one visible -> it; several -> the one named
+    `<sanitized>-<4 hex>_env`, else a candidate list; none -> NoEnvironmentError."""
     if not envs:
         raise NoEnvironmentError(NO_ENVIRONMENT_MESSAGE)
+    if wanted:
+        return Choice(env=_wanted_environment(envs, wanted))
     if len(envs) == 1:
         return Choice(env=envs[0])
     try:
@@ -108,6 +123,31 @@ def choose_environment(envs: list[Environment], email: str) -> Choice:
         if len(matches) == 1:
             return Choice(env=matches[0])
     return Choice(candidates=tuple(sorted(envs, key=lambda e: e.name.lower())))
+
+
+def _wanted_environment(envs: list[Environment], wanted: str) -> Environment:
+    # The wanted one beats both shortcuts: an OrganizationAdmin (the presenter) sees every
+    # environment, their own `<stem>-xxxx_env` demo one included, so either could pick wrong.
+    # It never prompts: whoever names an environment wants that one or a clear stop.
+    by_id = [e for e in envs if e.id == wanted]
+    if by_id:
+        return by_id[0]
+    by_name = [e for e in envs if e.name == wanted]
+    if len(by_name) == 1:
+        return by_name[0]
+    if by_name:
+        raise UnknownEnvironmentError(
+            f"  {len(by_name)} environments you can see are named {wanted!r}:\n"
+            + _listing(by_name)
+            + "\n  Pass its ID to --environment instead."
+        )
+    raise UnknownEnvironmentError(
+        f"  No environment you can see has the ID or the name {wanted!r}. Your key sees:\n" + _listing(envs)
+    )
+
+
+def _listing(envs: list[Environment]) -> str:
+    return "\n".join(f"    {e.name} ({e.id})" for e in sorted(envs, key=lambda e: e.name.lower()))
 
 
 def resolve_user_id(key: str, secret: str) -> str:
@@ -157,6 +197,7 @@ def find_resources(key: str, secret: str, env: Environment) -> Resources:
 
     cluster = next((c for c in clusters if _spec(c).get("display_name") == CLUSTER_NAME), None)
     pool = next((p for p in pools if _spec(p).get("display_name") == POOL_NAME), None)
+    shared = any(TEAM_POOL_NAME.match(str(_spec(p).get("display_name") or "")) for p in pools)
     registry = registries[0] if registries else None
     missing = [
         what
@@ -194,6 +235,7 @@ def find_resources(key: str, secret: str, env: Environment) -> Resources:
         schema_registry_id=registry["id"],
         schema_registry_url=str(_spec(registry).get("http_endpoint") or ""),
         flink_rest_endpoint=flink_rest_endpoint(key, secret, cloud, region),
+        shared=shared,
     )
 
 
@@ -206,6 +248,8 @@ def flink_rest_endpoint(key: str, secret: str, cloud: str, region: str) -> str:
 
 
 def _get_list(key: str, secret: str, path: str, params: dict) -> list[dict]:
+    # One page only (`page_size` 100 where the caller asks): an environment holds one cluster,
+    # one registry and the platform pool plus a pool per team, far below that.
     resp = requests.get(f"{API}{path}", auth=(key, secret), params=params, timeout=TIMEOUT)
     _refuse_rejected_key(resp)
     resp.raise_for_status()

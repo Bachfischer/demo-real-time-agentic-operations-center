@@ -1,14 +1,21 @@
 """`uv run reset` (D-071): which statements it deletes, that nothing is dropped or emptied until
 they are gone, that the decision topics get a tombstone per live key instead of being emptied
 (D-076), and that the source topics, ops-sim and its state are never touched, nor the
-platform's progress INSERT and its table (D-076). Driven through
-`main(argv)`, or `tombstone_topics` directly, against a fake Flink session and a fake Kafka (the
-`install_fakes` fixture in tests/conftest.py), so no network is involved."""
+platform's progress INSERT and its table (D-076). `--use-case` cleans one use case only (D-079):
+its statements, its objects, its append topics and its decisions, which for web-gateway and
+payments are their own keys in remediation_decisions. Driven through `main(argv)`, or
+`tombstone_topics` directly, against a fake Flink session, a fake Kafka and an in-memory Schema
+Registry (the `install_fakes` fixture in tests/conftest.py), so no network is involved."""
 
+import json
 import re
+from datetime import datetime
 from pathlib import Path
 
 import pytest
+from confluent_kafka.schema_registry import Schema, SchemaRegistryClient
+from confluent_kafka.schema_registry.avro import AvroSerializer
+from confluent_kafka.serialization import MessageField, SerializationContext
 
 from opsgen.state import state_path
 from scripts import reset
@@ -178,7 +185,8 @@ def test_ignores_comment_mentions_and_other_names(sql):
 
 @pytest.mark.parametrize("table", ["remediation_decisions", "ticket_decisions", "progress"])
 def test_the_platform_team_ddl_is_not_a_target(table):
-    assert not is_target((ROOT / "sql" / f"sink_{table}.sql").read_text())
+    (ddl,) = (ROOT / "sql").rglob(f"sink_{table}.sql")
+    assert not is_target(ddl.read_text())
 
 
 PROGRESS_INSERT = (ROOT / "sql/insert_progress.sql").read_text()
@@ -358,9 +366,22 @@ def run(install_fakes, monkeypatch):
     monkeypatch.setattr(reset, "WAIT_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(reset, "POLL_SECONDS", 0.01)
 
-    def go(*, statements=(), stuck=(), topics=(*SOURCE_TOPICS, *OUTPUT_TOPICS), records=None):
-        h = install_fakes(reset, statements=list(statements), stuck=stuck, topics=topics, records=records)
-        reset.main(["--creds", h.card])
+    def go(
+        *,
+        statements=(),
+        stuck=(),
+        topics=(*SOURCE_TOPICS, *OUTPUT_TOPICS),
+        records=None,
+        use_case=None,
+        registry=None,
+        shared=False,
+    ):
+        h = install_fakes(
+            reset, statements=list(statements), stuck=stuck, topics=topics, records=records, registry=registry
+        )
+        if shared:  # the line a shared environment's deploy ends the card with (D-079)
+            Path(h.card).write_text(Path(h.card).read_text() + "AIOPS_SHARED_ENV=1\n")
+        reset.main(["--creds", h.card, *(["--use-case", use_case] if use_case else [])])
         return h
 
     return go
@@ -610,7 +631,7 @@ def test_the_next_steps_name_every_create_and_insert_in_lab_order(run, capsys):
     # The steps name no other file, and every one they name is in sql/: D-072 renamed two.
     named = set(re.findall(r"\b\d\.\d_\w+\.sql\b", tail))
     assert named == {f for f in files if f.endswith(".sql")}
-    assert all((ROOT / "sql" / name).is_file() for name in named)
+    assert all(any((ROOT / "sql").rglob(name)) for name in named)
     # D-071: every INSERT reads from the earliest offset, so only CREATE before INSERT matters.
     assert "earliest" in tail and "CREATE before INSERT" in tail
     assert "new\n     tunnel URL" in tail
@@ -633,3 +654,442 @@ def test_help_explains_the_command(capsys):
     assert "with a tombstone" in out and "empty the other five topics" in out
     assert "source topics" in out and "ops-sim" in out
     assert "Run" in out
+
+
+# --- reset --use-case: one use case's statements, objects, topics and decisions (D-079) --------
+
+USE_CASES = ("web-gateway", "payments", "checkout", "code-security")
+
+
+def _statements_in(path: Path) -> list[tuple[str, str]]:
+    """(name, SQL) of each statement in a sql/ file, with the comments above it, as an attendee
+    pastes it. A file holds one, named by the file, except 6.2: its connection and its tool, split
+    at the blank line after the first one's semicolon, are `file#1` and `file#2`."""
+    parts = [
+        part
+        for part in re.split(r"(?<=;)\n\s*\n", path.read_text())
+        if any(line.strip() and not line.lstrip().startswith("--") for line in part.splitlines())
+    ]
+    if len(parts) == 1:
+        return [(path.name, parts[0])]
+    return [(f"{path.name}#{n}", part) for n, part in enumerate(parts, 1)]
+
+
+# Every lab statement under sql/, the platform's (its fourteen CREATE TABLEs and its progress INSERT
+# from sql/, and its model, which only its Terraform holds), and two that no use case owns.
+EVERY_STATEMENT = [
+    *(s for path in sorted((ROOT / "sql").rglob("*.sql")) for s in _statements_in(path)),
+    (
+        "create-model",
+        "CREATE MODEL IF NOT EXISTS `llm_textgen_model` INPUT (prompt STRING) OUTPUT (response STRING) "
+        "WITH ('provider' = 'confluent', 'task' = 'text_generation');",
+    ),
+    ("unrelated-insert", "INSERT INTO other_table SELECT * FROM service_health"),
+    ("decisions-of-no-agent", AGENT),  # an INSERT INTO remediation_decisions that names neither agent
+]
+# Decision 16's table, by sql/ file. The two 4.3 INSERTs both write remediation_decisions: each
+# goes with the agent it names.
+SCOPED_TARGETS = {
+    "web-gateway": {"2.2_service_error_rate.sql", "4.2_release_agent.sql", "4.3_insert_release_agent.sql"},
+    "payments": {"2.5_service_health.sql", "4.2_health_agent.sql", "4.3_insert_health_agent.sql"},
+    "checkout": {
+        "5.1_p1_tickets.sql",
+        "5.2_ticket_classifier.sql",
+        "5.2_insert_ticket_classifier.sql",
+        "5.3_ticket_responder.sql",
+        "5.3_insert_ticket_responder.sql",
+    },
+    "code-security": {
+        "6.1_critical_cves.sql",
+        "6.2_patch_agent_tool.sql#1",
+        "6.2_patch_agent_tool.sql#2",
+        "6.3_security_agent.sql",
+        "6.4_insert_security_agent.sql",
+    },
+}
+
+
+def test_the_statement_list_holds_every_sql_file_and_6_2_as_two():
+    assert {name.split("#")[0] for name, _ in EVERY_STATEMENT} >= {p.name for p in (ROOT / "sql").rglob("*.sql")}
+    two = [sql for name, sql in EVERY_STATEMENT if name.startswith("6.2_")]
+    assert [re.search(r"^CREATE \w+", sql, re.MULTILINE).group() for sql in two] == ["CREATE CONNECTION", "CREATE TOOL"]
+
+
+def test_every_output_table_and_lab_object_is_one_use_cases_and_only_remediation_decisions_is_shared():
+    from scripts.common.lab_objects import LAB_OBJECT_NAMES
+
+    assert tuple(reset.USE_CASES) == USE_CASES
+    tables = [table for case in reset.USE_CASES.values() for table in case.tables]
+    assert sorted(tables) == sorted(set(OUTPUT_TOPICS) - {"remediation_decisions"})
+    shared = {name: case.shares for name, case in reset.USE_CASES.items() if case.shares}
+    assert shared == {"web-gateway": ("remediation_decisions",), "payments": ("remediation_decisions",)}
+    assert sorted(o for case in reset.USE_CASES.values() for o in case.objects) == sorted(LAB_OBJECT_NAMES)
+
+
+@pytest.mark.parametrize("use_case", USE_CASES)
+def test_a_use_case_targets_its_own_statements_among_every_statement_in_sql(use_case):
+    assert {name for name, sql in EVERY_STATEMENT if is_target(sql, use_case)} == SCOPED_TARGETS[use_case]
+
+
+def test_without_a_use_case_every_use_cases_statements_are_targets_and_one_that_names_no_agent_too():
+    every_use_case = set().union(*SCOPED_TARGETS.values())
+    assert {name for name, sql in EVERY_STATEMENT if is_target(sql)} == every_use_case | {"decisions-of-no-agent"}
+
+
+@pytest.mark.parametrize(
+    ("path", "owner"),
+    [("4.3_insert_release_agent.sql", "web-gateway"), ("4.3_insert_health_agent.sql", "payments")],
+)
+def test_each_4_3_insert_goes_to_the_use_case_of_the_agent_it_names_and_no_other(path, owner):
+    sql = (ROOT / "sql" / owner / path).read_text()
+    assert [use_case for use_case in USE_CASES if is_target(sql, use_case)] == [owner]
+
+
+@pytest.mark.parametrize(
+    "sql", [AGENT, "INSERT INTO remediation_decisions SELECT * FROM t, LATERAL TABLE(AI_RUN_AGENT('mine', 'x', 1))"]
+)
+def test_an_insert_into_remediation_decisions_that_names_neither_agent_is_no_use_cases(sql):
+    # Its decisions could be anyone's, so a scoped reset leaves it; the plain reset still deletes it.
+    assert [use_case for use_case in USE_CASES if is_target(sql, use_case)] == []
+    assert is_target(sql)
+
+
+@pytest.mark.parametrize("use_case", USE_CASES)
+def test_the_progress_insert_is_never_a_use_cases_target(use_case):
+    assert not is_target(PROGRESS_INSERT, use_case)
+    assert not is_target(PROGRESS_INSERT[PROGRESS_INSERT.index("INSERT INTO") :], use_case)
+
+
+_TS = {"type": "long", "logicalType": "local-timestamp-millis"}  # a TIMESTAMP(3) (D-027)
+# remediation_decisions' key as Confluent Cloud registers it from sql/sink_remediation_decisions.sql:
+# the primary key's columns, in order (D-076).
+DECISIONS_KEY_SCHEMA = {
+    "type": "record",
+    "name": "remediation_decisions_key",
+    "namespace": "org.apache.flink.avro.generated.record",
+    "fields": [{"name": "window_end", "type": _TS}, {"name": "service_name", "type": "string"}],
+}
+W1, W2, W3 = (datetime(2026, 12, 8, 10, 0, s) for s in (0, 10, 20))  # naive: TIMESTAMP(3)s
+
+
+@pytest.fixture
+def registry() -> SchemaRegistryClient:
+    sr = SchemaRegistryClient.new_client({"url": "mock://"})
+    sr.register_schema("remediation_decisions-key", Schema(json.dumps(DECISIONS_KEY_SCHEMA), "AVRO"))
+    return sr
+
+
+def decision_key(sr, service: str, window_end: datetime) -> bytes:
+    """A remediation_decisions key as Flink writes it: Avro, after the magic byte and the schema id."""
+    ser = AvroSerializer(sr, schema_str=None, conf={"auto.register.schemas": False, "use.latest.version": True})
+    key = {"window_end": window_end, "service_name": service}
+    return ser(key, SerializationContext("remediation_decisions", MessageField.KEY))
+
+
+@pytest.mark.parametrize("use_case", USE_CASES)
+def test_a_scoped_reset_deletes_its_statements_and_leaves_every_other_one(run, registry, use_case):
+    h = run(statements=[statement(name, sql) for name, sql in EVERY_STATEMENT], use_case=use_case, registry=registry)
+    assert deleted(h) == SCOPED_TARGETS[use_case]
+    assert set(h.session.statements) == {name for name, _ in EVERY_STATEMENT} - SCOPED_TARGETS[use_case]
+
+
+@pytest.mark.parametrize(
+    ("use_case", "drops"),
+    [
+        ("web-gateway", ["DROP AGENT IF EXISTS `release_agent`;"]),
+        ("payments", ["DROP AGENT IF EXISTS `health_agent`;"]),
+        ("checkout", ["DROP AGENT IF EXISTS `ticket_classifier`;", "DROP AGENT IF EXISTS `ticket_responder`;"]),
+        (
+            # D-070's order: the agent uses the tool, and the tool the connection.
+            "code-security",
+            [
+                "DROP AGENT IF EXISTS `security_agent`;",
+                "DROP TOOL IF EXISTS `patch_agent_tool`;",
+                "DROP CONNECTION IF EXISTS `patch_agent_connection`;",
+            ],
+        ),
+    ],
+)
+def test_a_scoped_reset_drops_its_own_objects_in_order(run, registry, use_case, drops):
+    assert run(use_case=use_case, registry=registry).session.submitted == drops
+
+
+@pytest.mark.parametrize(
+    ("use_case", "emptied"),
+    [
+        ("web-gateway", ["service_error_rate"]),
+        ("payments", ["service_health"]),
+        ("checkout", ["p1_tickets", "ticket_triage"]),
+        ("code-security", ["critical_cves"]),
+    ],
+)
+def test_a_scoped_reset_empties_its_own_append_topics_only(run, registry, use_case, emptied):
+    assert run(use_case=use_case, registry=registry).admin.emptied == emptied
+
+
+@pytest.mark.parametrize(
+    ("use_case", "table"), [("checkout", "ticket_decisions"), ("code-security", "patch_decisions")]
+)
+def test_checkout_and_code_security_tombstone_every_live_key_of_their_decision_table(run, registry, use_case, table):
+    # Raw keys, not Avro: these two own their tables, so nothing is decoded.
+    records = {topic: [(f"{topic}-a".encode(), b"decision")] for topic in DECISION_TOPICS}
+    records[table] += [(f"{table}-b".encode(), b"decision"), (f"{table}-gone".encode(), None)]
+    h = run(use_case=use_case, records=records, registry=registry)
+    assert h.kafka.produced == [(table, 0, f"{table}-a".encode(), None), (table, 0, f"{table}-b".encode(), None)]
+
+
+@pytest.mark.parametrize(("use_case", "other"), [("web-gateway", "payments"), ("payments", "web-gateway")])
+def test_web_gateway_and_payments_tombstone_only_their_own_live_keys_in_remediation_decisions(
+    run, registry, capsys, use_case, other
+):
+    mine = [decision_key(registry, use_case, w) for w in (W1, W2)]
+    mine_gone = decision_key(registry, use_case, W3)
+    theirs = [decision_key(registry, other, w) for w in (W1, W3)]
+    records = {
+        "remediation_decisions": [
+            (mine[0], b"decision"),
+            (theirs[0], b"decision"),
+            (mine_gone, b"decision"),
+            (mine_gone, None),  # an earlier reset deleted it
+            (mine[1], b"decision"),
+            (theirs[1], b"decision"),
+        ],
+        "ticket_decisions": [(b"t", b"decision")],
+        "patch_decisions": [(b"p", b"decision")],
+    }
+    h = run(use_case=use_case, records=records, registry=registry)
+    # Byte for byte the keys Flink wrote: they are decoded only to choose.
+    assert h.kafka.produced == [("remediation_decisions", 0, key, None) for key in mine]
+    assert (
+        f"  Topic remediation_decisions: 2 key(s) of {use_case} tombstoned, 1 already were, "
+        "2 of other services left alone\n" in capsys.readouterr().out
+    )
+
+
+def test_a_key_that_does_not_decode_is_a_problem_and_nothing_in_that_topic_is_tombstoned(
+    install_fakes, registry, capsys
+):
+    h = install_fakes(reset, topics=DECISION_TOPICS, registry=registry)
+    h.kafka.add("remediation_decisions", decision_key(registry, "payments", W1), b"decision")
+    h.kafka.add("remediation_decisions", b"not avro", b"decision")
+    [problem] = tombstone_topics({}, ("remediation_decisions",), "Deleting...", service_name="payments")
+    assert problem.startswith("could not tombstone remediation_decisions (")
+    assert h.kafka.produced == []
+    assert "  Topic remediation_decisions: failed (" in capsys.readouterr().out
+
+
+def test_a_scoped_reset_deletes_then_drops_then_tombstones_then_empties(run, registry):
+    records = {"remediation_decisions": [(decision_key(registry, "web-gateway", W1), b"decision")]}
+    release = (ROOT / "sql/web-gateway/4.3_insert_release_agent.sql").read_text()
+    h = run(
+        statements=[statement("errors", ERRORS), statement("release", release)],
+        records=records,
+        use_case="web-gateway",
+        registry=registry,
+    )
+    assert [kind for kind, _ in h.events] == ["deleted", "deleted", "tombstoned", "emptied"]
+    assert h.session.submitted == ["DROP AGENT IF EXISTS `release_agent`;"]
+
+
+@pytest.mark.parametrize("use_case", USE_CASES)
+def test_a_scoped_reset_leaves_the_sources_the_progress_insert_and_its_table_alone(run, registry, use_case):
+    h = run(
+        statements=[statement("insert-progress", PROGRESS_INSERT)],
+        topics=(*SOURCE_TOPICS, *OUTPUT_TOPICS, PROGRESS_TOPIC),
+        records={PROGRESS_TOPIC: [(b"web-gateway", b"score")], "answer_key": [(b"INC0042", b"incident")]},
+        use_case=use_case,
+        registry=registry,
+    )
+    assert deleted(h) == set()
+    assert not set(h.admin.emptied) & {*SOURCE_TOPICS, PROGRESS_TOPIC}
+    assert h.kafka.produced == []
+
+
+def test_a_scoped_reset_says_whose_statements_it_deletes(run, registry, capsys):
+    run(statements=[statement("responder", RESPONDER)], use_case="checkout", registry=registry)
+    run(use_case="web-gateway", registry=registry)
+    out = " ".join(capsys.readouterr().out.split())
+    assert (
+        "Deleting 1 checkout statement(s) that write p1_tickets, ticket_triage or ticket_decisions, or use "
+        "ticket_classifier or ticket_responder:" in out
+    )
+    assert "No web-gateway statement writes service_error_rate, or uses release_agent." in out
+
+
+def test_a_stuck_scoped_reset_says_to_run_it_again_with_its_use_case(install_fakes, monkeypatch, capsys):
+    monkeypatch.setattr(reset, "WAIT_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(reset, "POLL_SECONDS", 0.01)
+    h = install_fakes(reset, statements=[statement("errors", ERRORS)], stuck=("errors",), topics=OUTPUT_TOPICS)
+    with pytest.raises(SystemExit) as exit_:
+        reset.main(["--creds", h.card, "--use-case", "web-gateway"])
+    assert exit_.value.code == 1
+    assert h.session.submitted == [] and h.admin.emptied == []
+    assert "then run `uv run reset --use-case web-gateway` again" in capsys.readouterr().out
+
+
+# The files the scoped next steps name, in lab order: CREATE before INSERT.
+SCOPED_FILES = {
+    "web-gateway": ("2.2_service_error_rate.sql", "4.2_release_agent.sql", "4.3_insert_release_agent.sql"),
+    "payments": ("2.5_service_health.sql", "4.2_health_agent.sql", "4.3_insert_health_agent.sql"),
+    "checkout": (
+        "5.1_p1_tickets.sql",
+        "5.2_ticket_classifier.sql",
+        "5.2_insert_ticket_classifier.sql",
+        "5.3_ticket_responder.sql",
+        "5.3_insert_ticket_responder.sql",
+    ),
+    "code-security": (
+        "6.1_critical_cves.sql",
+        "6.2_patch_agent_tool.sql",
+        "6.3_security_agent.sql",
+        "6.4_insert_security_agent.sql",
+    ),
+}
+
+
+@pytest.mark.parametrize("use_case", USE_CASES)
+def test_the_scoped_next_steps_name_the_use_case_its_files_in_lab_order_and_its_score(run, registry, capsys, use_case):
+    run(use_case=use_case, registry=registry)
+    out = capsys.readouterr().out
+    tail = out[out.index("Next, run") :]
+    flat = " ".join(tail.split())
+    assert f"Next, run {use_case}'s statements again" in flat and "CREATE before INSERT" in flat
+    steps = [tail.index(f) for f in SCOPED_FILES[use_case]]
+    assert steps == sorted(steps)
+    named = set(re.findall(r"\b\d\.\d_\w+\.sql\b", tail))
+    assert named == set(SCOPED_FILES[use_case])  # and no other use case's
+    assert all(any((ROOT / "sql").rglob(name)) for name in named)
+    # Decision 17: its row in the score drops back, then climbs as the replay comes through.
+    assert f"The {use_case} row in the score drops back" in flat and "climb" in flat
+
+
+def test_the_code_security_next_steps_want_the_patch_agent_up_before_6_2(run, registry, capsys):
+    run(use_case="code-security", registry=registry)
+    out = capsys.readouterr().out
+    tail = out[out.index("Next, run") :]
+    assert tail.index("uv run patch-agent") < tail.index("6.2_patch_agent_tool.sql")
+    assert "6.4 writes FAILED for every replayed finding" in " ".join(tail.split())
+
+
+# --- a shared environment: the platform team's connection stays (D-079) ----------------------------
+
+# Lab 6.2's connection as the shared root's Terraform runs it (statements.tf): its fixed name
+# (D-077), no comments, and the presenter's tunnel URL in place of the placeholder.
+TERRAFORM_CONNECTION = (
+    "create-patch-agent-connection",
+    "CREATE CONNECTION `patch_agent_connection`\nWITH (\n  'type' = 'a2a',\n"
+    "  'endpoint' = 'https://patch-agent.example.com',\n  'username' = 'workshop',\n  'password' = 'workshop'\n);\n",
+)
+LAB_CONNECTION = "6.2_patch_agent_tool.sql#1"  # the lab's own CREATE CONNECTION, as pasted
+
+
+def test_a_shared_environment_changes_code_security_only_and_only_its_connection_and_next_steps():
+    for use_case, case in reset.USE_CASES.items():
+        assert reset.scope(use_case, shared=False) == case
+        shared = reset.scope(use_case, shared=True)
+        assert (shared.tables, shared.shares) == (case.tables, case.shares)
+        if use_case != "code-security":
+            assert shared == case
+    shared = reset.scope("code-security", shared=True)
+    assert shared.objects == ("security_agent", "patch_agent_tool")
+    assert shared.next_steps != reset.USE_CASES["code-security"].next_steps
+
+
+def test_in_a_shared_environment_code_security_targets_everything_of_its_own_but_the_connection():
+    # 6.2's CREATE TOOL names the connection too, but it is code-security's by the tool it creates.
+    # A statement whose only lab object is the connection, Terraform's or one a teammate pasted, stays.
+    every = [*EVERY_STATEMENT, TERRAFORM_CONNECTION]
+    targets = {name for name, sql in every if is_target(sql, "code-security", shared=True)}
+    assert targets == SCOPED_TARGETS["code-security"] - {LAB_CONNECTION}
+    assert "6.2_patch_agent_tool.sql#2" in targets
+
+
+def test_in_a_per_developer_environment_code_security_still_targets_the_connection():
+    every = [*EVERY_STATEMENT, TERRAFORM_CONNECTION]
+    for shared in ({}, {"shared": False}):
+        targets = {name for name, sql in every if is_target(sql, "code-security", **shared)}
+        assert targets == SCOPED_TARGETS["code-security"] | {TERRAFORM_CONNECTION[0]}
+
+
+@pytest.mark.parametrize("use_case", ["web-gateway", "payments", "checkout"])
+def test_a_shared_environment_targets_the_same_statements_for_every_other_use_case(use_case):
+    every = [*EVERY_STATEMENT, TERRAFORM_CONNECTION]
+    assert {name for name, sql in every if is_target(sql, use_case, shared=True)} == SCOPED_TARGETS[use_case]
+
+
+def _code_security_statements() -> list[dict]:
+    """Terraform's completed CREATE CONNECTION, then the team's 6.1 to 6.4 (6.2's CREATE TOOL only, as
+    the shared README says), and one statement of another use case."""
+    mine = [statement(name, sql) for name, sql in EVERY_STATEMENT if name in SCOPED_TARGETS["code-security"]]
+    return [
+        statement(*TERRAFORM_CONNECTION, phase="COMPLETED"),
+        *(st for st in mine if st["name"] != LAB_CONNECTION),
+        statement("responder", RESPONDER),
+    ]
+
+
+def test_a_shared_code_security_reset_leaves_terraforms_connection_and_its_statement(run, registry, capsys):
+    h = run(statements=_code_security_statements(), use_case="code-security", shared=True, registry=registry)
+    assert deleted(h) == SCOPED_TARGETS["code-security"] - {LAB_CONNECTION}
+    assert set(h.session.statements) == {"create-patch-agent-connection", "responder"}
+    assert h.session.submitted == ["DROP AGENT IF EXISTS `security_agent`;", "DROP TOOL IF EXISTS `patch_agent_tool`;"]
+    out = capsys.readouterr().out
+    flat = " ".join(out.split())
+    assert (
+        "Deleting 4 code-security statement(s) that write critical_cves or patch_decisions, or use "
+        "security_agent or patch_agent_tool:" in flat
+    )
+    positions = [
+        out.index("Dropping lab 6.2's tool...\n"),
+        out.index("  patch_agent_tool: dropped"),
+        out.index("  patch_agent_connection: kept"),
+    ]
+    assert positions == sorted(positions)
+    assert "Terraform" in out[positions[-1] :].splitlines()[0]
+    # Everything else is the scoped reset's: its append topic emptied, its decisions tombstoned.
+    assert h.admin.emptied == ["critical_cves"]
+
+
+def test_a_per_developer_code_security_reset_still_deletes_the_connection_and_drops_it(run, registry):
+    h = run(statements=_code_security_statements(), use_case="code-security", registry=registry)
+    assert deleted(h) == (SCOPED_TARGETS["code-security"] - {LAB_CONNECTION}) | {"create-patch-agent-connection"}
+    assert set(h.session.statements) == {"responder"}
+    assert h.session.submitted[-1] == "DROP CONNECTION IF EXISTS `patch_agent_connection`;"
+
+
+def test_the_shared_code_security_next_steps_say_the_connection_stays_and_to_run_only_6_2s_tool(run, registry, capsys):
+    run(use_case="code-security", shared=True, registry=registry)
+    out = capsys.readouterr().out
+    tail = out[out.index("Next, run") :]
+    flat = " ".join(tail.split())
+    steps = [tail.index(f) for f in SCOPED_FILES["code-security"]]
+    assert steps == sorted(steps)
+    assert "patch_agent_connection stays" in flat and "CREATE TOOL" in flat
+    assert "6.2's connection and tool" not in flat
+    assert "presenter" in flat  # whose patch agent it is
+    # The rest is every scoped reset's.
+    assert "The code-security row in the score drops back" in flat
+
+
+def test_the_per_developer_code_security_next_steps_are_as_before(run, registry, capsys):
+    run(use_case="code-security", registry=registry)
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "6.2's connection and tool with its tunnel URL (6.2_patch_agent_tool.sql)" in flat
+    assert "patch_agent_connection stays" not in flat
+
+
+def test_help_lists_use_case_and_its_four_values(capsys):
+    with pytest.raises(SystemExit) as exit_:
+        reset.main(["--help"])
+    assert exit_.value.code == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert "--use-case {web-gateway,payments,checkout,code-security}" in out
+
+
+def test_an_unknown_use_case_is_rejected_with_the_four_choices(capsys):
+    with pytest.raises(SystemExit) as exit_:
+        reset.main(["--use-case", "nonsense"])
+    assert exit_.value.code == 2
+    err = capsys.readouterr().err
+    assert "--use-case" in err and "invalid choice" in err and "nonsense" in err
+    assert all(use_case in err for use_case in USE_CASES)

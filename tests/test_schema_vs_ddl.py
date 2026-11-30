@@ -1,7 +1,7 @@
 """The .avsc copies in schemas/ must not drift from the source-table DDL in sql/.
 
-The DDL files (sql/source_*.sql) are the single source of truth for the schemas.
-This test fails if a column is added/removed/retyped in the DDL without the matching
+The DDL files (source_*.sql, in sql/ or a service folder under it) are the single source of
+truth for the schemas. This test fails if a column is added/removed/retyped in the DDL without the matching
 change to the .avsc copy used by --dry-run and tests. It compares field names and
 base types (ignoring nullability, which the DDL leaves implicit).
 
@@ -31,6 +31,13 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _sql(name: str) -> str:
+    """A sql/ file by its name, which is unique across sql/ and its service folders."""
+    (path,) = (ROOT / "sql").rglob(name)
+    return path.read_text()
+
 
 # (DDL, value .avsc, key .avsc or None)
 PAIRS = [
@@ -190,7 +197,7 @@ def test_the_cve_and_answer_key_tables_take_support_tickets_options(table):
     # The same WITH options, bucket and 5 s watermark as support_tickets; no key columns. The
     # answer key keeps the options of the three answer keys it replaced (D-076).
     def tail(name):
-        sql = (ROOT / f"sql/source_{name}.sql").read_text()
+        sql = _sql(f"source_{name}.sql")
         return sql[sql.index("  WATERMARK") :]
 
     assert tail(table) == tail("support_tickets")
@@ -232,7 +239,7 @@ def _without_the_key(ddl: str, table: str) -> str:
 
 @pytest.mark.parametrize("table", sorted(DECISION_KEYS))
 def test_each_decisions_table_is_keyed_by_its_leading_columns(table):
-    sql = (ROOT / f"sql/sink_{table}.sql").read_text()
+    sql = _sql(f"sink_{table}.sql")
     assert _primary_key(sql) == DECISION_KEYS[table]
     assert list(_ddl_columns(sql))[: len(DECISION_KEYS[table])] == DECISION_KEYS[table]
     # Delete cleanup stays, as on service_deployments: reset-all empties every topic with
@@ -248,7 +255,7 @@ def test_remediation_decisions_takes_service_healths_options_with_its_key():
 
     sql = _without_the_key((ROOT / "sql/sink_remediation_decisions.sql").read_text(), "remediation_decisions")
     assert "WATERMARK" not in sql
-    assert options(sql) == options((ROOT / "sql/sink_service_health.sql").read_text())
+    assert options(sql) == options((ROOT / "sql/payments/sink_service_health.sql").read_text())
 
 
 TICKET_COLUMNS = [
@@ -265,9 +272,9 @@ TICKET_COLUMNS = [
 def test_the_ticket_output_tables_carry_the_ticket_then_the_verdict():
     # D-068, spec decisions 15 and 16: p1_tickets is the ticket as it came in; ticket_triage
     # adds the classifier's verdict, so the responder reads one table without a join.
-    p1 = _ddl_columns((ROOT / "sql/sink_p1_tickets.sql").read_text())
+    p1 = _ddl_columns((ROOT / "sql/checkout/sink_p1_tickets.sql").read_text())
     assert list(p1.items()) == TICKET_COLUMNS
-    triage = _ddl_columns((ROOT / "sql/sink_ticket_triage.sql").read_text())
+    triage = _ddl_columns((ROOT / "sql/checkout/sink_ticket_triage.sql").read_text())
     assert list(triage.items()) == [
         *TICKET_COLUMNS,
         ("severity", "string"),
@@ -282,15 +289,15 @@ def test_the_ticket_output_tables_take_support_tickets_options(table):
     # read-uncommitted, so the classifier never waits about a minute for a commit (D-063), and
     # neither does the wall for a ticket decision (D-073). ticket_decisions adds its key
     # (D-076), and nothing else.
-    def tail(path):
-        sql = (ROOT / path).read_text()
+    def tail(name):
+        sql = _sql(name)
         return sql[sql.index("  WATERMARK") :]
 
-    assert _without_the_key(tail(f"sql/sink_{table}.sql"), table) == tail("sql/source_support_tickets.sql")
+    assert _without_the_key(tail(f"sink_{table}.sql"), table) == tail("source_support_tickets.sql")
 
 
 def test_the_verdict_is_never_null_and_names_its_three_values():
-    sql = (ROOT / "sql/sink_ticket_triage.sql").read_text()
+    sql = (ROOT / "sql/checkout/sink_ticket_triage.sql").read_text()
     line = re.search(r"^\s+`severity` (.+)$", sql, re.MULTILINE).group(1)
     assert line.startswith("STRING NOT NULL COMMENT ")
     for value in ("HIGH", "LOW", "INVALID"):
@@ -320,7 +327,7 @@ def test_ticket_decisions_carries_the_ticket_then_the_decision():
     # D-073: lab 5.3's own table. The ticket's time, id, source and subject, typed as
     # ticket_triage has them, then the responder's decision, which is never null. A ticket has
     # no window, agent, trigger or target, and service_name and priority never change.
-    sql = (ROOT / "sql/sink_ticket_decisions.sql").read_text()
+    sql = (ROOT / "sql/checkout/sink_ticket_decisions.sql").read_text()
     columns = _ddl_columns(sql)
     assert list(columns.items()) == [
         ("event_time", "local-timestamp-millis"),
@@ -331,7 +338,7 @@ def test_ticket_decisions_carries_the_ticket_then_the_decision():
         ("reason", "string"),
         ("raw_response", "string"),
     ]
-    triage = _ddl_columns((ROOT / "sql/sink_ticket_triage.sql").read_text())
+    triage = _ddl_columns((ROOT / "sql/checkout/sink_ticket_triage.sql").read_text())
     for column in ("event_time", "ticket_id", "source", "subject"):
         assert columns[column] == triage[column], column
     assert _not_null_columns(sql) == ["action"]
@@ -341,7 +348,7 @@ def test_ticket_decisions_carries_the_ticket_then_the_decision():
 
 
 def test_critical_cves_is_the_finding_as_it_came_in():
-    sql = (ROOT / "sql/sink_critical_cves.sql").read_text()
+    sql = (ROOT / "sql/code-security/sink_critical_cves.sql").read_text()
     assert list(_ddl_columns(sql).items()) == FINDING_COLUMNS
     assert _not_null_columns(sql) == []
     # The column comments say only lab 6.1's critical findings belong here.
@@ -350,7 +357,7 @@ def test_critical_cves_is_the_finding_as_it_came_in():
 
 
 def test_patch_decisions_carries_the_finding_then_the_decision_then_the_patch():
-    sql = (ROOT / "sql/sink_patch_decisions.sql").read_text()
+    sql = (ROOT / "sql/code-security/sink_patch_decisions.sql").read_text()
     assert list(_ddl_columns(sql).items()) == [
         ("event_time", "local-timestamp-millis"),
         ("finding_id", "string"),
@@ -376,7 +383,7 @@ def test_patch_decisions_carries_the_finding_then_the_decision_then_the_patch():
     [("action", ("PATCH", "DISMISS", "INVALID")), ("patch_status", ("PATCHED", "FAILED", "N/A"))],
 )
 def test_the_decision_and_the_patch_status_name_their_three_values(column, values):
-    sql = (ROOT / "sql/sink_patch_decisions.sql").read_text()
+    sql = (ROOT / "sql/code-security/sink_patch_decisions.sql").read_text()
     line = re.search(rf"^\s+`{column}` (.+)$", sql, re.MULTILINE).group(1)
     assert line.startswith("STRING NOT NULL COMMENT ")
     for value in values:
@@ -389,16 +396,16 @@ def test_the_cve_output_tables_take_support_tickets_options(table):
     # so the security agent never waits about a minute for a commit (D-063), delete cleanup,
     # 24 h, one bucket, and a 5 s watermark on event_time. patch_decisions adds its key
     # (D-076), and nothing else.
-    def tail(path):
-        sql = (ROOT / path).read_text()
+    def tail(name):
+        sql = _sql(name)
         return sql[sql.index("  WATERMARK") :]
 
-    assert _without_the_key(tail(f"sql/sink_{table}.sql"), table) == tail("sql/sink_p1_tickets.sql")
+    assert _without_the_key(tail(f"sink_{table}.sql"), table) == tail("sink_p1_tickets.sql")
 
 
 @pytest.mark.parametrize("table", ["critical_cves", "patch_decisions"])
 def test_every_cve_output_column_has_a_comment_without_an_apostrophe(table):
-    sql = (ROOT / f"sql/sink_{table}.sql").read_text()
+    sql = _sql(f"sink_{table}.sql")
     body = sql[sql.index("CREATE TABLE") :]
     columns = [ln for ln in body.splitlines() if _COLUMN.match(ln)]
     assert columns and all(" COMMENT '" in ln for ln in columns)

@@ -1,7 +1,7 @@
 -- Source table: service_metrics (append-only, one metrics sample per metric service per second)
 --
 -- SINGLE SOURCE OF TRUTH for the service_metrics schema. The platform team's
--- Terraform (platform-team/modules/developer/statements.tf) creates this table;
+-- Terraform (platform-team/modules/workshop_stack/statements.tf) creates this table;
 -- the generator (opsgen) and the dashboard (ops-wall) serialize/deserialize
 -- against whatever schema Flink registers in Schema Registry from this DDL. The
 -- .avsc copy in schemas/ is for --dry-run and the schema-vs-DDL drift test only
@@ -12,7 +12,7 @@
 -- D-068). Each row sums up its one-second slice of time (D-058). An incident changes the
 -- values, never the number of rows. There is no primary key and no version/replica columns here on
 -- purpose: a metrics sample does not know which deployment served the requests it
--- counts. That is why the walkthrough joins this to service_deployments (temporal join).
+-- counts. That is why labs 2.2 and 2.5 join this to service_deployments (temporal join).
 -- event_time is the end of the second (tick + 999 ms), after a deploy record on the
 -- same tick, so the join gives that second the new version. The Kafka message key is
 -- the raw service name string (no registered key schema), mirroring the reference

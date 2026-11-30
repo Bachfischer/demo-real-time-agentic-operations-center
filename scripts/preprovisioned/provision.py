@@ -9,6 +9,9 @@ and a Schema Registry key over REST, writes the credential card, and verifies th
 fourteen tables and `llm_textgen_model` exist. Key IDs are recorded in deployment.env the moment
 each exists; a run that stops before the card is written deletes the keys it minted, so
 a premature run never burns a Global-key slot.
+
+In a shared environment (team pools beside the platform pool, D-079) the card says so, and
+the deploy neither offers nor suggests the generator: the presenter runs the only one.
 """
 
 from __future__ import annotations
@@ -22,7 +25,7 @@ from dotenv import dotenv_values
 
 from scripts.common import card as card_mod
 from scripts.common import deployment_meta as meta
-from scripts.common.credentials import set_active_card
+from scripts.common.credentials import is_shared_env, set_active_card
 from scripts.common.flink import FlinkSession, list_tables, model_exists
 from scripts.common.login_checks import confluent_logged_in
 from scripts.common.topics import OUTPUT_TOPICS, PROGRESS_TOPIC, SOURCE_TOPICS
@@ -79,6 +82,23 @@ def _reusable_card(root: Path) -> Path | None:
     return card_path
 
 
+def _refuse_another_environment(root: Path, wanted: str | None) -> None:
+    # A re-run reuses the card and never chooses again, so an --environment naming another
+    # environment would be ignored without a word; minting anew would quietly swap a working
+    # card for one elsewhere. `destroy` first makes the switch a decision.
+    saved = meta.load_meta(root)
+    card_path = root / saved[meta.KEY_CARD] if saved.get(meta.KEY_CARD) else None
+    if not wanted or card_path is None or not card_path.is_file():
+        return
+    card = {k: v or "" for k, v in dotenv_values(card_path).items()}
+    env_id, env_name = card.get("AIOPS_ENVIRONMENT_ID", ""), card.get("AIOPS_CATALOG", "")
+    if not env_id or wanted in (env_id, env_name):
+        return
+    print(f"\nError: your card points at {env_name} ({env_id}), not {wanted}; run `uv run destroy` first.")
+    print("  A re-run keeps the card's environment, so --environment can't switch it.")
+    sys.exit(1)
+
+
 # --- minting -------------------------------------------------------------------------
 
 
@@ -125,6 +145,7 @@ def _outputs(env, found, user_id, global_key, kafka_key, sr_key) -> dict:
         "cluster_bootstrap": found.cluster_bootstrap,
         "compute_pool_id": found.compute_pool_id,
         "flink_rest_endpoint": found.flink_rest_endpoint,
+        "shared_env": found.shared,
         "flink_api_key": global_key[0],
         "flink_api_secret": global_key[1],
         "rtce_api_key": global_key[0],
@@ -142,14 +163,14 @@ def _outputs(env, found, user_id, global_key, kafka_key, sr_key) -> dict:
     }
 
 
-def _mint(root: Path, saved: dict, old: dict) -> Path:
+def _mint(root: Path, saved: dict, old: dict, wanted: str | None) -> Path:
     print("\nMinting your Global key with the Confluent CLI...")
     auth = keys.mint_global_key(previous=old.get(meta.KEY_GLOBAL_KEY_ID, ""))
     minted: dict[str, str] = {}
     _record(root, minted, meta.KEY_GLOBAL_KEY_ID, auth[0])
     print(f"  Global key:   {auth[0]}")
     try:
-        card_path = _build(root, auth, minted, saved)
+        card_path = _build(root, auth, minted, saved, wanted)
     except requests.RequestException as e:
         _roll_back(root, auth, minted, old)
         print(f"\nError: could not reach the Confluent Cloud API: {e}")
@@ -161,7 +182,7 @@ def _mint(root: Path, saved: dict, old: dict) -> Path:
     return card_path
 
 
-def _build(root: Path, auth: tuple[str, str], minted: dict, saved: dict) -> Path:
+def _build(root: Path, auth: tuple[str, str], minted: dict, saved: dict, wanted: str | None) -> Path:
     print("  Waiting for it to become active (a new key can take a couple of minutes)...")
     if not keys.wait_until(lambda: keys.key_exists(auth, auth[0])):
         print(f"\nError: your new Global key still isn't accepted after {keys.PROPAGATION_TIMEOUT}s. Re-run shortly.")
@@ -173,7 +194,7 @@ def _build(root: Path, auth: tuple[str, str], minted: dict, saved: dict) -> Path
     print(f"  User:         {user_id}")
     email = lookup.user_email(*auth, user_id) or "your-email@example.com"
 
-    choice = lookup.choose_environment(envs, email)
+    choice = lookup.choose_environment(envs, email, wanted)
     env = choice.env or _pick(choice.candidates)
     print(f"  Environment:  {env.name} ({env.id})")
     meta.save_meta(
@@ -191,6 +212,8 @@ def _build(root: Path, auth: tuple[str, str], minted: dict, saved: dict) -> Path
     meta.save_meta(root, **{meta.KEY_REGION: found.region})
     print(f"  Cluster:      {found.cluster_name} ({found.cluster_id}), {found.cloud} {found.region}")
     print(f"  Flink pool:   {lookup.POOL_NAME} ({found.compute_pool_id})")
+    if found.shared:
+        print("  Shared:       yes, it has team pools beside the platform pool")
 
     print("\nMinting your Kafka and Schema Registry keys...")
     kafka = keys.create_api_key(auth, user_id, found.cluster_id, env.id, "RIVER-OOPS-DEMO-kafka-key")
@@ -267,6 +290,7 @@ def _check_tables(session: FlinkSession) -> bool:
 
 def deploy(args: argparse.Namespace, root: Path) -> None:
     print("\n=== Self-Healing IT workshop — pre-provisioned deploy ===")
+    _refuse_another_environment(root, args.environment)
     if not confluent_logged_in():
         print("\nThis track mints your Global key with the Confluent CLI, as you. Run")
         print("`confluent login` in this terminal (it opens your SSO sign-in), then re-run.")
@@ -279,21 +303,29 @@ def deploy(args: argparse.Namespace, root: Path) -> None:
     else:
         saved = meta.load_meta(root)
         old = meta.recorded_key_ids(root)
-        card_path = _mint(root, saved, old)
+        card_path = _mint(root, saved, old, args.environment)
         print(f"\nCredential card: {card_path.relative_to(root)}  (recorded as AIOPS_CARD in credentials.env)")
 
     ready = _verify_ready(root, card_path)
 
     card = {k: v or "" for k, v in dotenv_values(card_path).items()}
+    # Read from the card, not this run's lookup, so a re-run that reuses a shared card says
+    # the same. A second generator would double every team's source data.
+    shared = is_shared_env(card)
     print("\n=== Ready ===\n")
     print(f"Flink SQL Workspace:  https://confluent.cloud/environments/{card.get('AIOPS_ENVIRONMENT_ID', '')}/flink")
     print(f"  Catalog:  {card.get('AIOPS_CATALOG', '')}   (your environment)")
     print(f"  Database: {card.get('AIOPS_DATABASE', '')}")
-    print("\nStart the generator and leave it running for the whole workshop:")
-    print("  uv run ops-sim")
+    if shared:
+        print("  Pool:     your team's, RIVER-OOPS-DEMO-<team>-pool")
+        print("\nThis is a shared environment: the presenter runs the generator;")
+        print("watch the ops wall on the shared screen.")
+    else:
+        print("\nStart the generator and leave it running for the whole workshop:")
+        print("  uv run ops-sim")
     print("\nTear down when finished:  uv run destroy")
 
-    if ready and not args.automated:
+    if ready and not args.automated and not shared:
         if confirm("\nStart the generator (uv run ops-sim) now?", default=False):
             import subprocess
 

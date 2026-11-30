@@ -31,7 +31,8 @@ from scripts.common.paths import get_project_root
 from scripts.patchagent.executor import PatchAgentExecutor
 from scripts.patchagent.graph import DEFAULT_MAX_DELAY, DEFAULT_MIN_DELAY, build_graph
 
-LAB_FILE = get_project_root() / "sql" / "6.2_patch_agent_tool.sql"
+LAB_PATH = "sql/code-security/6.2_patch_agent_tool.sql"
+LAB_FILE = get_project_root() / LAB_PATH
 PLACEHOLDER = "<your patch-agent URL>"  # the connection's endpoint in lab 6.2
 TEXT = ["text/plain"]
 
@@ -171,14 +172,14 @@ def print_start(console: Console, host: str, port: int, public_url: str | None) 
         console.print(Text(f"Patch Agent, over A2A at {public}/ (and {local})", style="bold"))
         console.print(f"Agent card: {public}/.well-known/agent-card.json")
         console.print()
-        console.print(f"Lab 6.2 (sql/{LAB_FILE.name}) with your URL filled in, ready to paste into a Flink workspace:")
+        console.print(f"Lab 6.2 ({LAB_PATH}) with your URL filled in, ready to paste into a Flink workspace:")
     else:
         console.print(
             Text("Warning: no --public-url, so Confluent Cloud cannot reach this agent.", style="bold yellow")
         )
         console.print(Text(f"Patch Agent, over A2A at {local}", style="bold"))
         console.print()
-        console.print(f"Lab 6.2 (sql/{LAB_FILE.name}), with its placeholder left in:")
+        console.print(f"Lab 6.2 ({LAB_PATH}), with its placeholder left in:")
     console.print()
     console.out(lab_sql(public_url), highlight=False, end="")
     console.print()

@@ -50,6 +50,7 @@ from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer
 from confluent_kafka.serialization import MessageField, SerializationContext
 
+from scripts.common.topic_reader import decode_key
 from scripts.opswall.state import HISTORY_SECONDS, RETAIN_MARGIN_SECONDS, OpsWallState
 
 logger = logging.getLogger("ops-wall.consumer")
@@ -73,21 +74,20 @@ STARTUP_BACKREAD_SECONDS = HISTORY_SECONDS  # read ~10 minutes of history on con
 METRICS_BACKREAD_SECONDS = HISTORY_SECONDS + RETAIN_MARGIN_SECONDS  # ~11 minutes
 POLL_TIMEOUT_SEC = 0.5
 
-IGNORED_ERROR_CODES = frozenset({
-    KafkaError.UNKNOWN_TOPIC_OR_PART,
-    KafkaError._UNKNOWN_TOPIC,
-    KafkaError._UNKNOWN_PARTITION,
-    KafkaError._PARTITION_EOF,
-})
+IGNORED_ERROR_CODES = frozenset(
+    {
+        KafkaError.UNKNOWN_TOPIC_OR_PART,
+        KafkaError._UNKNOWN_TOPIC,
+        KafkaError._UNKNOWN_PARTITION,
+        KafkaError._PARTITION_EOF,
+    }
+)
 
 
 def _need(card: dict[str, str], key: str) -> str:
     v = card.get(key)
     if not v:
-        raise SystemExit(
-            f"Credential card is missing {key}. "
-            "Re-run `uv run deploy --track pre-provisioned`."
-        )
+        raise SystemExit(f"Credential card is missing {key}. Re-run `uv run deploy --track pre-provisioned`.")
     return v
 
 
@@ -96,32 +96,34 @@ def _bootstrap(raw: str) -> str:
 
 
 def _schema_registry(card: dict[str, str]) -> SchemaRegistryClient:
-    return SchemaRegistryClient({
-        "url": _need(card, "AIOPS_SCHEMA_REGISTRY_URL"),
-        "basic.auth.user.info": (
-            f"{_need(card, 'AIOPS_SR_API_KEY')}:{_need(card, 'AIOPS_SR_API_SECRET')}"
-        ),
-    })
+    return SchemaRegistryClient(
+        {
+            "url": _need(card, "AIOPS_SCHEMA_REGISTRY_URL"),
+            "basic.auth.user.info": (f"{_need(card, 'AIOPS_SR_API_KEY')}:{_need(card, 'AIOPS_SR_API_SECRET')}"),
+        }
+    )
 
 
 def _build_consumer(card: dict[str, str], topic: str) -> Consumer:
     """One consumer per topic; fresh group every launch, no offset commits."""
-    return Consumer({
-        "bootstrap.servers": _bootstrap(_need(card, "AIOPS_KAFKA_BOOTSTRAP")),
-        "security.protocol": "SASL_SSL",
-        "sasl.mechanisms": "PLAIN",
-        "sasl.username": _need(card, "AIOPS_KAFKA_API_KEY"),
-        "sasl.password": _need(card, "AIOPS_KAFKA_API_SECRET"),
-        "group.id": f"ops-wall-{topic}-{uuid.uuid4().hex[:8]}",
-        "enable.auto.commit": False,
-        "auto.offset.reset": "latest",  # overridden by explicit assignment below
-        # Flink commits its sink transactions about once a minute; read_committed held
-        # service_health and remediation_decisions back that long. The appliers keep one
-        # record per natural key, so a row an aborted transaction wrote and the replay
-        # rewrote counts once (D-063).
-        "isolation.level": "read_uncommitted",
-        "log_level": 0,  # silence librdkafka's own noise; we route via callbacks
-    })
+    return Consumer(
+        {
+            "bootstrap.servers": _bootstrap(_need(card, "AIOPS_KAFKA_BOOTSTRAP")),
+            "security.protocol": "SASL_SSL",
+            "sasl.mechanisms": "PLAIN",
+            "sasl.username": _need(card, "AIOPS_KAFKA_API_KEY"),
+            "sasl.password": _need(card, "AIOPS_KAFKA_API_SECRET"),
+            "group.id": f"ops-wall-{topic}-{uuid.uuid4().hex[:8]}",
+            "enable.auto.commit": False,
+            "auto.offset.reset": "latest",  # overridden by explicit assignment below
+            # Flink commits its sink transactions about once a minute; read_committed held
+            # service_health and remediation_decisions back that long. The appliers keep one
+            # record per natural key, so a row an aborted transaction wrote and the replay
+            # rewrote counts once (D-063).
+            "isolation.level": "read_uncommitted",
+            "log_level": 0,  # silence librdkafka's own noise; we route via callbacks
+        }
+    )
 
 
 def _assign_from_timestamp(consumer: Consumer, topic: str, since_seconds: float) -> bool:
@@ -159,19 +161,6 @@ def make_deserializer(sr: SchemaRegistryClient) -> AvroDeserializer:
     # schema_str=None + use.latest.version=True resolves the registered schema per
     # subject, same pattern as opsgen/kafka_io.py on the produce side.
     return AvroDeserializer(sr, schema_str=None, conf={"use.latest.version": True})
-
-
-def decode_key(key: bytes | None, topic: str, key_deserializer: AvroDeserializer) -> dict | None:
-    """A message's Avro key as a dict of the table's primary-key columns, or None without one. A
-    primitive string key is a ``service_name`` (``service_deployments``, D-048)."""
-    if key is None:
-        return None
-    key_record = key_deserializer(key, SerializationContext(topic, MessageField.KEY))
-    if isinstance(key_record, dict):
-        return key_record
-    if isinstance(key_record, str):  # a primitive string key schema
-        return {"service_name": key_record}
-    return None
 
 
 def decode_record(
@@ -287,48 +276,138 @@ def start_threads(state: OpsWallState, card: dict[str, str], stop: threading.Eve
     # bar and the time to remediate break); a critical_cves record's is when the security agent's
     # run starts, and a patch_decisions record's when it ends (D-070).
     topics = [
-        (DEPLOYMENTS_TOPIC, state.apply_deployment,
-         lambda c: _assign_from_earliest(c, DEPLOYMENTS_TOPIC), True, False, None),
-        (HEALTH_TOPIC, state.apply_health,
-         lambda c: _assign_from_timestamp(c, HEALTH_TOPIC, STARTUP_BACKREAD_SECONDS), False, False, None),
-        (ERROR_RATE_TOPIC, state.apply_error_rate,
-         lambda c: _assign_from_timestamp(c, ERROR_RATE_TOPIC, STARTUP_BACKREAD_SECONDS), False, False, None),
-        (DECISIONS_TOPIC, state.apply_decision,
-         lambda c: _assign_from_timestamp(c, DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS), True, True,
-         state.delete_decision),
-        (ANSWER_KEY_TOPIC, state.apply_answer_key,
-         lambda c: _assign_from_timestamp(c, ANSWER_KEY_TOPIC, STARTUP_BACKREAD_SECONDS), False, False, None),
-        (METRICS_TOPIC, state.apply_metric,
-         lambda c: _assign_from_timestamp(c, METRICS_TOPIC, METRICS_BACKREAD_SECONDS), False, False, None),
-        (TICKETS_TOPIC, state.apply_ticket,
-         lambda c: _assign_from_timestamp(c, TICKETS_TOPIC, STARTUP_BACKREAD_SECONDS), False, False, None),
-        (P1_TICKETS_TOPIC, state.apply_p1_ticket,
-         lambda c: _assign_from_timestamp(c, P1_TICKETS_TOPIC, STARTUP_BACKREAD_SECONDS), False, True, None),
-        (TRIAGE_TOPIC, state.apply_triage,
-         lambda c: _assign_from_timestamp(c, TRIAGE_TOPIC, STARTUP_BACKREAD_SECONDS), False, True, None),
-        (TICKET_DECISIONS_TOPIC, state.apply_ticket_decision,
-         lambda c: _assign_from_timestamp(c, TICKET_DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS), True, True,
-         state.delete_ticket_decision),
-        (CVE_SCANS_TOPIC, state.apply_finding,
-         lambda c: _assign_from_timestamp(c, CVE_SCANS_TOPIC, STARTUP_BACKREAD_SECONDS), False, False, None),
-        (CRITICAL_CVES_TOPIC, state.apply_critical_cve,
-         lambda c: _assign_from_timestamp(c, CRITICAL_CVES_TOPIC, STARTUP_BACKREAD_SECONDS), False, True, None),
-        (PATCH_DECISIONS_TOPIC, state.apply_patch_decision,
-         lambda c: _assign_from_timestamp(c, PATCH_DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS), True, True,
-         state.delete_patch_decision),
-        (PROGRESS_TOPIC, state.apply_progress,
-         lambda c: _assign_from_earliest(c, PROGRESS_TOPIC), True, False, state.delete_progress),
+        (
+            DEPLOYMENTS_TOPIC,
+            state.apply_deployment,
+            lambda c: _assign_from_earliest(c, DEPLOYMENTS_TOPIC),
+            True,
+            False,
+            None,
+        ),
+        (
+            HEALTH_TOPIC,
+            state.apply_health,
+            lambda c: _assign_from_timestamp(c, HEALTH_TOPIC, STARTUP_BACKREAD_SECONDS),
+            False,
+            False,
+            None,
+        ),
+        (
+            ERROR_RATE_TOPIC,
+            state.apply_error_rate,
+            lambda c: _assign_from_timestamp(c, ERROR_RATE_TOPIC, STARTUP_BACKREAD_SECONDS),
+            False,
+            False,
+            None,
+        ),
+        (
+            DECISIONS_TOPIC,
+            state.apply_decision,
+            lambda c: _assign_from_timestamp(c, DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS),
+            True,
+            True,
+            state.delete_decision,
+        ),
+        (
+            ANSWER_KEY_TOPIC,
+            state.apply_answer_key,
+            lambda c: _assign_from_timestamp(c, ANSWER_KEY_TOPIC, STARTUP_BACKREAD_SECONDS),
+            False,
+            False,
+            None,
+        ),
+        (
+            METRICS_TOPIC,
+            state.apply_metric,
+            lambda c: _assign_from_timestamp(c, METRICS_TOPIC, METRICS_BACKREAD_SECONDS),
+            False,
+            False,
+            None,
+        ),
+        (
+            TICKETS_TOPIC,
+            state.apply_ticket,
+            lambda c: _assign_from_timestamp(c, TICKETS_TOPIC, STARTUP_BACKREAD_SECONDS),
+            False,
+            False,
+            None,
+        ),
+        (
+            P1_TICKETS_TOPIC,
+            state.apply_p1_ticket,
+            lambda c: _assign_from_timestamp(c, P1_TICKETS_TOPIC, STARTUP_BACKREAD_SECONDS),
+            False,
+            True,
+            None,
+        ),
+        (
+            TRIAGE_TOPIC,
+            state.apply_triage,
+            lambda c: _assign_from_timestamp(c, TRIAGE_TOPIC, STARTUP_BACKREAD_SECONDS),
+            False,
+            True,
+            None,
+        ),
+        (
+            TICKET_DECISIONS_TOPIC,
+            state.apply_ticket_decision,
+            lambda c: _assign_from_timestamp(c, TICKET_DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS),
+            True,
+            True,
+            state.delete_ticket_decision,
+        ),
+        (
+            CVE_SCANS_TOPIC,
+            state.apply_finding,
+            lambda c: _assign_from_timestamp(c, CVE_SCANS_TOPIC, STARTUP_BACKREAD_SECONDS),
+            False,
+            False,
+            None,
+        ),
+        (
+            CRITICAL_CVES_TOPIC,
+            state.apply_critical_cve,
+            lambda c: _assign_from_timestamp(c, CRITICAL_CVES_TOPIC, STARTUP_BACKREAD_SECONDS),
+            False,
+            True,
+            None,
+        ),
+        (
+            PATCH_DECISIONS_TOPIC,
+            state.apply_patch_decision,
+            lambda c: _assign_from_timestamp(c, PATCH_DECISIONS_TOPIC, STARTUP_BACKREAD_SECONDS),
+            True,
+            True,
+            state.delete_patch_decision,
+        ),
+        (
+            PROGRESS_TOPIC,
+            state.apply_progress,
+            lambda c: _assign_from_earliest(c, PROGRESS_TOPIC),
+            True,
+            False,
+            state.delete_progress,
+        ),
     ]
     threads = []
     for topic, apply, assign, uses_key, uses_ts, delete in topics:
         deser = make_deserializer(sr)
         t = threading.Thread(
             target=_tail,
-            kwargs=dict(state=state, card=card, topic=topic, apply=apply,
-                         stop=stop, assign=assign, deserializer=deser,
-                         key_deserializer=deser if uses_key else None,
-                         use_kafka_ts=uses_ts, delete=delete),
-            name=f"ops-wall-{topic}", daemon=True,
+            kwargs=dict(
+                state=state,
+                card=card,
+                topic=topic,
+                apply=apply,
+                stop=stop,
+                assign=assign,
+                deserializer=deser,
+                key_deserializer=deser if uses_key else None,
+                use_kafka_ts=uses_ts,
+                delete=delete,
+            ),
+            name=f"ops-wall-{topic}",
+            daemon=True,
         )
         t.start()
         threads.append(t)
@@ -338,5 +417,8 @@ def start_threads(state: OpsWallState, card: dict[str, str], stop: threading.Eve
 class _suppress:
     """Tiny context manager — swallow anything from close() during shutdown."""
 
-    def __enter__(self): return self
-    def __exit__(self, *exc): return True
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return True

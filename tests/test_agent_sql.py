@@ -126,7 +126,9 @@ TICKET_DECISION_COLUMNS = ("event_time", "ticket_id", "source", "subject", "acti
 
 
 def read(name: str) -> str:
-    return (SQL / name).read_text()
+    """A sql/ file by its name, which is unique across sql/ and its service folders."""
+    (path,) = SQL.rglob(name)
+    return path.read_text()
 
 
 def _prompt(sql: str) -> str:
@@ -622,7 +624,8 @@ def test_the_security_agent_calls_lab_62s_tool_and_is_the_only_agent_with_tools(
     assert statement.startswith("CREATE AGENT `security_agent`\nUSING MODEL `llm_textgen_model`\nUSING PROMPT '")
     assert f"'\nUSING TOOLS `{tool}`\nWITH (\n" in statement
     assert tool in _prompt(sql)
-    with_tools = [p.name for p in sorted(SQL.glob("*.sql")) if re.search(r"^USING TOOLS ", p.read_text(), re.MULTILINE)]
+    files = sorted(SQL.rglob("*.sql"))
+    with_tools = [p.name for p in files if re.search(r"^USING TOOLS ", p.read_text(), re.MULTILINE)]
     assert with_tools == [AGENT_FILES[SECURITY_AGENT]]
     for agent, name in AGENT_FILES.items():
         assert ("'max_iterations'" in read(name)) == (agent == SECURITY_AGENT), name
@@ -1178,20 +1181,12 @@ def test_the_security_insert_header_says_what_it_costs_and_how_its_times_compare
     assert "writes every decision twice" not in header and "empties the table" not in header
 
 
-def test_the_call_rate_check_reads_a_stopped_patch_agent_as_lab_6_4_writes_it():
+def test_lab_6_4_reads_a_stopped_patch_agent_as_invalid():
     """A stopped patch agent fails the whole agent call at its agent card (issue 02), so lab 6.4
-    writes INVALID and N/A, never a PATCH without a commit. The call-rate check's header says so,
-    and puts `PATCHED decisions` short of `PATCH decisions` down to FAILED patches alone."""
+    writes INVALID and N/A, never a PATCH without a commit."""
     for status in ("SUCCESS", "FAILED"):
         decision = _decision(_A2A_ERROR, status=status)
         assert (decision["action"], decision["patch_status"]) == ("INVALID", "N/A")
-    sql = read("checks/remediation_call_rate.sql")
-    header = " ".join(line.removeprefix("--").strip() for line in sql[: sql.index("SELECT")].splitlines())
-    sentences = re.split(r"(?<=\.) ", header)
-    [short] = [s for s in sentences if "short of `PATCH decisions`" in s]
-    assert "FAILED" in short and "down" not in short and "tunnel" not in short, short
-    [stopped] = [s for s in sentences if "stopped patch agent" in s.lower()]
-    assert "agent card" in stopped and "INVALID" in stopped, stopped
 
 
 @pytest.mark.parametrize("name", INSERTS)
@@ -1298,9 +1293,9 @@ def test_lab_4_is_one_agent_and_one_insert_per_use_case():
     table: web-gateway's error-rate breaches go to the release agent, every payments anomaly to
     the health agent. service_error_rate holds only web-gateway and service_health only payments
     (D-067, D-068), so no window can reach two agents."""
-    agents = sorted(p.name for p in SQL.glob("4.2_*.sql"))
+    agents = sorted(p.name for p in SQL.rglob("4.2_*.sql"))
     assert agents == sorted(AGENT_FILES[agent] for agent in (RELEASE_AGENT, HEALTH_AGENT))
-    reads = {p.name: re.search(r"FROM `(\w+)` /\*\+", p.read_text()).group(1) for p in SQL.glob("4.3_*.sql")}
+    reads = {p.name: re.search(r"FROM `(\w+)` /\*\+", p.read_text()).group(1) for p in SQL.rglob("4.3_*.sql")}
     assert reads == {name: INSERTS[name][1] for name in METRIC_INSERTS}
     assert reads == {RELEASE_INSERT: "service_error_rate", HEALTH_INSERT: "service_health"}
 

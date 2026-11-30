@@ -3,14 +3,19 @@
 The full wipe, archived (D-071): until D-071 this was `uv run reset`. Troubleshooting only;
 the continuous workshop never needs it in the normal flow. It:
 
-1. refuses to run while a local `uv run ops-sim` is still producing (`--force` overrides);
+1. refuses to run while a local `uv run ops-sim` is still producing (`--force` overrides), and
+   in a shared environment (a card with `AIOPS_SHARED_ENV=1`, D-079) unless given
+   `--presenter`, since it would wipe every team's work. The two checks are independent;
 2. stops the developer's running Flink statements, the platform's progress INSERT among them
    (D-076), and waits until they are gone;
 3. drops the five agents, section 4's `release_agent` and `health_agent`, section 5's
    `ticket_classifier` and `ticket_responder` and section 6's `security_agent`, then lab
    6.2's `patch_agent_tool` and `patch_agent_connection`, in that order, since each uses the
    next (D-070). `CREATE AGENT`, `CREATE TOOL` and `CREATE CONNECTION` have no
-   `IF NOT EXISTS`, so labs 4.2, 5.2, 5.3, 6.2 and 6.3 could not be run again otherwise;
+   `IF NOT EXISTS`, so labs 4.2, 5.2, 5.3, 6.2 and 6.3 could not be run again otherwise.
+   In a shared environment it keeps the connection, and says so: the platform team's
+   Terraform created it, to the presenter's patch agent (D-079), and its COMPLETED CREATE
+   statement survives step 2;
 4. empties fourteen topics, all with delete cleanup: the five source topics (checkout's
    `support_tickets`, D-068, the scanner's `cve_scans`, D-070, and `answer_key`, D-076, among
    them), the eight lab output topics
@@ -45,14 +50,21 @@ import sys
 from dotenv import dotenv_values
 
 from opsgen.state import state_path
-from scripts.common.credentials import resolve_card
+from scripts.common.credentials import is_shared_env, resolve_card
 from scripts.common.flink import TERMINAL_PHASES, FlinkSession, wait_until_gone
 from scripts.common.lab_objects import drop_lab_objects
 from scripts.common.paths import get_project_root
 from scripts.common.topics import OUTPUT_TOPICS, PROGRESS_TOPIC, SOURCE_TOPICS, empty_topics
+from scripts.reset import USE_CASES
 
 OPS_SIM_TOKENS = ("ops-sim", "opsgen.cli", "opsgen")
 STATEMENTS_GONE_TIMEOUT = 60  # seconds
+SHARED_ENV_REFUSAL = (
+    "Error: this card is for a shared environment, where reset-all would stop every team's statements "
+    f"(insert-progress too) and empty all {len((*SOURCE_TOPICS, *OUTPUT_TOPICS, PROGRESS_TOPIC))} topics.\n"
+    f"Start your use case over with `uv run reset --use-case <{'|'.join(USE_CASES)}>`, "
+    "or ask the presenter (reset-all --presenter)."
+)
 
 
 def _local_ops_sim() -> list[str]:
@@ -102,6 +114,13 @@ def main(argv: list[str] | None = None) -> None:
         "numbers past it (the output topics are always emptied)",
     )
     parser.add_argument("--force", action="store_true", help="Reset even if a local ops-sim seems to be running")
+    parser.add_argument(
+        "--presenter",
+        action="store_true",
+        help="For a shared environment (AIOPS_SHARED_ENV=1 in the card): you are the presenter, and mean to stop "
+        "every team's statements and empty every topic. reset-all refuses there without it. Ignored in a "
+        "per-developer environment",
+    )
     args = parser.parse_args(argv)
 
     running = _local_ops_sim()
@@ -116,11 +135,16 @@ def main(argv: list[str] | None = None) -> None:
     card_path = resolve_card(args.creds, root)
     card = {k: v or "" for k, v in dotenv_values(card_path).items()}
     print(f"Using credential card: {card_path.relative_to(root) if card_path.is_relative_to(root) else card_path}")
+    shared = is_shared_env(card)
+    # Checked on the card just loaded, so --creds counts, and before anything connects (D-079).
+    # --force is no way past it: it only overrides the local ops-sim check above.
+    if shared and not args.presenter:
+        sys.exit(SHARED_ENV_REFUSAL)
 
     session = FlinkSession(card)
     problems: list[str] = []
     problems += _stop_running_statements(session)
-    problems += drop_lab_objects(session, label="aiops-reset")
+    problems += drop_lab_objects(session, label="aiops-reset", shared=shared)
     if not args.keep_source:
         problems += empty_topics(card, SOURCE_TOPICS, "Emptying the source topics...")
     problems += empty_topics(
@@ -140,7 +164,8 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1)
     print("\nReset complete. The output tables are still there, and nothing was rebuilt: start `uv run ops-sim`,")
     print("then run the lab INSERTs (2.2, 2.5, 4.3, 5.1, 5.2, 5.3, 6.1 and 6.4) again,")
-    print("and create the agents again in labs 4.2, 5.2, 5.3, 6.2 (the patch agent's connection and tool) and 6.3.")
+    lab_6_2 = "the patch agent's tool; its connection stays" if shared else "the patch agent's connection and tool"
+    print(f"and create the agents again in labs 4.2, 5.2, 5.3, 6.2 ({lab_6_2}) and 6.3.")
     print("The platform's progress INSERT, the running score, was stopped too: ask your platform team to re-apply.")
 
 

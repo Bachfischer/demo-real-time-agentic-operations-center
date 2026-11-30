@@ -46,6 +46,37 @@ def _need(card: dict[str, str], key: str) -> str:
     return value
 
 
+def schema_registry(card: dict[str, str]):
+    """A Schema Registry client with the card's URL and key: what `read_topic` decodes with, and
+    `reset --use-case` decodes remediation_decisions' keys with (D-079)."""
+    from confluent_kafka.schema_registry import SchemaRegistryClient
+
+    return SchemaRegistryClient(
+        {
+            "url": _need(card, "AIOPS_SCHEMA_REGISTRY_URL"),
+            "basic.auth.user.info": f"{_need(card, 'AIOPS_SR_API_KEY')}:{_need(card, 'AIOPS_SR_API_SECRET')}",
+        }
+    )
+
+
+def decode_key(key: bytes | None, topic: str, key_deserializer) -> dict | None:
+    """A message's Avro key as a dict of the table's primary-key columns, or None without one. A
+    primitive string key is a ``service_name`` (``service_deployments``, D-048).
+
+    The one key decoder: `read_topic`, the ops wall's consumer threads and `reset --use-case`
+    (D-079) all read an upsert table's keys with it."""
+    if key is None:
+        return None
+    from confluent_kafka.serialization import MessageField, SerializationContext
+
+    key_record = key_deserializer(key, SerializationContext(topic, MessageField.KEY))
+    if isinstance(key_record, dict):
+        return key_record
+    if isinstance(key_record, str):  # a primitive string key schema
+        return {"service_name": key_record}
+    return None
+
+
 def read_topic(
     card: dict[str, str],
     topic: str,
@@ -63,12 +94,12 @@ def read_topic(
     yet (useful to tell "slow" from "not committing"). `timestamps=True` adds each record's
     Kafka timestamp under `KAFKA_TIMESTAMP`, as a UTC datetime (None if the record has none).
     `keys=True` is for an upsert table (D-076): each record also carries its key under
-    `KAFKA_KEY`, decoded with the topic's registered key schema (None for a record without a
-    key), and a tombstone comes back as a record holding only its key, `TOMBSTONE` True and,
-    with `timestamps`, its Kafka timestamp. `latest_per_key` turns that into the table's rows.
+    `KAFKA_KEY`, decoded with the topic's registered key schema by `decode_key` (None for a
+    record without a key), and a tombstone comes back as a record holding only its key,
+    `TOMBSTONE` True and, with `timestamps`, its Kafka timestamp. `latest_per_key` turns that
+    into the table's rows.
     """
     from confluent_kafka import OFFSET_BEGINNING, Consumer, KafkaError, KafkaException, TopicPartition
-    from confluent_kafka.schema_registry import SchemaRegistryClient
     from confluent_kafka.schema_registry.avro import AvroDeserializer
     from confluent_kafka.serialization import MessageField, SerializationContext
 
@@ -85,15 +116,9 @@ def read_topic(
             "isolation.level": isolation,
         }
     )
-    sr = SchemaRegistryClient(
-        {
-            "url": _need(card, "AIOPS_SCHEMA_REGISTRY_URL"),
-            "basic.auth.user.info": f"{_need(card, 'AIOPS_SR_API_KEY')}:{_need(card, 'AIOPS_SR_API_SECRET')}",
-        }
-    )
-    deserialize = AvroDeserializer(sr)  # the writer's schema by the id in each payload, key or value
+    # The writer's schema by the id in each payload, key or value.
+    deserialize = AvroDeserializer(schema_registry(card))
     ctx = SerializationContext(topic, MessageField.VALUE)
-    key_ctx = SerializationContext(topic, MessageField.KEY)
     try:
         meta = consumer.list_topics(topic, timeout=30).topics.get(topic)
         if meta is None or meta.error is not None or not meta.partitions:
@@ -124,7 +149,7 @@ def read_topic(
                 value = deserialize(msg.value(), ctx)
             if value is not None:
                 if keys:
-                    value[KAFKA_KEY] = deserialize(msg.key(), key_ctx) if msg.key() is not None else None
+                    value[KAFKA_KEY] = decode_key(msg.key(), topic, deserialize)
                 if timestamps:
                     _, ts_ms = msg.timestamp()
                     value[KAFKA_TIMESTAMP] = (

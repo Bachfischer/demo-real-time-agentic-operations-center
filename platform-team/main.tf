@@ -1,10 +1,11 @@
 # =============================================================================
 # Platform team: everything each developer's environment needs, one stack per
 # developer (modules/developer): a new, empty environment with a direct
-# EnvironmentAdmin role binding for the developer's own user account, a Kafka
-# cluster, a Flink compute pool, the workshop's fourteen tables and model, the INSERT
-# that keeps the running score in progress (D-076), and the Real-Time Context Engine on
-# patch_decisions. With deploy_labs, the labs' statements too, for a demo environment (D-069).
+# EnvironmentAdmin role binding for the developer's own user account, and in it the
+# workshop (modules/workshop_stack): a Kafka cluster, a Flink compute pool, the workshop's
+# fourteen tables and model, the INSERT that keeps the running score in progress (D-076),
+# and the Real-Time Context Engine on patch_decisions. With deploy_labs, the labs'
+# statements too, for a demo environment (D-069).
 #
 # Run with a Global key owned by an OrganizationAdmin. It creates no service
 # accounts and no API keys: that one key is the provider credential and signs

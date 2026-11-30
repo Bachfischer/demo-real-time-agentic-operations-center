@@ -207,12 +207,13 @@ RELEASES_LISTED = 5  # the newest deploys a Releases list shows
 WINDOWS_LISTED = 7   # the newest service_health windows a windows row's "Aggregated records" shows
 # The service_health column each status column judges: a flagged window's line marks both.
 JUDGED = {"latency_status": "avg_latency_ms", "traffic_status": "traffic_count"}
-# Lab 2.2's rule (sql/2.2_error_rate.sql), drawn as a line on the errors chart; a test keeps
+# Lab 2.2's rule (sql/web-gateway/2.2_service_error_rate.sql), drawn as a line on the errors chart; a test keeps
 # the two in step.
 ERROR_RATE_THRESHOLD_PCT = 25.0
 DEPLOY_CHANGES = ("DEPLOY", "ROLLBACK")
 INVALID = "INVALID"  # what the labs' INSERTs write for an answer they can't parse
-CRITICAL_CVSS = 9.0  # lab 6.1's rule (sql/6.1_critical_cves.sql), CVSS's Critical band; a test keeps them in step
+# Lab 6.1's rule (sql/code-security/6.1_critical_cves.sql), CVSS's Critical band; a test keeps them in step.
+CRITICAL_CVSS = 9.0
 
 
 @dataclass

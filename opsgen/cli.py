@@ -32,6 +32,10 @@ Before lab 4.3 there are no decisions, so every incident expires. `--dry-run` an
 
 There are no timing flags: the schedule (quiet period, incident cap, gap and rests, and
 web-gateway's deploy clock) lives in `Config` in opsgen/engine.py (D-060, D-067).
+
+In a shared environment (a card with `AIOPS_SHARED_ENV=1`, D-079) live ops-sim runs only with
+`--presenter`: a second generator would double every team's source topics and reuse the same
+trace_ids. `--dry-run` needs no card, so it is never refused.
 """
 
 from __future__ import annotations
@@ -45,6 +49,12 @@ from opsgen.engine import Config
 from opsgen.services import SERVICES, TICKET_SERVICES, metric_service_names
 from opsgen.simulation import Simulation
 from opsgen.sinks import DryRunSink
+
+SHARED_ENV_REFUSAL = (
+    "Error: this card is for a shared environment, where a second live ops-sim would double every team's "
+    "source topics.\n"
+    "The presenter runs the only generator; if that is you, add --presenter."
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -68,6 +78,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "Live and --dry-run only",
     )
     p.add_argument("--creds", help="Path to the credential card (live mode; default: read from credentials.env)")
+    p.add_argument(
+        "--presenter",
+        action="store_true",
+        help="For a shared environment (AIOPS_SHARED_ENV=1 in the card): you are the presenter, who runs the only "
+        "live generator. Live ops-sim refuses there without it. Ignored in a per-developer environment",
+    )
     return p
 
 
@@ -99,12 +115,15 @@ def main(argv: list[str] | None = None) -> None:
     from opsgen.decisions import DecisionFeed
     from opsgen.kafka_io import KafkaSink
     from opsgen.state import load_state, state_path
-    from scripts.common.credentials import load_card
+    from scripts.common.credentials import is_shared_env, load_card
     from scripts.common.paths import get_project_root
 
     root = get_project_root()
     path, card = load_card(args.creds, root)
     print(f"Using credential card: {path}")
+    # Checked on the card just loaded, so --creds counts, and before anything connects (D-079).
+    if is_shared_env(card) and not args.presenter:
+        sys.exit(SHARED_ENV_REFUSAL)
 
     # The saved state carries the versions and the incident counter, so a restart
     # continues both (incident ids must never repeat).

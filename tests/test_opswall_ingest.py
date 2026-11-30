@@ -265,7 +265,7 @@ def test_live_metrics_records_reach_the_charts_and_the_rail(registry):
 # --- checkout's tickets through the real Avro path (D-068) ---------------------------
 
 # The tables the labs write have no repo .avsc: their value schemas as Confluent Cloud
-# registers them from sql/sink_p1_tickets.sql, sink_ticket_triage.sql and
+# registers them from sql/checkout/sink_p1_tickets.sql, sink_ticket_triage.sql and
 # sink_ticket_decisions.sql (TIMESTAMP(3) as local-timestamp-millis, D-027; NOT NULL
 # columns bare, the rest nullable). A primary-key column is NOT NULL even where the DDL doesn't
 # say so (D-076, issue 04), so ticket_decisions' event_time and ticket_id are bare; not seen live
@@ -351,7 +351,7 @@ def test_a_record_from_each_ticket_topic_reaches_checkouts_row(registry):
 
 # --- the code security incidents through the real Avro path (D-070) ------------------
 
-# As Confluent Cloud registers them from sql/sink_critical_cves.sql and sink_patch_decisions.sql,
+# As Confluent Cloud registers them from sql/code-security/sink_critical_cves.sql and sink_patch_decisions.sql,
 # patch_decisions' primary-key columns, event_time and finding_id, NOT NULL (D-076).
 _FINDING_FIELDS = [
     {"name": "event_time", "type": ["null", _TS], "default": None},

@@ -1,20 +1,12 @@
 # =============================================================================
-# One developer's stack: their environment and EnvironmentAdmin binding, a
-# Kafka cluster, a Flink compute pool, and the workshop's fourteen tables (five source
-# tables, eight output tables and progress, the running score), patch_decisions' RTCE topic,
-# the model and the INSERT that keeps progress filled (statements.tf, D-076), and with
-# deploy_labs the labs' statements (D-069). The cluster and pool names
-# are fixed, because the developer's deploy finds them by name inside the environment.
+# One developer's stack: their own environment and their EnvironmentAdmin binding on it,
+# and in it the workshop (modules/workshop_stack): the Kafka cluster, the platform's Flink
+# compute pool, the fourteen tables, patch_decisions' RTCE topic, the model, the progress
+# INSERT (D-076), and with deploy_labs the labs' statements (D-069).
 #
 # No service accounts, no API keys: the platform team's one Global key signs
 # every statement and runs as its owner (principal_id).
 # =============================================================================
-
-locals {
-  name_prefix = "RIVER-OOPS-DEMO"
-}
-
-data "confluent_organization" "main" {}
 
 # Always a fresh environment: a reused one may already have a Schema Registry in
 # another region, and the first schema registration then fails.
@@ -34,51 +26,21 @@ resource "confluent_role_binding" "developer_env_admin" {
   crn_pattern = confluent_environment.main.resource_name
 }
 
-resource "confluent_kafka_cluster" "main" {
-  display_name = "${local.name_prefix}-CLUSTER"
-  cloud        = "AWS"
-  region       = var.region
-  availability = "SINGLE_ZONE"
+module "workshop_stack" {
+  source = "../workshop_stack"
 
-  standard {}
+  environment_id             = confluent_environment.main.id
+  environment_name           = confluent_environment.main.display_name
+  region                     = var.region
+  flink_max_cfu              = var.flink_max_cfu
+  csp_hosted_model           = var.csp_hosted_model
+  deploy_labs                = var.deploy_labs
+  patch_agent_url            = var.patch_agent_url
+  principal_id               = var.principal_id
+  confluent_cloud_api_key    = var.confluent_cloud_api_key
+  confluent_cloud_api_secret = var.confluent_cloud_api_secret
 
-  environment {
-    id = confluent_environment.main.id
-  }
-}
-
-# Schema Registry comes up with the environment's first cluster, in that
-# cluster's region, so look it up only once ours exists. The CREATE TABLEs
-# register schemas in it, so the statements wait for it too.
-data "confluent_schema_registry_cluster" "main" {
-  environment {
-    id = confluent_environment.main.id
-  }
-
-  depends_on = [confluent_kafka_cluster.main]
-}
-
-data "confluent_flink_region" "main" {
-  cloud  = "AWS"
-  region = var.region
-}
-
-resource "confluent_flink_compute_pool" "main" {
-  display_name = "${local.name_prefix}-pool"
-  cloud        = "AWS"
-  region       = var.region
-  max_cfu      = var.flink_max_cfu
-
-  environment {
-    id = confluent_environment.main.id
-  }
-}
-
-# A statement sent 1 s after its cluster came up once went FAILED server-side,
-# and the provider's retry then hit 409 "already exists". Every statement waits
-# for this short pause (tests/developer_module.tftest.hcl).
-resource "time_sleep" "cluster_settle" {
-  create_duration = "60s"
-
-  depends_on = [data.confluent_schema_registry_cluster.main]
+  # Here lab 6.2's connection comes only with deploy_labs, with the rest of the labs. Only the
+  # shared root creates it on its own (D-079).
+  create_patch_agent_connection = false
 }

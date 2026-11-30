@@ -160,7 +160,7 @@ class DecisionRow:
 def expected_triggers(row: HealthRow) -> tuple[str, ...]:
     """The triggers of the decisions a row should produce, one for each table that flagged it,
     each answered by that table's agent (`AGENT_FOR_TRIGGER`, D-072). A `service_health` row
-    flagged in traffic or latency gets the trigger sql/4.3_insert_health_agent.sql works out for
+    flagged in traffic or latency gets the trigger sql/payments/4.3_insert_health_agent.sql works out for
     it: traffic comes first, so `TRAFFIC_LOW` or `TRAFFIC_HIGH` whatever latency does, and
     `LATENCY_HIGH` only when traffic is not flagged. A HIGH `service_error_rate` row gets
     `ERROR_RATE_HIGH`. The two tables hold different services, so a row has one trigger at most,

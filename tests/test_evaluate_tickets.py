@@ -400,12 +400,12 @@ def test_read_topic_can_add_each_records_kafka_timestamp(monkeypatch):
         ("answer_key", "`answer_key` doesn't exist yet. Ask your platform team to re-apply, then run ops-sim.",
          False),
         ("p1_tickets", "`p1_tickets` doesn't exist yet. Ask your platform team to re-apply, then run the INSERT in "
-         "sql/5.1_p1_tickets.sql.", True),
+         "sql/checkout/5.1_p1_tickets.sql.", True),
         ("ticket_triage", "`ticket_triage` doesn't exist yet. Ask your platform team to re-apply, then run the "
-         "INSERT in sql/5.2_insert_ticket_classifier.sql.", True),
+         "INSERT in sql/checkout/5.2_insert_ticket_classifier.sql.", True),
         # A stack applied before D-073, which created the table.
         ("ticket_decisions", "`ticket_decisions` doesn't exist yet. Ask your platform team to re-apply, then run "
-         "the INSERT in sql/5.3_insert_ticket_responder.sql.", True),
+         "the INSERT in sql/checkout/5.3_insert_ticket_responder.sql.", True),
     ],
 )  # fmt: skip
 def test_a_missing_ticket_table_names_what_fills_it(monkeypatch, capsys, table, hint, scored):
@@ -420,11 +420,10 @@ def test_a_missing_ticket_table_names_what_fills_it(monkeypatch, capsys, table, 
 def test_empty_ticket_tables_and_no_ticket_decisions_name_what_fills_them(monkeypatch, capsys):
     tables = {**_run_tables(), "p1_tickets": [], "ticket_triage": [], "ticket_decisions": []}
     out = _main(monkeypatch, capsys, tables)
-    assert "`p1_tickets` has no rows yet. Run the INSERT in sql/5.1_p1_tickets.sql to fill it." in out
-    assert "`ticket_triage` has no rows yet. Run the INSERT in sql/5.2_insert_ticket_classifier.sql to fill it." in out
-    assert "`ticket_decisions` has no rows yet. Run the INSERT in sql/5.3_insert_ticket_responder.sql to fill it." in (
-        out
-    )
+    assert "`p1_tickets` has no rows yet. Run the INSERT in sql/checkout/5.1_p1_tickets.sql to fill it." in out
+    fill = "Run the INSERT in sql/checkout/{} to fill it."
+    assert "`ticket_triage` has no rows yet. " + fill.format("5.2_insert_ticket_classifier.sql") in out
+    assert "`ticket_decisions` has no rows yet. " + fill.format("5.3_insert_ticket_responder.sql") in out
     assert "Classifier: 0/20 right" in out  # every P1 never classified
     assert f"{_id(0)} really HIGH, never classified: subject 0" in out  # in the report's words, not as a verdict
     assert "Responder: NO_DATA" in out

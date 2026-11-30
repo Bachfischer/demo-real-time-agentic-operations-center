@@ -1,7 +1,7 @@
 -- Output table: remediation_decisions, the fan-in table both section 4 agents write to.
 --
 -- SINGLE SOURCE OF TRUTH for the remediation_decisions schema. The platform team's
--- Terraform (platform-team/modules/developer/statements.tf) creates this table up
+-- Terraform (platform-team/modules/workshop_stack/statements.tf) creates this table up
 -- front. Two agents write it, in the two INSERT statements of lab 4.3, one per use case (the
 -- release agent on web-gateway's error rates, the health agent on every payments anomaly),
 -- which is why it is an explicit table and not the result of one CREATE TABLE AS. ops-sim,

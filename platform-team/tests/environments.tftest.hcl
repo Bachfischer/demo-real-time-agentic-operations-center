@@ -81,6 +81,31 @@ run "deploy_labs_reaches_every_environment" {
     condition     = alltrue([for m in values(module.developer) : length(m.flink_statements) == 32])
     error_message = "with deploy_labs, every developer's stack must run the labs' 16 statements too"
   }
+
+  assert {
+    condition = alltrue([
+      for m in values(module.developer) :
+      contains(keys(m.flink_statements), "create_patch_agent_connection") && contains(keys(m.flink_statements), "create_patch_agent_tool")
+    ])
+    error_message = "with deploy_labs, every developer's stack must run lab 6.2's connection and tool"
+  }
+}
+
+# Here the connection comes only with deploy_labs (D-079): the per-developer root passes
+# create_patch_agent_connection = false, so a patch_agent_url alone creates nothing. Only the
+# shared root creates the connection on its own.
+run "patch_agent_url_alone_creates_no_connection" {
+  variables {
+    patch_agent_url = "https://patch-agent.example.com"
+  }
+
+  assert {
+    condition = alltrue([
+      for m in values(module.developer) :
+      length(m.flink_statements) == 16 && !contains(keys(m.flink_statements), "create_patch_agent_connection")
+    ])
+    error_message = "without deploy_labs, no developer's stack may run lab 6.2's connection, even with patch_agent_url set"
+  }
 }
 
 # patch_agent_url is lab 6.2's endpoint (D-070): a URL with its scheme, which Flink adds the

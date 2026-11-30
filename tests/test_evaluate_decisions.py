@@ -129,7 +129,7 @@ def test_a_decision_from_an_agent_no_lab_creates_is_misrouted_invalid_and_unexpe
 
 
 def test_an_anomalous_health_row_expects_one_trigger_traffic_first():
-    """D-072: the trigger sql/4.3_insert_health_agent.sql works out, which tests/test_agent_sql.py
+    """D-072: the trigger sql/payments/4.3_insert_health_agent.sql works out, which tests/test_agent_sql.py
     holds the INSERT to; each one is the health agent's."""
     assert expected_triggers(_row("payments", 1, lat="HIGH")) == (LATENCY_HIGH,)
     assert expected_triggers(_row("payments", 1, trf="LOW")) == (TRAFFIC_LOW,)
@@ -451,7 +451,7 @@ def _main_with_error_rate(monkeypatch, capsys, health, argv=()):
 
 def test_evaluate_scores_the_error_rate_table_without_service_health(monkeypatch, capsys):
     out = _main_with_error_rate(monkeypatch, capsys, health=None)
-    assert "`service_health` doesn't exist yet" in out and "sql/2.5_service_health.sql" in out
+    assert "`service_health` doesn't exist yet" in out and "sql/payments/2.5_service_health.sql" in out
     assert "BAD_DEPLOY_ERRORS: 1/1 detected within 3 windows" in out
 
 

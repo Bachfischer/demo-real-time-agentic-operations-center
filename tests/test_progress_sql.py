@@ -46,7 +46,9 @@ INVALID = "INVALID"
 
 
 def read(name: str) -> str:
-    return (SQL / name).read_text()
+    """A sql/ file by its name, which is unique across sql/ and its service folders."""
+    (path,) = SQL.rglob(name)
+    return path.read_text()
 
 
 def _norm(text: str) -> str:

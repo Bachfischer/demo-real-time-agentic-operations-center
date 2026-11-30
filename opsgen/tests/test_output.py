@@ -216,7 +216,8 @@ def test_simulate_without_decisions_every_incident_expires_at_the_cap():
 
 def test_cli_has_no_timing_flags():
     # D-060: timing lives in Config only. --seed, --no-incidents, --simulate and --dry-run stay.
-    # --show-records only prints (at a fixed 5 s) and leaves the schedule alone.
+    # --show-records only prints (at a fixed 5 s) and leaves the schedule alone, and --presenter
+    # only lets live mode run in a shared environment (D-079).
     from opsgen.cli import _build_parser, _config_from_args
 
     parser = _build_parser()
@@ -224,7 +225,17 @@ def test_cli_has_no_timing_flags():
     assert _config_from_args(parser.parse_args(["--no-incidents"])) == Config(no_incidents=True)
     assert _config_from_args(parser.parse_args(["--show-records", "payments"])) == Config()
     flags = {opt for action in parser._actions for opt in action.option_strings}
-    assert flags == {"-h", "--help", "--dry-run", "--simulate", "--seed", "--no-incidents", "--creds", "--show-records"}
+    assert flags == {
+        "-h",
+        "--help",
+        "--dry-run",
+        "--simulate",
+        "--seed",
+        "--no-incidents",
+        "--creds",
+        "--show-records",
+        "--presenter",
+    }
     for gone in ("--quiet-period", "--spacing-min", "--spacing-max", "--duration", "--cooldown"):
         with pytest.raises(SystemExit):
             parser.parse_args([gone, "30"])
@@ -487,7 +498,8 @@ def test_dry_run_writes_each_finding_a_critical_ones_answer_key_and_a_console_li
 
 
 def _ddl_columns(table):
-    sql = (Path(__file__).resolve().parents[2] / "sql" / f"source_{table}.sql").read_text()
+    (path,) = (Path(__file__).resolve().parents[2] / "sql").rglob(f"source_{table}.sql")
+    sql = path.read_text()
     body = sql[sql.index("CREATE TABLE") :]
     return re.findall(r"^\s*`(\w+)` [A-Z]", body, re.MULTILINE)
 

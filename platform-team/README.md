@@ -4,6 +4,11 @@ Read this if you are the platform team provisioning one Confluent Cloud environm
 per developer for the **Confluent Intelligence "Self-Healing IT"** workshop. It is
 everything you need to prepare, run and clean up the environments.
 
+**A team workshop in one shared environment** (several teams in one cluster, the presenter
+running the only generator) has its own Terraform root and guide:
+[`shared-env/`](shared-env/README.md) (D-079). It links back here for the user, quota, region
+and networking checks.
+
 ## What this does
 
 This Terraform module builds **each developer's workshop stack**:
@@ -13,6 +18,10 @@ This Terraform module builds **each developer's workshop stack**:
 - **a Flink compute pool**, `RIVER-OOPS-DEMO-pool`, that scales on demand up to `flink_max_cfu` CFUs (default 10), sized for the nine long-running statements of the workshop (the `INSERT`s of labs 2.2 and 2.5, the two agent `INSERT`s of 4.3, 5.1, 5.2 and 5.3, and 6.1 and 6.4), the platform's progress `INSERT`, which runs from the apply on (D-076), and ad-hoc queries (section 6's two and the progress `INSERT` are not yet checked against 10);
 - **the workshop's tables and AI model:** five source tables, `service_metrics` (append-only, one metrics sample a second each for web-gateway and payments), `service_deployments` (upsert, keyed by `service_name`), `answer_key` (the simulator's answer key for every use case: the incidents, the truly HIGH tickets and the critical findings), `support_tickets` (checkout's support tickets) and `cve_scans` (CVE scan findings for River Shop's repositories), all empty until the developer runs `uv run ops-sim`; eight output tables, `service_error_rate`, `service_health`, `remediation_decisions`, `p1_tickets`, `ticket_triage`, `ticket_decisions`, `critical_cves` and `patch_decisions`, which the developer fills with `INSERT` statements in the labs (so the developer never writes a `CREATE TABLE`, and the ops wall can read all of its topics from the start), the three decision tables among them upsert tables, one decision per window, ticket or finding (D-076); `progress`, the running score, one row per use case, and the `INSERT` that keeps it filled from `answer_key` and the three decision tables, which runs all the time in every environment (D-076); and `llm_textgen_model` on the Confluent-hosted `anthropic.claude-sonnet-4-6` (`csp_hosted_model`);
 - **the Real-Time Context Engine on `patch_decisions`**, the security agent's decisions (section 6), so a coding agent can ask about them over MCP. `remediation_decisions` stays a Console step for the developers.
+
+The environment and its binding are `modules/developer`'s. Everything from the cluster on is
+`modules/workshop_stack`'s, which the shared root calls too, so both build the same workshop
+from one copy of every statement (D-079).
 
 For a demo, `deploy_labs = true` also starts the labs' statements, so the finished
 pipeline runs without anyone typing them. That is for a separate demo environment only; see
@@ -284,7 +293,7 @@ key: a second run of an agent `INSERT` adds a second copy of every decision inst
 overwriting it, and `uv run reset` finds no key to tombstone, so the score never comes back
 down. Not checked live: whether `patch_decisions`' Real-Time Context Engine topic survives its
 table being dropped and created again. If it doesn't, add
-`-replace='module.developer["<email>"].confluent_rtce_topic.patch_decisions'` to the plan.
+`-replace='module.developer["<email>"].module.workshop_stack.confluent_rtce_topic.patch_decisions'` to the plan.
 
 The statements got fixed names in place of the generated `tf-…` ones (D-077). The provider can't
 rename a statement, so on a stack applied before that, the plan shows every statement's
@@ -304,11 +313,23 @@ starts again from the earliest offset. In a demo stack, run `uv run reset` first
 the agents, the tool and the connection, whose `CREATE` statements would otherwise fail. Not
 checked live.
 
+The cluster, the pool, the pause, the statements and the RTCE topic moved from
+`modules/developer` into `modules/workshop_stack` (D-079), with no `moved` blocks. On a stack
+applied before that, the plan destroys those 20 resources (36 with `deploy_labs`) and creates
+them again under `module.developer["<email>"].module.workshop_stack.…`. Statement names are
+fixed (D-077), so a new statement can fail with 409 if it starts before the old one is deleted.
+**Destroy and apply again rather than applying over the stack,** the `demo` workspace included
+(with `-var-file=demo.tfvars`). The developer then runs `uv run destroy` and `uv run deploy`
+again. Not checked live.
+
 ## 8. Rehearse the developer flow
 
 Have an instructor run the whole developer flow in their own environment a few days
 ahead: the [pre-provisioned walkthrough](../docs/tracks/PRE-PROVISIONED.md)'s deploy,
 generator, pipeline and agents.
+
+For a team workshop in a [shared environment](shared-env/README.md), rehearse here too,
+never in the shared environment.
 
 The agents call a Confluent-hosted model. **Confirm with your Confluent account team
 how that inference is billed** in your organization. Sections 7–9 (Real-Time Context
@@ -364,7 +385,7 @@ environment name and the Console URL; the deploy finds the environment by itself
 | `Your platform team hasn't provisioned <name> (<id>) yet` | Their stack is incomplete, most likely a stopped apply. Re-run `plan -out` / `apply` / `rm` (see [If the apply stops](#if-the-apply-stops)). |
 | `Your Global key sees no environment you're directly bound to.` | Their email is missing from `developer_emails`, or they signed in with another account. Check the [handout](#11-developer-access). |
 | `✗ table <name> is missing — ask your platform team to re-run their apply` (or `✗ model llm_textgen_model …`), from the readiness check at the end of `uv run deploy`; `<name>` can be any of the fourteen tables, including the output tables `service_error_rate`, `service_health`, `remediation_decisions`, `p1_tickets`, `ticket_triage`, `ticket_decisions`, `critical_cves` and `patch_decisions`, and `progress` | A statement didn't complete; re-run the apply. |
-| `The platform's progress INSERT, the running score, was stopped too: ask your platform team to re-apply.`, at the end of `uv run reset-all`; or the ops wall's score table shows 0 anomalies while `ops-sim` runs | The progress `INSERT` isn't running: `reset-all` deletes it with every other running statement. Re-run the apply, which starts it again; it counts everything the topics hold again (D-076). If the statement list shows it `FAILED`, the apply won't restart it: add `-replace='module.developer["<email>"].confluent_flink_statement.insert_progress'` to the plan. |
+| `The platform's progress INSERT, the running score, was stopped too: ask your platform team to re-apply.`, at the end of `uv run reset-all`; or the ops wall's score table shows 0 anomalies while `ops-sim` runs | The progress `INSERT` isn't running: `reset-all` deletes it with every other running statement. Re-run the apply, which starts it again; it counts everything the topics hold again (D-076). If the statement list shows it `FAILED`, the apply won't restart it: add `-replace='module.developer["<email>"].module.workshop_stack.confluent_flink_statement.insert_progress'` to the plan. |
 
 A developer who sees `Confluent Cloud refused a new Global key` already holds the 2
 Global keys a user may own — they delete one under **API keys → My account**.
@@ -439,7 +460,7 @@ a `demo` workspace in this folder, with its own variables file.
 4. The presenter runs `uv run deploy`, `uv run ops-sim` and `uv run ops-wall`, as in the
    walkthrough. If they also have a workshop environment, `uv run deploy` asks which one is
    theirs: pick the demo's, which `terraform output -raw handout` lists in the `demo`
-   workspace.
+   workspace, or skip the question with `uv run deploy --environment <the demo's name>`.
 
 `confluent flink statement list` then shows ten `INSERT`s `RUNNING`, the labs' nine and the
 progress `INSERT`, and the other 22 statements `COMPLETED`.
@@ -475,7 +496,7 @@ it patches, before they reach the live data and the wall catches up.
 
     ```bash
     terraform workspace select demo
-    M='module.developer["presenter@example.com"].confluent_flink_statement'
+    M='module.developer["presenter@example.com"].module.workshop_stack.confluent_flink_statement'
     terraform plan -var-file=demo.tfvars -out=terraform.tfplan \
       -replace="$M.create_release_agent[0]" -replace="$M.create_health_agent[0]" \
       -replace="$M.create_ticket_classifier[0]" -replace="$M.create_ticket_responder[0]" \
@@ -540,7 +561,9 @@ or use an encrypted backend (add a `backend` block before the first `init`).
 | `variables.tf` | Key/secret, `developer_emails` + validations, `region`, `flink_max_cfu`, `csp_hosted_model`, `deploy_labs`, `patch_agent_url` |
 | `main.tf` | User + key-owner lookups, name suffixes, one `modules/developer` per email |
 | `outputs.tf` | The `handout` table and the `validation` links |
-| `modules/developer/` | One developer's stack: environment, binding, cluster, pool, the five source tables, the eight output tables, `patch_decisions`' Real-Time Context Engine topic, `progress`, the model and the progress `INSERT` (`statements.tf`), and with `deploy_labs` the labs' 16 statements |
+| `modules/developer/` | One developer's stack: environment and binding, and `modules/workshop_stack` in that environment |
+| `modules/workshop_stack/` | The workshop in a given environment: cluster, pool, the five source tables, the eight output tables, `patch_decisions`' Real-Time Context Engine topic, `progress`, the model and the progress `INSERT` (`statements.tf`), and with `deploy_labs` the labs' 16 statements (with `create_patch_agent_connection`, which only `shared-env/` sets, lab 6.2's connection alone) |
 | `tests/` | Offline `terraform test` checks (every provider mocked) |
+| `shared-env/` | A second root, with its own state: one shared environment for a team workshop, calling `modules/workshop_stack` ([its guide](shared-env/README.md)) |
 
 </details>
