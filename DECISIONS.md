@@ -5185,3 +5185,62 @@ header); `platform-team/README.md` (the statements' names, "If the apply stops",
 one-time `-replace`); `tests/test_platform_team_sync.py`
 (`test_each_statement_is_named_after_its_resource`); the fake statement names in
 `tests/test_reset.py` and `tests/test_reset_all.py`.
+
+### D-078 · DECISION · The ops wall's rows show their record as JSON beside their table; a chart's hot mark dims the rest
+**What.** How the ops wall's tooltips work on the list rows and the metric charts, from the design
+in `inspiration/tooltip/` (a copy of `opswall.js` and `opswall.css` with these two features added).
+**Options.** Settled with the user in a grilling session on 2026-11-28. The branches that mattered:
+- Row tooltips alone, or the charts' hot marks too. → Both: the design gives the metric charts
+  the timelines' hover as part of the same change.
+- Port the design's code as it is, or rebuild the idea. → As it is. It is our working copy plus
+  the two features, so nothing of ours is lost.
+- Every row a tab stop. → Yes, at the cost of up to 27 more Tab presses (the lists' 5, 7, 5 and 5
+  rows, the score table's 5): a tooltip the pointer can reach, the keyboard reaches too.
+- What each row's JSON holds, and its times as the wall's `HH:MM:SS` or local ISO 8601. → The
+  design's fields, times as local ISO 8601 with the offset.
+**Choice.**
+- **Row tooltips.** Every row of Releases, Aggregated records, Tickets and Scan findings, and of
+  the score table (Total included), shows what it stands for as JSON (`ROW_INFO`, one function
+  per table, snake_case keys) beside its table: on the right, else on the left, else under the
+  row (over it at the window's foot), its caret at the row. The row lights while the tooltip
+  shows: the raised grey with a 2 px edge, or a deeper accent tint on a row the accent marks
+  already. Values that flag the row (a rolled-back release's status and time, a P1, a critical
+  finding's score, a window's flagged statuses, a score's wrong actions and false alarms) are in
+  the accent. A ticket's JSON carries its classifier's and responder's runs, a finding's its
+  security agent's run (with the wait on the patch) and the external agent's reply. When the rows
+  move under a still pointer, the tooltip goes to the row now under it; the focus's stays on its
+  row. It replaces D-068's "its tooltip the whole record" for an aggregated record (the plain
+  `key: value` lines) and the native `title` on a ticket's subject.
+- **Hot marks.** While a box, a deploy line or a detection mark of a metric row's charts is hot
+  (under the pointer, or the crosshair on its second, or focused), every other mark of that row's
+  charts dims, and a hot incident's box deepens. An incident's box and the detection marks it
+  owns share its key (`data-hk`), so either lights the other; a deploy's lines, one per chart,
+  share the deploy's.
+- The other tooltips (a chart's crosshair, a box, a deploy, a timeline's diamond and bars) still
+  follow the pointer, as before.
+**Why.** A row shows a cut-down line; the record behind it, with the agents' runs, is what a
+presenter is asked about. Beside the table, the tooltip leaves the row readable and stays put as
+the pointer moves along it. The hot marks make an incident and its detections read as one on the
+charts, as they already do on the timelines.
+**Known limit.** A run's `started_at` and `took` come from its place on the timeline, which is
+clipped to the 2 minutes on show: a run that began before the timeline's left edge reads as
+starting there.
+**Impact.** `scripts/opswall/static/opswall.js` (the "Row tooltips" and "Hot marks" sections,
+`besideTip`, `placeBeside`, `recheckBeside`; `recordTip` gone), `opswall.css` (the rows' light,
+`.tip.json` and its caret, the `.j-` colours, `.chart.has-hot`; `.tip .record` gone). The
+snapshot doesn't change: every field the JSON reads was already in it, so `state.py` and its
+tests don't change (`uv run pytest` on the four ops wall test files: 191 passed). The page has no
+tests. The live wall couldn't start here (no credential card), so a throwaway CDP harness served
+the page from an `OpsWallState` filled with made-up records (the state tests' helpers, the
+snapshot frozen) and passed 41 of 41 checks in headless Chrome at 1440 × 1200:
+- every row of the six tables is a tab stop with a tooltip;
+- hovering each table's first row shows parseable JSON right of its table, with that row alone lit;
+- the rolled-back release, the P1 and the critical finding are flagged and tinted;
+- an answered ticket carries both runs;
+- the tooltip hides on leaving, and stays on its row through the snapshots under a still pointer;
+- focus and Tab move the tooltip from row to row, and blur hides it;
+- an incident's box lights its own marks on both charts and dims the deploy it doesn't own;
+- the crosshair's tooltip isn't JSON and lights the incident;
+- going from the plot onto a row hands over to the row's tooltip;
+- at 900 px the lists' tooltips go left and the score table's under or over the row, all in the window;
+- no page errors.

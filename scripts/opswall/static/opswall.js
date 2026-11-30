@@ -24,23 +24,33 @@
  *  below, issue 13 of each).
  *  Under the rows, the score table (D.score, D-076): progress's running counts per use case and
  *  their Total, drawn by its own function (see "Score" below), outside the rows.
+ *  Every row of every list (Releases, Aggregated records, Tickets, Scan findings) and of the score
+ *  table lights while it is hovered or focused, and shows what it stands for as JSON beside its
+ *  table (see "Row tooltips" below); a click on the row copies that JSON (see "Copying a row"
+ *  below). The metric charts' tooltips are JSON as well, each beside the
+ *  mark it tells (see "Chart tooltips" below), and the charts hover the way the two timelines do:
+ *  while one mark is hot, every other mark of the row's charts dims (see "Hot marks" below).
  *  Every row's time axis is the last 2 minutes (D.chartSeconds), the design's "−2m … now".
  *  A chart is the design's: a title with the current value (the latest complete second),
  *  then the plot, back to front (D-066):
  *  - a translucent box per injected incident on that metric, the full plot height, from its
  *    start to its end (to the right edge while open); a missed one is dashed
  *  - the design's dashed grid lines and their labels
- *  - a line at every deploy and rollback (svc.deploys), good deploys included (D-067): a
- *    deploy is the design's deploy marker, accent and dashed with its version at the top; a
- *    rollback is grey, labelled "rollback"
  *  - the raw service_metrics line (D-061) over its area: one point per second on a log y
  *    scale fitted to what's visible; on the errors chart, the share of each second's
  *    requests that failed on a fixed linear 0-100 % scale, with lab 2.2's threshold as a
  *    dashed line, and a gap for a second without requests
- *  - under the plot, a marker strip with one set of marks per detection block: a dot where
- *    the detector flagged it (hollow when no incident owns it: a false alarm), a line from it
- *    to the agent's first decision (to "now" while it waits), and an amber diamond at that
- *    decision, one row below the dot so the two never cover each other
+ *  - under the plot, a marker strip with a track line across it, as the timelines' event track,
+ *    and on it a diamond at every deploy and rollback (svc.deploys), good deploys included
+ *    (D-067), the timelines' event diamond: white for a release, its version beside it, grey for
+ *    a rollback, labelled "rollback"; and one set of marks per detection block: the left half of the timelines' diamond,
+ *    a triangle pointing back, in amber where the detector flagged it (hollow when no incident
+ *    owns it: a false alarm), a yellow line from it to the agent's first decision (to "now"
+ *    while it waits), and the right half, pointing on, in amber at that decision. An answer in
+ *    the same second closes the two halves into the whole diamond
+ *  - under the strip, the timelines' pills: one per detection ("Detected" and what it read) and
+ *    one per mitigation ("Mitigated" and the agent's action), each pointing up at its triangle
+ *    and following it as it moves left
  *  The rows' status and Issues numbers come ready-made as well; what each mark means is in
  *  its tooltip.
  *  All positions are axis-relative seconds (0 = left edge, chartSeconds = now). The DOM is
@@ -111,18 +121,16 @@ const dur = sec => {
 let AXIS = 120;  // D.chartSeconds: every row's time axis, the last 2 minutes
 let UPDATED = 0;  // the snapshot's updatedAt, epoch seconds
 const ago = sec => sec >= AXIS ? "now" : `−${dur(AXIS - sec)}`;
-const range = (a, b) => `${ago(a)} to ${ago(b)}, ${dur(Math.min(b, AXIS) - a)}`;
 const human = t => ({
   BAD_DEPLOY: "Bad deploy",
   BAD_DEPLOY_ERRORS: "Bad deploy (errors)",
   UPSTREAM_DROP: "Upstream drop",
 }[t] || t.toLowerCase().replace(/_/g, " ").replace(/^./, c => c.toUpperCase()));
-const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 // Agent output (target, reason) ends up in a tooltip's innerHTML.
 const esc = v => String(v).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const clip = (text, n) => text.length > n ? `${text.slice(0, n - 1).trimEnd()}…` : text;
 
-let ACTION = {};  // the snapshot's actionWords: every action in words, as the responder's bars read it
+let ACTION = {};  // the snapshot's actionWords: every action in words, as the responder's bars read it (actionSummary)
 
 // ---------- Model ----------
 // A chart's model is a filter of the snapshot: one service's incidents and blocks for one
@@ -133,6 +141,7 @@ function metricModel(svc, kind) {
   const byId = new Map((svc.groundTruth || []).map(g => [g.incidentId, g]));
   return {
     kind,
+    service: svc.name,
     truth: (svc.groundTruth || []).filter(g => g.metric === kind),
     blocks: (svc.blocks || []).filter(b => b.metric === kind).sort((a, b) => a.start - b.start),
     incidentOf: b => (b.incidentId == null ? null : byId.get(b.incidentId) || null),
@@ -153,65 +162,152 @@ const TRIGGER = {
 const triggerLabel = b => TRIGGER[b.trigger]
   || (b.metric === "latency" ? "Latency high" : b.metric === "errors" ? "Error rate high"
     : b.direction === "down" ? "Traffic low" : "Traffic high");
-const actionLabel = a => esc(ACTION[a] || human(a || "unknown"));
-const actionWord = a => actionLabel(a).toLowerCase();
 
-function targetText(action, target) {
-  if (target == null || target === "") return "";
-  if (action === "ROLLBACK") return `to v${esc(String(target).replace(/^v/i, ""))}`;
-  return `target ${esc(target)}`;
+// ---------- Chart tooltips ----------
+// Every tooltip of the metric charts is JSON, as the rows' are (see "Row tooltips"), beside what
+// it tells, its caret at it. CHART_INFO says what each holds, one function per thing the chart
+// draws, from the chart's model and the snapshot's item: change a tooltip there.
+// - point: the second under the crosshair, beside its point on the line: its value, and the
+//   incident and the release or rollback at that second, if any;
+// - detection: a detection dot, when the anomaly was detected (hollow: a false alarm);
+// - mitigation: an amber diamond, when the agent answered it;
+// - block: the line between them (and the keyboard's stop): both of the above;
+// - deploy: a diamond on the track, the white one a release, the grey one the rollback the agent took;
+// - incident: an injected incident's box (the keyboard's; the pointer gets it from the crosshair).
+// The keys in flags are in the accent: an error rate over the threshold, a false alarm, the
+// agent's action, a release's version, a rolled-back release, a missed incident.
+const VALUE_KEY = { latency: "latency_ms", traffic: "requests_per_s", errors: "error_rate_pct" };
+const drop = (o, ...keys) => { const c = { ...o }; for (const k of keys) delete c[k]; return c; };
+// The service_metrics sample nearest axis position t.
+function recordAt(m, t) {
+  let best = null;
+  for (const r of m.records) if (!best || Math.abs(r.t - t) < Math.abs(best.t - t)) best = r;
+  return best;
+}
+// "Roll back to v3.4.6", "Restart payments-api": the action in the snapshot's words.
+function actionSummary(b) {
+  const words = ACTION[b.action] || human(b.action || "unknown"), target = b.target;
+  if (target == null || target === "") return words;
+  return b.action === "ROLLBACK" ? `${words} to v${String(target).replace(/^v/i, "")}` : `${words} ${target}`;
 }
 
-// "5 decisions: 5 rollback" / "3 decisions: 2 rollback, 1 observe". A lone decision is the
-// answer, already named above it.
-function countsText(b) {
-  const n = b.decisionCount || 0;
-  if (!n) return "";
-  if (n === 1) return "1 decision.";
-  const parts = Object.entries(b.decisions || {})
-    .sort((x, y) => y[1] - x[1])
-    .map(([a, k]) => `${k} ${actionWord(a)}`);
-  return `${plural(n, "decision", "decisions")}${parts.length ? `: ${parts.join(", ")}` : ""}.`;
+// The story a deploy belongs to: the release, the rollback that took it back, and the agent's
+// answer that did (its block: a rollback answered seconds before the rollback's diamond), from
+// either diamond's side; null where there is none.
+function deployStory(m, d) {
+  const back = d.kind === "ROLLBACK";
+  const rel = back ? m.deploys.filter(x => x.kind !== "ROLLBACK" && x.version === d.previousVersion && x.t <= d.t).pop() || null : d;
+  const rb = back ? d : m.deploys.find(x => x.kind === "ROLLBACK" && x.previousVersion === d.version && x.t >= d.t) || null;
+  const block = rb ? m.blocks.find(x => x.action === "ROLLBACK" && !x.open && Math.abs(x.end - rb.t) <= 5) || null : null;
+  return { rel, rb, block };
 }
 
-// An incident's story from its first block: "Detected 16s after onset. Answered 8s later."
-function storyOf(t) {
-  const detected = t.timeToDetect > 0 ? `Detected ${dur(t.timeToDetect)} after onset.` : "Detected at onset.";
-  if (t.timeToAnswer != null) return `${detected} Answered ${dur(t.timeToAnswer)} later.`;
-  if (t.verdict === "answered") return `${detected} Answered.`;
-  if (t.verdict === "missed") return `${detected} Nobody answered.`;
-  return `${detected} Waiting for the agent.`;
-}
-
-// A deploy mark's words: "Deploy: 3.4.3 → 3.4.4", and how long ago.
-function deployTip(d) {
-  const what = d.kind === "ROLLBACK" ? "Rollback" : "Deploy";
-  return `<strong>${what}: ${esc(d.previousVersion ?? "?")} → ${esc(d.version ?? "?")}</strong>${ago(d.t)}`;
-}
-
-function incidentTip(t) {
-  const head = `<strong>Injected: ${human(t.type)}</strong>${range(t.start, t.end)}`;
-  if (t.detectedAt != null) return `${head}<em>${storyOf(t)}</em>`;
-  return `${head}<em>${t.verdict === "missed" ? "Nobody answered." : "Not detected yet."}</em>`;
-}
-
-function blockTip(m, b) {
-  const t = m.incidentOf(b);
-  let lag = "";
-  if (b.incidentId == null) lag = "No injected incident at this time.";
-  else if (t) {
-    const what = human(t.type).toLowerCase();
-    lag = b.timeToDetect > 0 ? `${dur(b.timeToDetect)} after the ${what} started.` : `At the start of the ${what}.`;
-  }
-  const target = targetText(b.action, b.target);
-  const answer = b.open ? "Waiting for the agent."
-    : `Answered ${dur(b.timeToAnswer)} after detection: ${actionWord(b.action)}${target ? ` ${target}` : ""}.`;
-  const counts = b.decisionCount > 1 ? countsText(b) : "";
-  return `<strong>Detected: ${triggerLabel(b)}</strong>${range(b.start, b.end)}` +
-    `<em>${[lag, answer].filter(Boolean).join(" ")}</em>` +
-    (counts ? `<em>${counts}</em>` : "") +
-    (b.reason && !b.open ? `<span class="reason">${esc(clip(String(b.reason), 180))}</span>` : "");
-}
+const CHART_INFO = {
+  point: (m, r, during, deploy) => {
+    const v = m.value(r), data = { time: isoLocal(axisTime(r.t)), ago: ago(r.t) };
+    data[VALUE_KEY[m.kind]] = v == null ? null : tenth(v);
+    if (m.kind === "errors") { data.requests = r.traffic ?? null; data.threshold_pct = THRESHOLD; }
+    if (during) data.incident = { id: during.incidentId, type: human(during.type) };
+    if (deploy) {
+      data[deploy.kind === "ROLLBACK" ? "rollback" : "release"] = { version: deploy.version ?? null, previous_version: deploy.previousVersion ?? null };
+    }
+    return { data, flags: m.kind === "errors" && v != null && v >= THRESHOLD ? [VALUE_KEY.errors] : [] };
+  },
+  detection: (m, b) => {
+    const t = m.incidentOf(b), r = recordAt(m, b.start), v = r ? m.value(r) : null;
+    return {
+      data: {
+        event: "anomaly_detected",
+        service: m.service,
+        trigger: triggerLabel(b),
+        detected_at: isoLocal(axisTime(b.start)),
+        ago: ago(b.start),
+        [VALUE_KEY[m.kind]]: v == null ? null : tenth(v),
+        incident_id: b.incidentId ?? null,
+        incident: t ? human(t.type) : null,
+        false_alarm: b.incidentId == null,
+        after_onset: b.incidentId != null && b.timeToDetect != null ? dur(b.timeToDetect) : null,
+        state: b.open ? "waiting_for_agent" : "mitigated",
+      },
+      flags: b.incidentId == null ? ["false_alarm"] : [],
+    };
+  },
+  mitigation: (m, b) => ({
+    data: {
+      event: "mitigated",
+      service: m.service,
+      action: b.action ?? null,
+      target: b.target ?? null,
+      summary: actionSummary(b),
+      mitigated_at: isoLocal(axisTime(b.end)),
+      ago: ago(b.end),
+      after_detection: b.timeToAnswer != null ? dur(b.timeToAnswer) : null,
+      after_onset: b.incidentId != null && b.timeToDetect != null && b.timeToAnswer != null
+        ? dur(b.timeToDetect + b.timeToAnswer) : null,
+      decision_count: b.decisionCount ?? 1,
+      decisions: b.decisions ?? null,
+      reason: b.reason ?? null,
+    },
+    flags: ["action"],
+  }),
+  block: (m, b) => ({
+    data: {
+      service: m.service,
+      metric: m.kind,
+      detection: drop(CHART_INFO.detection(m, b).data, "event", "service"),
+      mitigation: b.open ? null : drop(CHART_INFO.mitigation(m, b).data, "event", "service"),
+    },
+    flags: ["action", ...(b.incidentId == null ? ["false_alarm"] : [])],
+  }),
+  deploy: (m, d) => {
+    const { rel, rb: back, block: b } = deployStory(m, d);
+    if (d.kind === "ROLLBACK") {
+      return {
+        data: {
+          event: "rollback",
+          service: m.service,
+          from_version: d.previousVersion ?? null,
+          to_version: d.version ?? null,
+          rolled_back_at: isoLocal(axisTime(d.t)),
+          ago: ago(d.t),
+          after_release: rel ? dur(d.t - rel.t) : null,
+          incident_id: b ? b.incidentId ?? null : null,
+          reason: b ? b.reason ?? null : null,
+        },
+        flags: [],
+      };
+    }
+    return {
+      data: {
+        event: "release",
+        service: m.service,
+        version: d.version ?? null,
+        previous_version: d.previousVersion ?? null,
+        released_at: isoLocal(axisTime(d.t)),
+        ago: ago(d.t),
+        rolled_back: !!back,
+        rolled_back_after: back ? dur(back.t - d.t) : null,
+      },
+      flags: back ? ["version", "rolled_back"] : ["version"],
+    };
+  },
+  incident: (m, t) => ({
+    data: {
+      event: "incident",
+      service: m.service,
+      incident_id: t.incidentId,
+      type: human(t.type),
+      metric: m.kind,
+      started_at: isoLocal(axisTime(t.start)),
+      ended_at: t.end < AXIS ? isoLocal(axisTime(t.end)) : null,
+      lasted: dur(Math.min(t.end, AXIS) - t.start),
+      verdict: t.verdict ?? null,
+      detected_after: t.detectedAt != null && t.timeToDetect != null ? dur(t.timeToDetect) : null,
+      answered_after: t.timeToAnswer != null ? dur(t.timeToAnswer) : null,
+    },
+    flags: t.verdict === "missed" ? ["verdict"] : [],
+  }),
+};
 
 // ---------- Scale ----------
 // The latency and traffic scales are logarithmic: the incidents are ratios (x5, x0.1, x4),
@@ -223,13 +319,6 @@ function blockTip(m, b) {
 const UNIT = { latency: "ms", traffic: "rps" };
 const num = v => `${+v.toPrecision(3)}`;
 let THRESHOLD = 25;  // errorThresholdPct from the snapshot: lab 2.2's rule
-function valueText(kind, r) {
-  if (kind === "errors") {
-    return r.errorPct == null ? "No requests" : `${r.errorPct.toFixed(1)} % of ${plural(r.traffic, "request", "requests")}`;
-  }
-  const v = r[kind];
-  return kind === "latency" ? `${v >= 100 ? Math.round(v) : v.toFixed(1)} ms` : `${v} rps`;
-}
 
 // The nearest multiple of a fifth of the value's power of ten at or above / at or below it:
 // 152 → 160, 37 → 38, 248 → 260; 33 → 32, 170 → 160.
@@ -275,17 +364,20 @@ function logScale(kind, values) {
 }
 
 // ---------- Chart ----------
-// The title line (HTML), then the plot at the design's height, then the marker strip:
-// detection dots on one row, answer diamonds on the next (an answer lands about a second
-// after its detection, two pixels apart). The design's grid lines: top and middle on the
-// errors chart, the middle on latency, none on traffic.
+// The title line (HTML), then the plot at the design's height, then the marker strip: its track,
+// with the deploys' diamonds and the detection blocks' half diamonds on it, then the pills under
+// it. The design's grid lines: top and middle on the errors chart, the middle on latency, none on
+// traffic.
 const PLOT_H = { errors: 200, latency: 112, traffic: 64 };
 const GRID = { errors: [1, 0.5], latency: [0.5], traffic: [] };
 const STRIP_H = 26;
-const chartHeight = kind => (PLOT_H[kind] || 112) + STRIP_H;
-const DOT_R = 3.5, DIAMOND_R = 4.5;
+const PILL_BAND = 52;  // under the strip: the pills' carets (8 px), the pills (38) and 6 px under them
+const chartHeight = kind => (PLOT_H[kind] || 112) + STRIP_H + PILL_BAND;
+const HALF_R = 5;  // the marker strip's half diamonds: half of the timelines' event diamond (r 5)
 const LABEL_CHAR = 6.6;  // about the width of one Geist Mono character at 11 px
 const diamond = (x, y, r) => `M ${x} ${y - r} L ${x + r} ${y} L ${x} ${y + r} L ${x - r} ${y} Z`;
+// Half a diamond, its flat side on x: the left half points back (-1), the right half on (+1).
+const halfDiamond = (x, y, r, dir) => `M ${x} ${y - r} L ${x + dir * r} ${y} L ${x} ${y + r} Z`;
 
 // The pointer over a plot. The data moves under a still pointer every second, so each
 // redraw puts the crosshair and the tooltip on the second now under it.
@@ -293,6 +385,7 @@ let lineHover = null;  // { key, x, y }
 function hideLineTip() {
   if (tip.dataset.owner === "line") tip.classList.remove("on");
   document.querySelectorAll(".chart .crosshair").forEach(g => g.setAttribute("visibility", "hidden"));
+  document.querySelectorAll(".svc-row").forEach(row => setRowHot(row, "line", []));
 }
 document.addEventListener("pointermove", e => {
   const hit = e.target.closest?.(".chart .hit");
@@ -309,11 +402,12 @@ function hostWidth(host) {
 
 // A chart's <svg> and its layers (<g>s) are made on its first draw and kept. A redraw empties
 // the layer that only shows things and updates in place the nodes the pointer or the focus
-// can be on: the hit area, the boxes, the mark groups.
+// can be on: the hit area, the boxes, the deploy diamonds, the mark groups.
 function chartLayers(host) {
   if (!host._svg) {
     host._svg = s("svg", { class: "chart" }, host);
-    host._layers = Object.fromEntries(["boxes", "plot", "deploys", "labels", "hover", "marks"].map(n => [n, s("g", {}, host._svg)]));
+    host._layers = Object.fromEntries(["boxes", "plot", "deploys", "labels", "hover", "marks", "pills"]
+      .map(n => [n, s("g", {}, host._svg)]));
   }
   return host._layers;
 }
@@ -325,13 +419,14 @@ function drawChart(host) {
   const X = t => (Math.max(0, Math.min(t, AXIS)) / AXIS) * w;
   const recs = m.records.filter(r => r.t >= 0 && r.t <= AXIS);
   const scale = m.kind === "errors" ? errorScale() : logScale(m.kind, recs.map(m.value));
-  const PLOT_TOP = 0, plotH = PLOT_H[m.kind] || 112, PLOT_BOTTOM = PLOT_TOP + plotH, CHART_H = PLOT_BOTTOM + STRIP_H;
-  const DET_Y = PLOT_BOTTOM + 9, ANS_Y = PLOT_BOTTOM + 20;
+  const PLOT_TOP = 0, plotH = PLOT_H[m.kind] || 112, PLOT_BOTTOM = PLOT_TOP + plotH, CHART_H = PLOT_BOTTOM + STRIP_H + PILL_BAND;
+  const TRACK_Y = PLOT_BOTTOM + STRIP_H / 2;  // the marker strip's track line
   const Y = v => PLOT_TOP + plotH * (1 - scale.frac(v));
+  const row = host.closest(".svc-row");  // whose charts light and dim together (see "Hot marks")
   if (host._now) setText(host._now, nowText(m.kind, recs, m.value));
   if (host._range) setText(host._range, recs.length ? scale.range : "");
 
-  const { boxes, deploys, plot, labels, hover, marks } = chartLayers(host);
+  const { boxes, deploys, plot, labels, hover, marks, pills } = chartLayers(host);
   attrs(host._svg, { width: w, height: CHART_H, viewBox: `0 0 ${w} ${CHART_H}` });
 
   // The injected incidents on this metric (INCIDENT_METRIC in the state), by incident id.
@@ -340,7 +435,7 @@ function drawChart(host) {
     attrs(node, {
       class: t.verdict === "missed" ? "box missed" : "box",
       x: x0, y: PLOT_TOP, width: Math.max(2, x1 - x0), height: plotH,
-      "data-tip": incidentTip(t),
+      "data-tip": jsonTip(CHART_INFO.incident(m, t)), "data-tip-beside": "mark", "data-hk": hk("inc", t.incidentId),
     });
   });
 
@@ -353,7 +448,8 @@ function drawChart(host) {
     s("line", { class: "grid", x1: 0, x2: w, y1: y, y2: y }, plot);
   }
   s("line", { class: "baseline", x1: 0, x2: w, y1: PLOT_BOTTOM + 0.5, y2: PLOT_BOTTOM + 0.5 }, plot);
-  labels.replaceChildren();  // the scale's labels, over the deploy lines
+  s("line", { class: "mark-track", x1: 0, x2: w, y1: TRACK_Y, y2: TRACK_Y }, plot);  // the marks' track
+  labels.replaceChildren();  // the scale's labels, over the plot
   if (m.kind === "errors") {
     const y = Y(THRESHOLD);
     s("line", { class: "threshold", x1: 0, x2: w, y1: y, y2: y }, plot);
@@ -385,45 +481,55 @@ function drawChart(host) {
     s("text", { class: "scale", x: 0, y: PLOT_TOP + 4, "dominant-baseline": "hanging" }, labels).textContent = "No records yet";
   }
 
-  // The version changes (D-067): a line across the plot at each deploy and rollback, a
-  // keyboard stop with its own tooltip; the pointer gets the same words on the line's. A
-  // deploy's version sits at the top just left of its line, as the design's markers do; a
-  // rollback's label just right of it, so the two of a bad deploy, seconds apart, stay clear
-  // of each other. Only a row's top chart labels them, as in the design; the lines below
-  // carry the same tooltips. The versions are placed first, then the rollbacks, newest first: a label
-  // that would cover one already placed moves to the other side of its line, or hides if it
-  // fits there neither (its tooltip still says it).
+  // The version changes (D-067): a diamond on the marker strip's track at each deploy and
+  // rollback, the size of the timelines' event diamond, white for a release and grey for a
+  // rollback (amber is the agent's), each a keyboard stop with its own tooltip beside it. They
+  // are drawn under the detection and answer marks: the agent's rollback lands within seconds of
+  // the answer that called it, and the answer stays in front. A release's version sits on the
+  // track just left of its diamond, a rollback's label just right of it. Only a row's top chart
+  // labels them, as in the design; the charts below carry the same diamonds and tooltips. The
+  // versions are placed first, then the rollbacks, newest first: a label that would cover a mark
+  // on the track, or a label already placed, moves to the other side of its diamond, or hides if
+  // it fits on neither side (its tooltip still says it).
   const deployLabel = d => (d.kind === "ROLLBACK" ? "rollback" : `v ${d.version ?? "?"}`);
+  const HIT = HALF_R + 3, LABEL_GAP = HALF_R + 5;
   sync(deploys, m.deploys, d => d.key, () => {
-    const g = s("g", { tabindex: 0 });
-    s("line", { class: "deploy-line" }, g);
-    s("text", { class: "deploy-label", "dominant-baseline": "hanging" }, g);
+    const g = s("g", { tabindex: 0, "data-tip-beside": "mark" });
+    s("rect", { class: "deploy-hit" }, g);
+    g._anchor = s("path", { class: "deploy-mark" }, g);  // the tooltip sits beside the diamond, not its label
+    s("text", { class: "deploy-label", "dominant-baseline": "central" }, g);
     return g;
   }, (g, d) => {
-    const x = X(d.t);
+    const x = X(d.t), [hitArea, mark, label] = g.children;
     setClass(g, d.kind === "ROLLBACK" ? "deploy rollback" : "deploy");
-    g.setAttribute("data-tip", deployTip(d));
-    attrs(g.firstChild, { x1: x, x2: x, y1: PLOT_TOP, y2: PLOT_BOTTOM });
-    attrs(g.lastChild, { y: PLOT_TOP + 4 });
-    setText(g.lastChild, deployLabel(d));
+    setAttr(g, "data-tip", jsonTip(CHART_INFO.deploy(m, d)));
+    setAttr(g, "data-hk", deployKeys(m, d));
+    attrs(hitArea, { x: x - HIT, y: TRACK_Y - HIT, width: 2 * HIT, height: 2 * HIT });
+    attrs(mark, { d: diamond(x, TRACK_Y, HALF_R) });
+    attrs(label, { y: TRACK_Y });
+    setText(label, deployLabel(d));
   });
-  const topLabel = recs.length ? scale.labels.find(([v]) => Y(v) <= PLOT_TOP + 1) : null;
-  const minX = topLabel ? topLabel[1].length * LABEL_CHAR + 8 : 0;  // the scale's label has the top left
-  const taken = [], newest = m.deployLabels === false ? [] : m.deploys.map((d, i) => i).reverse();
+  // What the track already holds: every diamond, and every block from its detection's half to its
+  // answer's (to the right edge while the agent decides).
+  const taken = [
+    ...m.deploys.map(d => [X(d.t) - HALF_R, X(d.t) + HALF_R]),
+    ...m.blocks.map(b => [X(b.start) - HALF_R, b.open ? w : Math.max(X(b.start), X(b.end)) + HALF_R]),
+  ];
+  const newest = m.deployLabels === false ? [] : m.deploys.map((d, i) => i).reverse();
   if (m.deployLabels === false) for (const g of deploys.children) g.lastChild.setAttribute("visibility", "hidden");
   const order = [...newest.filter(i => m.deploys[i].kind !== "ROLLBACK"), ...newest.filter(i => m.deploys[i].kind === "ROLLBACK")];
   for (const i of order) {
     const d = m.deploys[i], x = X(d.t), width = deployLabel(d).length * LABEL_CHAR;
     const sides = d.kind === "ROLLBACK" ? ["right", "left"] : ["left", "right"];
     const fits = side => {
-      const [x0, x1] = side === "left" ? [x - 6 - width, x - 6] : [x + 6, x + 6 + width];
-      return x0 >= minX && x1 <= w && !taken.some(([a, b]) => x0 < b + 8 && a < x1 + 8) && [x0, x1];
+      const [x0, x1] = side === "left" ? [x - LABEL_GAP - width, x - LABEL_GAP] : [x + LABEL_GAP, x + LABEL_GAP + width];
+      return x0 >= 0 && x1 <= w && !taken.some(([a, b]) => x0 < b + 4 && a < x1 + 4) && [x0, x1];
     };
     const side = sides.find(fits), label = deploys.children[i].lastChild;
     label.setAttribute("visibility", side ? "inherit" : "hidden");
     if (!side) continue;
     taken.push(fits(side));
-    attrs(label, { x: side === "left" ? x - 6 : x + 6, "text-anchor": side === "left" ? "end" : "start" });
+    attrs(label, { x: side === "left" ? x - LABEL_GAP : x + LABEL_GAP, "text-anchor": side === "left" ? "end" : "start" });
   }
 
   // Hover: a hit area over the label band and the plot; the crosshair snaps to the nearest
@@ -451,39 +557,169 @@ function drawChart(host) {
     cross.setAttribute("visibility", "visible");
     const during = m.truth.find(g => r.t >= g.start && r.t <= g.end);
     const deploy = m.deploys.find(dp => Math.abs(dp.t - r.t) <= 1.5);
-    tipNode = null;
-    setHTML(tip, `<strong>${valueText(m.kind, r)}</strong>${ago(r.t)}` +
-      (deploy ? `<span class="rule"></span>${deployTip(deploy)}` : "") +
-      (during ? `<span class="rule"></span>${incidentTip(during)}` : ""));
+    setRowHot(row, "line", [during && hk("inc", during.incidentId), deploy && hk("dep", deploy.key)].filter(Boolean));
+    if (tipNode) hideTip();
+    setHTML(tip, jsonTip(CHART_INFO.point(m, r, during, deploy)));
     tip.dataset.owner = "line";
-    tip.classList.add("on");
-    placeTip(clientX, clientY);
+    tip.classList.add("json", "on");
+    // Beside the crosshair's point (at the pointer's height in a gap), its caret at it.
+    const box = host._svg.getBoundingClientRect(), px = box.left + x, py = v == null ? clientY : box.top + Y(v);
+    placeJSON({ left: px - 6, right: px + 6, top: py - 6, bottom: py + 6, x: px, y: py, gap: 8 });
   };
   if (lineHover && lineHover.key === m.key) hit._show(lineHover.x, lineHover.y);
 
-  // The marker strip: one group per block (by its key), from detection to the agent's answer.
+  // The marker strip: one group per block (by its key), on the track, from detection to the agent's
+  // answer: the left half of a diamond at the detection, the right half at the answer, their flat
+  // sides facing, and the yellow line between them (to the right edge while the agent is still
+  // deciding). Each half has its own tooltip and hit area, which stop at its flat side so the two
+  // never overlap, the detection's tooltip on its left and the answer's on its right; the rest of
+  // the group, the line between them, has the block's, both of them, as does its keyboard stop.
   sync(marks, m.blocks, b => b.key, () => {
-    const g = s("g", { tabindex: 0 });
+    const g = s("g", { tabindex: 0, "data-tip-beside": "mark" });
     s("rect", { class: "mark-hit" }, g);
     s("path", { class: "link" }, g);
-    s("circle", { class: "det", r: DOT_R }, g);
-    s("path", { class: "ans" }, g);
+    const dg = s("g", { class: "det-mark", "data-tip-beside": "mark", "data-tip-side": "left" }, g);  // clear of its other half
+    s("rect", { class: "mark-hit" }, dg);
+    s("path", { class: "det" }, dg);
+    const ag = s("g", { class: "ans-mark", "data-tip-beside": "mark" }, g);
+    s("rect", { class: "mark-hit" }, ag);
+    s("path", { class: "ans" }, ag);
     return g;
   }, (g, b) => {
-    const [hitArea, link, det, ans] = g.children;
+    const [hitArea, link, dg, ag] = g.children, [detHit, det] = dg.children, [ansHit, ans] = ag.children;
     const x0 = X(b.start), x1 = b.open ? w : Math.max(x0, X(b.end));
     setClass(g, b.incidentId == null ? "mark false-alarm" : "mark");
-    g.setAttribute("data-tip", blockTip(m, b));
-    attrs(hitArea, { x: x0 - 7, y: PLOT_BOTTOM + 1, width: x1 - x0 + 14, height: CHART_H - PLOT_BOTTOM - 1 });
-    attrs(det, { cx: x0, cy: DET_Y });
+    setAttr(g, "data-tip", jsonTip(CHART_INFO.block(m, b)));
+    setAttr(dg, "data-tip", jsonTip(CHART_INFO.detection(m, b)));
+    setAttr(g, "data-hk", blockKeys(b));
+    attrs(hitArea, { x: x0 - 7, y: PLOT_BOTTOM + 1, width: x1 - x0 + 14, height: STRIP_H - 1 });
+    attrs(det, { d: halfDiamond(x0, TRACK_Y, HALF_R, -1) });
+    attrs(detHit, { x: x0 - HIT, y: TRACK_Y - HIT, width: HIT, height: 2 * HIT });
+    attrs(link, { d: `M ${x0} ${TRACK_Y} H ${x1}` });
     if (b.open) {
-      attrs(link, { d: `M ${x0} ${DET_Y} H ${x1}` });
-      ans.setAttribute("visibility", "hidden");
+      ag.setAttribute("visibility", "hidden");
     } else {
-      attrs(link, { d: `M ${x0} ${DET_Y} H ${x1} V ${ANS_Y}` });
-      attrs(ans, { d: diamond(x1, ANS_Y, DIAMOND_R), visibility: "visible" });
+      attrs(ans, { d: halfDiamond(x1, TRACK_Y, HALF_R, 1) });
+      attrs(ansHit, { x: x1, y: TRACK_Y - HIT, width: HIT, height: 2 * HIT });
+      setAttr(ag, "data-tip", jsonTip(CHART_INFO.mitigation(m, b)));
+      ag.setAttribute("visibility", "visible");
     }
   });
+
+  // The pills (see "Chart pills"): one per dot and one per diamond in the window, under the strip.
+  const pillTop = PLOT_BOTTOM + STRIP_H + 8, marksOut = [];
+  for (const b of m.blocks) {
+    const x0 = X(b.start), x1 = Math.max(x0, X(b.end));
+    if (b.start >= 0) marksOut.push({ key: `${b.key}/d`, kind: "det", b, mx: x0, my: TRACK_Y + HALF_R });
+    if (!b.open && b.end >= 0) marksOut.push({ key: `${b.key}/a`, kind: "ans", b, mx: x1, my: TRACK_Y + HALF_R });
+  }
+  sync(pills, spreadPills(marksOut.map(q => chartPill(m, q)), 0, w), q => q.key, createChartPill,
+       (g, q) => updateChartPill(g, q, m, pillTop));
+  applyRowHot(row);  // the redraw set every mark's class anew
+}
+
+// ---------- Chart pills ----------
+// The timelines' sticky callouts, on the metric charts: under the marker strip, a pill per detection
+// and one per mitigation, two lines each, the tether at its half diamond's bottom corner. The
+// detection's: "Detected" in its blue, and
+// what the metric read at that second ("Error rate 58.8%"), or "False alarm" in grey when no
+// incident owns it. The mitigation's: "Mitigated" in its amber ("Answered" for an observe),
+// and the agent's action in its tone, green, or grey for an observe. A pill centres under its mark,
+// stops at the chart's edges and is pushed by its neighbours, 6 px apart; one that no longer fits at
+// the left drops out, so the oldest goes first (spreadPills, the timelines' rule). A caret on its top
+// edge and a tether point up at its mark, and it glides (CSS) as the marks move left with the clock.
+// Hovering it shows its mark's tooltip and lights its block (see "Hot marks"); its mark keeps the
+// keyboard's stop.
+const READING = {
+  errors: v => `Error rate ${v.toFixed(1)}%`, latency: v => `Latency ${Math.round(v)} ms`, traffic: v => `Traffic ${Math.round(v)} req/s`,
+};
+const blockKeys = b => (b.incidentId == null ? hk("blk", b.key) : `${hk("blk", b.key)} ${hk("inc", b.incidentId)}`);
+
+// A pill's words, tone and width for the mark q (a dot or a diamond of block q.b).
+function chartPill(m, q) {
+  const b = q.b;
+  if (q.kind === "det") {
+    const r = recordAt(m, b.start), v = r ? m.value(r) : null;
+    q.head = "Detected";
+    q.status = b.incidentId == null ? "False alarm" : v == null ? triggerLabel(b) : READING[m.kind](v);
+    q.tone = b.incidentId == null ? "muted" : null;
+  } else {
+    const observe = b.action === "OBSERVE";
+    q.head = observe ? "Answered" : "Mitigated";
+    q.status = actionSummary(b);
+    q.tone = observe ? "muted" : "good";
+  }
+  q.w = Math.ceil(10 + Math.max(textWidth(q.head, TL_FONT.id), textWidth(q.status, TL_FONT.status)) + 10);
+  q.left = 0;
+  return q;
+}
+
+function createChartPill() {
+  const g = s("g", { "data-tip-beside": "mark" });
+  g._p = {
+    tether: s("line", { class: "cp-tether" }, g),
+    box: s("rect", { class: "cp-box", rx: 7 }, g),
+    head: s("text", { class: "cp-head" }, g), status: s("text", { class: "cp-status" }, g),
+    caret: s("path", { class: "cp-caret" }, g), edge: s("path", { class: "cp-caret-edge" }, g),
+  };
+  return g;
+}
+
+// A pill sits at its left edge by a transform, which glides (CSS): the head on top, the words under
+// it in their tone. Its caret slides along its top edge under the mark, and the tether runs from
+// the caret up to the mark.
+function updateChartPill(g, q, m, top) {
+  const P = g._p, h = TL_Y.pillH, L = r1(q.left);
+  setClass(g, `cp cp-${q.kind}`);  // not "det" / "ans": those are the marks' own classes
+  setAttr(g, "data-tip", jsonTip(q.kind === "det" ? CHART_INFO.detection(m, q.b) : CHART_INFO.mitigation(m, q.b)));
+  setAttr(g, "data-hk", blockKeys(q.b));
+  if (g.style.transform !== `translate(${L}px, 0px)`) g.style.transform = `translate(${L}px, 0px)`;
+  put(P.box, { x: 0, y: top, width: q.w, height: h });
+  put(P.head, { x: 10, y: top + 16 });
+  setText(P.head, q.head);
+  put(P.status, { x: 10, y: top + 31 });
+  setText(P.status, q.status);
+  setClass(P.status, q.tone ? `cp-status ${q.tone}` : "cp-status");
+  const cx = r1(Math.max(12, Math.min(q.mx - L, q.w - 12)));
+  put(P.caret, { d: `M ${cx - 5} ${top + 1} L ${cx} ${top - 6} L ${cx + 5} ${top + 1} Z` });
+  put(P.edge, { d: `M ${cx - 5} ${top} L ${cx} ${top - 6} L ${cx + 5} ${top}` });
+  put(P.tether, { x1: cx, y1: top - 6, x2: q.mx - L, y2: q.my + 1.5 });
+}
+
+// ---------- Hot marks ----------
+// The two timelines' hover, on the metric charts too: while a mark of a row's charts is hot, every
+// other mark of them (the boxes, the deploy diamonds, the detection marks) dims (CSS), across all
+// of the row's charts. A mark is hot while the pointer is on it or the crosshair is on its second
+// (an incident's box, a deploy's diamond), or, with neither, while it has the focus. Each mark
+// carries the keys it answers to (data-hk): an incident's box and the detection marks it owns
+// share the incident's key, so either lights the other; a deploy's diamonds, one per chart, share
+// the deploy's,
+// and a release, its rollback and the incident the rollback answered light together (deployKeys).
+const hk = (kind, id) => `${kind}:${String(id).replace(/\s+/g, "_")}`;
+// A deploy diamond's keys: its own, the other deploy of its story's, and the incident its rollback
+// answered, so a release, its rollback and that incident's box and marks light together.
+function deployKeys(m, d) {
+  const { rel, rb, block } = deployStory(m, d);
+  return [d, rel, rb].filter((x, i, all) => x && all.indexOf(x) === i).map(x => hk("dep", x.key))
+    .concat(block && block.incidentId != null ? [hk("inc", block.incidentId)] : []).join(" ");
+}
+const hotKeys = el => (el ? (el.getAttribute("data-hk") || "").split(" ").filter(Boolean) : []);
+
+// What holds a row's hot keys: the pointer's, the crosshair's ("line") or the focus's.
+function setRowHot(row, which, keys) {
+  if (!row || !row._hot || row._hot[which].join(" ") === keys.join(" ")) return;
+  row._hot[which] = keys;
+  applyRowHot(row);
+}
+
+function applyRowHot(row) {
+  if (!row || !row._hot) return;
+  const h = row._hot, keys = h.pointer.length || h.line.length ? [...h.pointer, ...h.line] : h.focus;
+  const marks = [...row.querySelectorAll(".chart [data-hk]")];
+  const isHot = n => hotKeys(n).some(k => keys.includes(k));
+  const live = keys.length > 0 && marks.some(isHot);
+  for (const svg of row.querySelectorAll("svg.chart")) svg.classList.toggle("has-hot", live);
+  for (const n of marks) n.classList.toggle("hot", live && isHot(n));
 }
 
 // ---------- Rows ----------
@@ -547,6 +783,13 @@ function createRow() {
     missed: row.querySelector(".stat-missed"), remediate: row.querySelector(".stat.remediate"),
     charts: [], chartsKey: null,
   };
+  // The row's hot marks (see "Hot marks"): the mark under the pointer, or the focused one.
+  row._hot = { pointer: [], line: [], focus: [] };
+  const markOf = e => e.target.closest?.(".chart [data-hk]");
+  row.addEventListener("pointerover", e => setRowHot(row, "pointer", hotKeys(markOf(e))));
+  row.addEventListener("pointerleave", () => setRowHot(row, "pointer", []));
+  row.addEventListener("focusin", e => setRowHot(row, "focus", hotKeys(markOf(e))));
+  row.addEventListener("focusout", () => setRowHot(row, "focus", []));
   return row;
 }
 
@@ -633,6 +876,154 @@ function flowBody(row, cls, left, label) {
   return { body, value: detail.querySelector(".detail-value"), q: sel => body.querySelector(sel) };
 }
 
+// ---------- Row tooltips ----------
+// Every row of every list and of the score table has a tooltip of its own: what the row stands for,
+// as JSON, beside its table on the right (on the left, or under the row, where the window has no
+// room for it), its caret at the row; the row lights while it shows (see "Tooltip" below). ROW_INFO
+// says what each table's rows hold, one function per table, from the snapshot's item for the row
+// and its service: change a tooltip there. Keys are snake_case, as the windows' records are; times
+// are local ISO 8601. The keys in flags are in the accent, as their row is: a rolled-back release,
+// a flagged window's statuses, a P1, a critical finding, a score's wrong actions and false alarms.
+const isoLocal = sec => {
+  if (sec == null || !Number.isFinite(+sec)) return null;
+  const d = new Date(sec * 1000), off = -d.getTimezoneOffset(), a = Math.abs(off);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:` +
+    `${pad2(d.getSeconds())}${off < 0 ? "-" : "+"}${pad2(Math.floor(a / 60))}:${pad2(a % 60)}`;
+};
+const axisTime = t => (t == null ? null : UPDATED - (AXIS - t));  // an axis position as epoch seconds
+const tenth = v => (typeof v === "number" && !Number.isInteger(v) ? Math.round(v * 10) / 10 : v);
+const snake = text => String(text).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+
+// An agent's run on a timeline as a tooltip holds it: running or done, its label and its answer,
+// when it started and finished (none while running), and how long it has taken.
+function runInfo(r) {
+  if (!r) return null;
+  return {
+    state: r.open ? "running" : "done",
+    label: r.label ?? null,
+    outcome: r.outcome ?? r.outcomeText ?? null,
+    started_at: isoLocal(axisTime(r.start)),
+    finished_at: r.open ? null : isoLocal(axisTime(r.end)),
+    took: dur((r.open ? AXIS : r.end) - r.start),
+  };
+}
+
+// The runs of each item on a row's timeline, by its id: [the first lane's, the second lane's].
+function runsByItem(svc, idOf) {
+  const second = (svc.lanes || [])[1]?.key, byId = new Map();
+  for (const r of svc.runs || []) {
+    const id = idOf(r);
+    if (!byId.has(id)) byId.set(id, [null, null]);
+    byId.get(id)[r.lane === second ? 1 : 0] = r;
+  }
+  return byId;
+}
+
+const ROW_INFO = {
+  release: (r, svc) => {
+    const back = r.rolledBackAfter != null;
+    return {
+      data: {
+        service: svc.name,
+        version: r.version ?? null,
+        status: back ? "rolled_back" : r.version === svc.version ? "running" : "superseded",
+        deployed_at: isoLocal(r.deployedAt),
+        rolled_back_after: back ? r.rolledBackAfterText ?? dur(r.rolledBackAfter) : null,
+        release_key: r.key ?? null,
+      },
+      flags: back ? ["status", "rolled_back_after"] : [],
+    };
+  },
+  window: (w, svc) => {
+    const rec = w.record || {}, data = { service: svc.name };
+    for (const k in rec) data[k] = TIME_KEYS.has(k) && typeof rec[k] === "number" ? isoLocal(rec[k]) : tenth(rec[k]);
+    data.window_seconds = svc.windowSeconds || 10;
+    data.flags = w.flags || [];
+    return { data, flags: w.flags || [] };
+  },
+  ticket: (t, svc, runs) => {
+    const [c, r] = runs.get(t.id) || [], lanes = svc.lanes || [];
+    return {
+      data: {
+        id: t.id,
+        priority: t.priority ?? null,
+        subject: t.subject ?? null,
+        source: t.sourceName ?? t.source ?? null,
+        received_at: isoLocal(t.eventTime),
+        [snake(lanes[0]?.name || "classifier")]: runInfo(c),
+        [snake(lanes[1]?.name || "responder")]: runInfo(r),
+      },
+      flags: t.priority === "P1" ? ["priority"] : [],
+    };
+  },
+  finding: (f, svc, runs) => {
+    const [r, e] = runs.get(f.id) || [], lanes = svc.lanes || [];
+    const ours = runInfo(r);
+    if (ours && r.waitFrom != null && r.waitTo != null) ours.waited_on_patch = dur(r.waitTo - r.waitFrom);
+    return {
+      data: {
+        id: f.id,
+        cve: f.cveId ?? null,
+        repository: f.repository ?? null,
+        cvss_score: f.cvssScore == null ? null : Math.round(f.cvssScore * 10) / 10,
+        critical: !!f.critical,
+        scanned_at: isoLocal(f.eventTime),
+        [snake(lanes[0]?.name || "security agent")]: ours,
+        [snake(lanes[1]?.name || "patch agent")]: e ? {
+          took: e.durationText || dur(e.duration || 0),
+          started_at: isoLocal(e.startedAt), finished_at: isoLocal(e.finishedAt),
+          reply: e.reply ?? null,
+        } : null,
+      },
+      flags: f.critical ? ["cvss_score", "critical"] : [],
+    };
+  },
+  score: r => {
+    const n = k => r[k] ?? 0, anomalies = n("anomalies");
+    return {
+      data: {
+        use_case: r.name,
+        anomalies,
+        correct: n("correct"),
+        wrong_action: n("wrongAction"),
+        false_alarms: n("falseAlarms"),
+        accuracy: anomalies ? Math.round((n("correct") / anomalies) * 100) / 100 : null,
+      },
+      flags: [n("wrongAction") && "wrong_action", n("falseAlarms") && "false_alarms"].filter(Boolean),
+    };
+  },
+};
+
+// A value as indented JSON in HTML, each part classed for its colour (CSS: the .j- classes). A
+// short array of plain values stays on one line.
+function jsonHTML(v, flags, depth = 0, flagged = false) {
+  const pad = "  ".repeat(depth), p = t => `<span class="j-p">${t}</span>`;
+  if (Array.isArray(v)) {
+    if (!v.length) return p("[]");
+    if (v.every(x => x == null || typeof x !== "object")) {
+      return `${p("[")}${v.map(x => jsonHTML(x, flags, depth + 1, flagged)).join(`${p(",")} `)}${p("]")}`;
+    }
+    return `${p("[")}\n${v.map(x => `${pad}  ${jsonHTML(x, flags, depth + 1, flagged)}`).join(`${p(",")}\n`)}\n${pad}${p("]")}`;
+  }
+  if (v && typeof v === "object") {
+    const keys = Object.keys(v);
+    if (!keys.length) return p("{}");
+    return `${p("{")}\n${keys.map(k => `${pad}  <span class="j-key">${esc(JSON.stringify(k))}</span>${p(":")} ` +
+      jsonHTML(v[k], flags, depth + 1, flags.has(k))).join(`${p(",")}\n`)}\n${pad}${p("}")}`;
+  }
+  if (typeof v === "number" && !Number.isFinite(v)) v = null;
+  const cls = flagged ? "j-flag" : v == null || typeof v === "boolean" ? "j-lit" : typeof v === "number" ? "j-num" : "j-str";
+  return `<span class="${cls}">${esc(typeof v === "string" ? JSON.stringify(v) : String(v))}</span>`;
+}
+const jsonTip = info => `<code class="json">${jsonHTML(info.data, new Set(info.flags || []))}</code>`;
+
+// A row that shows its tooltip beside its table, and takes the focus for the keyboard.
+function besideTip(n) {
+  n.setAttribute("data-tip-beside", "row");
+  n.setAttribute("tabindex", "0");
+  return n;
+}
+
 // ---------- Arrivals ----------
 // How a list row takes in what the snapshot brings (D-068): an item whose key the page hasn't
 // seen arrives, unless it is the first snapshot or the item is older than the row allows (a
@@ -713,7 +1104,7 @@ function updateReleaseRow(row, svc) {
   const fresh = freshItems(rl, list, r => r.key, r => r.deployedAt);
 
   sync(rl.rows, list, r => r.key, r => {
-    const n = document.createElement("div");
+    const n = besideTip(document.createElement("div"));
     n.innerHTML = '<span class="rl-version"></span><span class="rl-at"></span><span class="rl-back"></span>';
     if (fresh.includes(r)) fadeIn(n);  // as the packet lands
     return n;
@@ -726,6 +1117,7 @@ function updateReleaseRow(row, svc) {
     setText(version, `v ${r.version ?? "?"}`);
     setText(at, `deployed at ${ticketTime(r.deployedAt)}`);
     setText(rolled, back ? `rolled back after ${r.rolledBackAfterText}` : "");
+    setAttr(n, "data-tip", jsonTip(ROW_INFO.release(r, svc)));
   });
   if (fresh.length) {
     replay(rl.rows, "rpush");
@@ -740,7 +1132,7 @@ function updateReleaseRow(row, svc) {
 // sub-services in our data), its ambient flow running into the Σ box of the window Flink
 // aggregates (svc.windowSeconds, 10 s; the design's 5 s is not ours), then a line on to
 // "Aggregated records": the newest service_health windows, each one line of the record's own
-// JSON, cut at the panel's width, its tooltip the whole record. A status that flags the window
+// JSON, cut at the panel's width, its tooltip the whole record (see "Row tooltips"). A status that flags the window
 // and the value it judges (svc.windows.newest[].flags; the value comes first, so it shows on a
 // line cut short) are accent and bold, and tint the line. A window the page hasn't
 // seen (not on the first snapshot) flushes the box and starts its fill again, sends a packet
@@ -767,11 +1159,6 @@ function recordLine(w) {
     return `<span class="k">"${k}":</span><span class="${flags.has(k) ? "flag" : cls}">${text}</span>`;
   });
   return `<span class="k">{</span>${parts.join('<span class="k">,</span>')}<span class="k">}</span>`;
-}
-function recordTip(w) {
-  const rec = w.record || {};
-  const lines = Object.keys(rec).map(k => `${esc(k)}: ${recordValue(k, rec[k]).text}`);
-  return `<strong>Window to ${clockOf(w.windowEnd)}</strong><span class="record">${lines.join("<br>")}</span>`;
 }
 
 function createWindowsBody(row, svc) {
@@ -810,7 +1197,7 @@ function updateWindowsRow(row, svc) {
   const fresh = freshItems(ag, list, w => w.key, w => w.windowEnd, WINDOW_FRESH_SECONDS);
 
   sync(ag.rows, list, w => w.key, w => {
-    const n = document.createElement("div");
+    const n = besideTip(document.createElement("div"));
     n.innerHTML = '<div class="ag-json"></div>';
     if (fresh.includes(w)) fadeIn(n, 3800);  // as the packet lands, which is sooner here
     return n;
@@ -818,7 +1205,7 @@ function updateWindowsRow(row, svc) {
     const flagged = (w.flags || []).length > 0;
     setClass(n, `ag-row${flagged ? " flagged" : ""}${n._fresh ? " fresh" : ""}`);
     setHTML(n.firstChild, recordLine(w));
-    n.setAttribute("data-tip", recordTip(w));
+    setAttr(n, "data-tip", jsonTip(ROW_INFO.window(w, svc)));
   });
 
   if (first && list.length) {  // the fill picks up where the newest window's arrival left it
@@ -919,8 +1306,9 @@ function updateTicketRow(row, svc) {
 
   // The list: the newest tickets, by id.
   setText(tk.received, `${(svc.tickets && svc.tickets.received) || 0} received`);
+  const runs = runsByItem(svc, r => r.ticketId);
   sync(tk.rows, list, t => t.id, t => {
-    const r = document.createElement("div");
+    const r = besideTip(document.createElement("div"));
     r.innerHTML = '<span class="tk-badge"></span><div class="tk-text"><span class="tk-title"></span>' +
       '<span class="tk-sub"><span class="tk-id"></span><span class="tk-from"></span></span></div>';
     if (fresh.includes(t)) fadeIn(r);
@@ -930,9 +1318,9 @@ function updateTicketRow(row, svc) {
     const [badge, text] = r.children, [title, sub] = text.children;
     setText(badge, t.priority || "");
     setText(title, t.subject || "");
-    setAttr(title, "title", t.subject || "");
     setText(sub.firstChild, t.id);
     setText(sub.lastChild, ` from ${t.sourceName || "?"} at ${ticketTime(t.eventTime)}`);
+    setAttr(r, "data-tip", jsonTip(ROW_INFO.ticket(t, svc, runs)));
   });
   if (fresh.length) replay(tk.rows, "push");
   for (const t of fresh.slice().reverse()) {  // oldest first, so the newest colours last
@@ -1060,8 +1448,9 @@ function updateSecurityRow(row, svc) {
 
   // The list: the newest findings, by id.
   setText(sc.scanned, `${findings.scanned || 0} scanned`);
+  const runs = runsByItem(svc, r => r.findingId);
   sync(sc.rows, list, f => f.id, f => {
-    const r = document.createElement("div");
+    const r = besideTip(document.createElement("div"));
     r.innerHTML = '<div class="sc-text"><span class="sc-repo"></span><span class="sc-sub"></span></div><span class="sc-score"></span>';
     if (fresh.includes(f)) fadeIn(r);  // as the packet lands
     return r;
@@ -1071,6 +1460,7 @@ function updateSecurityRow(row, svc) {
     setText(repo, f.repository || "?");
     setText(sub, `${f.cveId || "?"} · ${f.id}`);
     setText(score, f.cvssScore == null ? "" : `CVSS ${Number(f.cvssScore).toFixed(1)}`);
+    setAttr(r, "data-tip", jsonTip(ROW_INFO.finding(f, svc, runs)));
   });
   if (fresh.length) {
     const crit = fresh.some(f => f.critical) ? "yes" : "no";  // a critical one among them takes the accent
@@ -1469,11 +1859,18 @@ function arrow(path, hit, on, x, from, to) {
 // oldest goes first. A pill is as wide as its wider line, the item's id (cfg.pill's head) or the
 // label of the run the row names under it.
 function placePills(items, cfg, X, pl, pr) {
-  const pills = items.map(it => {
+  return spreadPills(items.map(it => {
     const { head, run } = cfg.pill(it), status = run ? run.label || "" : "";
     const w = Math.ceil(10 + Math.max(textWidth(head, TL_FONT.id), status ? textWidth(status, TL_FONT.status) : 0) + 10);
     return { it, head, status, tone: run ? run.tone : null, w, mx: X(it.mark.t), left: 0 };
-  }).sort((a, b) => a.mx - b.mx);
+  }), pl, pr);
+}
+
+// Pills (each its width w and its mark's x, mx) from pl to pr: each centred on its mark, stopped at
+// the edges, pushed by its neighbours PILL_GAP apart; those that no longer fit at the left drop out.
+// The metric charts' pills (see "Chart pills") share it.
+function spreadPills(pills, pl, pr) {
+  pills.sort((a, b) => a.mx - b.mx);
   for (const q of pills) q.left = Math.max(pl, Math.min(q.mx - q.w / 2, pr - q.w));
   for (let i = 1; i < pills.length; i++) pills[i].left = Math.max(pills[i].left, pills[i - 1].left + pills[i - 1].w + PILL_GAP);
   for (let i = pills.length - 1; i >= 0; i--) {
@@ -1537,11 +1934,12 @@ function renderIssues(ui, I, words) {
 // The score table under the rows (D-076): a row per use case of progress, with its name, then the
 // Total, all as the state sends them (D.score: it adds the Total up, and the names come with it,
 // as the rows' do, D-068). It lives outside #rows, which render() syncs one child per service and
-// would take it for a row it no longer has. Plain for now: the design comes later.
+// would take it for a row it no longer has. Plain for now: the design comes later. Each row, the
+// Total's too, has its tooltip beside the table (see "Row tooltips").
 const scoreRows = document.getElementById("score-rows");
-const scoreTotal = document.getElementById("score-total");
+const scoreTotal = besideTip(document.getElementById("score-total"));
 function createScoreRow() {
-  const tr = document.createElement("tr");
+  const tr = besideTip(document.createElement("tr"));
   tr.innerHTML = `<th scope="row"></th>${["anomalies", "correct", "wrongAction", "falseAlarms"]
     .map(k => `<td data-k="${k}"></td>`).join("")}`;
   return tr;
@@ -1554,16 +1952,28 @@ function renderScore(score) {
   sync(scoreRows, score.rows || [], r => r.name, createScoreRow, (tr, r) => {
     setText(tr.firstElementChild, r.name);
     setCounts(tr, r);
+    setAttr(tr, "data-tip", jsonTip(ROW_INFO.score(r)));
   });
   setCounts(scoreTotal, score.total || {});
+  setAttr(scoreTotal, "data-tip", jsonTip(ROW_INFO.score({ ...(score.total || {}), name: "Total" })));
 }
 
 // ---------- Tooltip ----------
 // A box's or a mark's tooltip follows its node, which outlives the snapshots: each one
 // refreshes the words (an answer arrived, the times moved) or hides the tooltip once the
-// node has left.
+// node has left. The JSON ones (.tip.json) sit beside what they tell, not at the pointer, their
+// caret at it (data-tip-beside): a row's beside its table, and its row lights (data-hot) while it
+// shows (see "Row tooltips"); a chart mark's beside the mark, and the crosshair's beside its
+// point (see "Chart tooltips"). The rows move under a still
+// pointer (a new one pushes them down), so after a snapshot or a push the pointer's row tooltip
+// goes to the row now under it, or hides; the focus's stays on its row. The timelines' tooltips
+// follow the pointer.
 const tip = document.getElementById("tip");
-let tipNode = null;  // the node the tooltip is on; null when hidden or on a plot
+let tipNode = null;    // the node the tooltip is on; null when hidden or on a plot
+let tipBy = null;      // what put it there: "pointer" or "focus"
+let pointerAt = null;  // the pointer's last position, { x, y }
+const beside = n => n.hasAttribute("data-tip-beside");
+const isRow = n => n.getAttribute("data-tip-beside") === "row";
 function placeTip(x, y) {
   const r = tip.getBoundingClientRect();
   let left = x + 14, top = y + 16;
@@ -1572,32 +1982,149 @@ function placeTip(x, y) {
   tip.style.left = `${Math.max(8, left)}px`;
   tip.style.top = `${Math.max(8, top)}px`;
 }
-function showTip(node, x, y) {
+
+// What a JSON tooltip sits beside, in the window's px: the edges it goes right or left of, the
+// top and bottom it goes under or over, and the point (x, y) its caret aims at. A row: its table's
+// sides at the row's middle. A mark: itself (its _anchor, where it has one: a deploy's diamond).
+function anchorOf(node) {
+  const kind = node.getAttribute("data-tip-beside"), r = (node._anchor || node).getBoundingClientRect();
+  const x = (r.left + r.right) / 2, prefer = node.getAttribute("data-tip-side");
+  if (kind === "row") {
+    const t = (node.closest(".list, table") || node).getBoundingClientRect();
+    return { left: t.left, right: t.right, top: r.top, bottom: r.bottom, x: r.left + 32, y: (r.top + r.bottom) / 2, gap: 12 };
+  }
+  return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, x, y: (r.top + r.bottom) / 2, gap: 8, prefer };
+}
+
+// A JSON tooltip beside its anchor: right of it (left, where the anchor prefers it), else on the
+// other side, else under it (over it at the window's foot), within the window, its caret (--caret,
+// data-side) at the anchor's point.
+function placeJSON(a) {
+  const { width: w, height: h } = tip.getBoundingClientRect();
+  const M = 8, gap = a.gap ?? 12;
+  const fits = { right: a.right + gap + w <= innerWidth - M, left: a.left - gap - w >= M };
+  let side = (a.prefer === "left" ? ["left", "right"] : ["right", "left"]).find(k => fits[k])
+    || (a.bottom + gap + h <= innerHeight - M ? "below" : "above");
+  let left = side === "left" ? a.left - gap - w : a.right + gap, top, caret;
+  if (side === "right" || side === "left") {
+    top = Math.max(M, Math.min(a.y - 20, innerHeight - M - h));
+    caret = Math.max(12, Math.min(a.y - top, h - 12));
+  } else {
+    left = Math.max(M, Math.min(a.x - 16, innerWidth - M - w));
+    top = Math.max(M, side === "below" ? a.bottom + gap : a.top - gap - h);
+    caret = Math.max(12, Math.min(a.x - left, w - 12));
+  }
+  tip.dataset.side = side;
+  tip.style.setProperty("--caret", `${Math.round(caret)}px`);
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+}
+
+function showTip(node, x, y, by) {
   delete tip.dataset.owner;
+  if (tipNode && tipNode !== node) tipNode.removeAttribute("data-hot");
   tipNode = node;
+  tipBy = by;
   setHTML(tip, node.getAttribute("data-tip"));
+  tip.classList.toggle("json", beside(node));
   tip.classList.add("on");
-  placeTip(x, y);
+  if (isRow(node)) node.setAttribute("data-hot", "");
+  if (beside(node)) placeJSON(anchorOf(node));
+  else placeTip(x, y);
 }
 function hideTip() {
+  if (tipNode) tipNode.removeAttribute("data-hot");
   tipNode = null;
   tip.classList.remove("on");
 }
 function refreshTip() {
   if (!tipNode) return;
-  if (tipNode.isConnected) setHTML(tip, tipNode.getAttribute("data-tip"));
+  if (isRow(tipNode)) return recheckRow();
+  if (!tipNode.isConnected) return hideTip();
+  setHTML(tip, tipNode.getAttribute("data-tip"));
+  if (beside(tipNode)) placeJSON(anchorOf(tipNode));  // a mark moves left with the clock
+}
+// A row's tooltip after the rows moved: the pointer's on the row now under it, the focus's on its
+// row wherever it went, hidden when there is none.
+function recheckRow() {
+  let node = tipNode.isConnected ? tipNode : null;
+  if (tipBy === "pointer") {
+    const under = pointerAt && document.elementFromPoint(pointerAt.x, pointerAt.y);
+    node = under ? under.closest("[data-tip]") : null;
+    if (node && !isRow(node)) node = null;
+  }
+  if (node) showTip(node, 0, 0, tipBy);
   else hideTip();
 }
+// After a scroll or a resize: a row's tooltip as after a push, a mark's beside its mark again.
+function replaceTip() {
+  if (!tipNode || !beside(tipNode)) return;
+  if (isRow(tipNode)) recheckRow();
+  else if (tipNode.isConnected) placeJSON(anchorOf(tipNode));
+}
 const tipTarget = e => e.target.closest?.("[data-tip]");
-document.addEventListener("pointerover", e => { const n = tipTarget(e); if (n) showTip(n, e.clientX, e.clientY); });
-document.addEventListener("pointermove", e => { if (tipNode && tipTarget(e)) placeTip(e.clientX, e.clientY); });
+document.addEventListener("pointerover", e => { const n = tipTarget(e); if (n) showTip(n, e.clientX, e.clientY, "pointer"); });
+document.addEventListener("pointermove", e => {
+  pointerAt = { x: e.clientX, y: e.clientY };
+  if (tipNode && !beside(tipNode) && tipTarget(e)) placeTip(e.clientX, e.clientY);
+});
 document.addEventListener("pointerout", e => { if (tipTarget(e)) hideTip(); });
 document.addEventListener("focusin", e => {
   const n = tipTarget(e); if (!n) return;
   const r = n.getBoundingClientRect();
-  showTip(n, r.left + r.width / 2, r.bottom);
+  showTip(n, r.left + r.width / 2, r.bottom, "focus");
 });
 document.addEventListener("focusout", hideTip);
+// A list's push has ended: its rows sit where they will stay.
+document.addEventListener("animationend", e => {
+  if (tipNode && isRow(tipNode) && e.target.contains?.(tipNode)) recheckRow();
+});
+addEventListener("resize", replaceTip);
+addEventListener("scroll", replaceTip, { passive: true, capture: true });
+
+// ---------- Copying a row ----------
+// A row's tooltip can be copied (see "Row tooltips"). While the tooltip shows, its row has a copy
+// icon at its right end (CSS). A click anywhere on the row, or Enter on it, copies the tooltip's
+// JSON as it reads, and the icon turns to a check for a moment (data-copied). A click that ends a
+// text selection leaves the selection to copy. The Clipboard API needs a secure context: the wall
+// has one on localhost but not on a second device (app.py --host 0.0.0.0, plain http), where it
+// copies through a hidden textarea instead.
+const scratch = document.createElement("template");
+const tipText = html => { scratch.innerHTML = html; return scratch.content.textContent; };
+
+function copyText(text) {
+  if (navigator.clipboard && isSecureContext) return navigator.clipboard.writeText(text);
+  const area = document.createElement("textarea"), back = document.activeElement;
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.cssText = "position: fixed; top: 0; left: 0; opacity: 0;";
+  document.body.append(area);
+  area.select();
+  const ok = document.execCommand("copy");
+  area.remove();
+  back?.focus?.({ preventScroll: true });  // the row, whose tooltip the textarea's focus hid
+  return ok ? Promise.resolve() : Promise.reject(new Error("the browser refused to copy"));
+}
+
+function copyRow(row) {
+  copyText(tipText(row.getAttribute("data-tip") || "")).then(() => {
+    row.setAttribute("data-copied", "");
+    clearTimeout(row._copied);
+    row._copied = setTimeout(() => row.removeAttribute("data-copied"), 1200);
+  }, err => console.warn("ops wall: copying the row failed", err));
+}
+
+const copyTarget = e => e.target.closest?.('[data-tip-beside="row"]');
+document.addEventListener("click", e => {
+  const row = copyTarget(e);
+  if (row && getSelection().isCollapsed) copyRow(row);
+});
+document.addEventListener("keydown", e => {
+  const row = copyTarget(e);
+  if (!row || e.key !== "Enter" || e.repeat) return;
+  e.preventDefault();
+  copyRow(row);
+});
 
 // ---------- Data flow ----------
 // The header's "Data flow" link opens docs/data-flow.html over the whole window (D-075): a

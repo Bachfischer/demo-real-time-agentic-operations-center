@@ -4,7 +4,13 @@
    The design's palette: near-black surfaces, two line greys, four text greys, an amber
    accent, blue and green. The dotted page, the "+" corner marks and the Issues panels come
    from the same file. Geist and Geist Mono are vendored from it (D-040): Geist for text,
-   Geist Mono for numbers, ids, times and axes. */
+   Geist Mono for numbers, ids, times and axes.
+
+   Every row of the lists and of the score table lights while hovered or focused and shows its
+   JSON beside its table ("Row tooltips", below), which a click on the row copies ("Copying a
+   row", below); the metric charts' marks show theirs beside the
+   mark, carry the timelines' pills under their marker strip ("The charts' pills", below), and dim
+   every mark but the hot one, as the timelines do ("Hot marks", below). */
 
 @font-face {
   font-family: "Geist";
@@ -150,6 +156,25 @@ body {
 .chart-box.traffic .chart-now { color: var(--blue); }
 .chart-host { min-width: 0; }
 
+/* The charts' pills, the timelines' sticky callouts under the marker strip: one per detection, its
+   head and edge in the detection's blue, and one per mitigation, in its amber; the words under the
+   head in their tone. A pill glides when its mark moves or a neighbour pushes it. */
+.cp { cursor: default; transition: transform 250ms ease-out; }
+.cp-box, .cp-caret { fill: var(--raised); }
+.cp-caret-edge { fill: none; }
+.cp.cp-det .cp-box, .cp.cp-det .cp-caret-edge { stroke: rgba(143, 184, 255, 0.38); }
+.cp.cp-ans .cp-box, .cp.cp-ans .cp-caret-edge { stroke: rgba(245, 181, 68, 0.38); }
+.cp-tether { stroke-opacity: 0.6; }
+.cp.cp-det .cp-tether { stroke: var(--cyan); }
+.cp.cp-ans .cp-tether { stroke: var(--amber); }
+.chart .cp-head { font-family: var(--mono); font-size: 12px; font-weight: 500; }
+.cp.cp-det .cp-head { fill: var(--blue); }
+.cp.cp-ans .cp-head { fill: var(--accent); }
+.cp-status { font-size: 12px; fill: var(--text); }
+.cp-status.good { fill: var(--green); }
+.cp-status.muted { fill: var(--text-2); }
+.cp-status.bad { fill: var(--crit); }
+
 /* Every row's time axis, the design's: −2m … now */
 .axis {
   display: flex; justify-content: space-between; padding-top: 2px;
@@ -181,21 +206,28 @@ body {
 .chart .grid { stroke: #1A1D22; stroke-width: 1; stroke-dasharray: 3 3; }
 .box      { fill: rgba(255, 107, 107, 0.22); }
 .box.missed { stroke: var(--truth); stroke-width: 1.25; stroke-dasharray: 4 3; }
-.det      { fill: var(--cyan); }
-.false-alarm .det { fill: var(--midnight); stroke: var(--cyan); stroke-width: 1.5; }
-.link     { fill: none; stroke: var(--cyan); stroke-width: 1.25; opacity: 0.75; }
-.ans      { fill: var(--amber); stroke: var(--midnight); stroke-width: 1; }
-/* D-067, web-gateway's errors chart: lab 2.2's threshold; a deploy is the design's deploy
-   marker (accent, dashed, its version at the top), a rollback the same in grey */
+/* The marker strip: a track line as the timelines' event track; on it the deploys' diamonds
+   (below, with the threshold) and the left half of a diamond
+   at a detection (hollow for a false alarm), the right half at the agent's answer, both in amber,
+   with no stroke so the two close into one diamond when they meet, and a yellow line between. */
+.chart .mark-track { stroke: var(--line); }
+.det      { fill: var(--amber); }
+.false-alarm .det { fill: var(--midnight); stroke: var(--amber); stroke-width: 1.5; stroke-linejoin: round; }
+.link     { fill: none; stroke: var(--amber); stroke-width: 1.5; }
+.ans      { fill: var(--amber); }
+/* D-067, web-gateway's errors chart: lab 2.2's threshold. A deploy is a diamond on the marker
+   strip's track, the timelines' event diamond: white for a release, its version beside it on the
+   track, grey for a rollback, labelled "rollback"; not amber, which is the agent's. A label cuts
+   the track line with a halo of the panel's colour. */
 .threshold { stroke: var(--crit); stroke-width: 1; stroke-dasharray: 4 3; opacity: 0.85; }
 .chart .threshold-label { fill: var(--crit); }
-.deploy-line { stroke: var(--accent); stroke-width: 1; stroke-dasharray: 3 3; }
-.rollback .deploy-line { stroke: var(--text-soft); }
+.deploy-mark { fill: var(--text); }
+.rollback .deploy-mark { fill: var(--text-2); }
 .deploy-label {
-  fill: var(--accent); font-family: var(--mono); font-size: 11px; font-weight: 500;
+  fill: var(--text); font-family: var(--mono); font-size: 11px; font-weight: 500;
   paint-order: stroke; stroke: var(--surface); stroke-width: 6px; stroke-linejoin: round;
 }
-.rollback .deploy-label { fill: var(--text-soft); }
+.rollback .deploy-label { fill: var(--text-2); }
 
 .chart { display: block; overflow: visible; }
 /* The scale's labels sit on the plot with a halo of the panel's colour, the design's padded label */
@@ -207,12 +239,18 @@ body {
 .chart .cross     { stroke: var(--text-2); stroke-width: 1; }
 .chart .cross-dot { fill: var(--text); stroke: var(--midnight); stroke-width: 2; }
 .chart .hit       { fill: transparent; cursor: crosshair; }
-.chart .mark-hit  { fill: transparent; }
+.chart .mark-hit, .chart .deploy-hit { fill: transparent; }
 .chart [data-tip] { cursor: default; outline: none; }
 .chart .box:focus-visible { stroke: var(--text); stroke-width: 2; stroke-dasharray: none; }
-.chart .deploy:focus-visible .deploy-line { stroke-width: 2.5; stroke-dasharray: none; }
+.chart .deploy:focus-visible .deploy-mark { stroke: var(--blue); stroke-width: 2; stroke-linejoin: round; }
 .chart .mark:focus-visible .det,
 .chart .mark:focus-visible .ans { stroke: var(--text); stroke-width: 2; }
+/* Hot marks: while one mark of a row's charts is hot (under the pointer or the crosshair, or
+   focused), every other box, deploy diamond and detection mark of them dims, the timelines' way, and
+   a hot incident's box deepens. */
+.chart.has-hot .box:not(.hot), .chart.has-hot .deploy:not(.hot), .chart.has-hot .mark:not(.hot),
+.chart.has-hot .cp:not(.hot) { opacity: 0.28; }
+.chart .box.hot { fill: rgba(255, 107, 107, 0.34); }
 
 /* A ticket row (checkout, D-068): the sources and the list, then the timeline, the security
    row's (below; checkout's issue 13). Sizes, colours and animations are the design's. Its status
@@ -488,7 +526,6 @@ body {
 .ag-json .flag { color: var(--accent); font-weight: 700; }
 /* A new window's line waits for its packet, then fades in as the lines slide down. */
 .ag-row.fresh { animation: ifresh 3s ease-out .6s backwards; }
-.tip .record { display: block; margin-top: 4px; font-family: var(--mono); font-size: 11px; color: var(--text-soft); }
 
 /* The design's animations: the ambient flow, a new ticket's dot, ring, push and fade. Each
    comes in -a/-b twins so the page can start it again. */
@@ -559,12 +596,53 @@ body {
 .score-table { width: 100%; max-width: 760px; border-collapse: collapse; font-size: 13px; }
 .score-table th, .score-table td { padding: 9px 12px; border-bottom: 1px solid var(--hairline); }
 .score-table :is(th, td):first-child { padding-left: 0; }
-.score-table :is(th, td):last-child { padding-right: 0; }
+.score-table :is(th, td):last-child { padding-right: 24px; }  /* a gutter for a row's copy icon */
 .score-table th { text-align: left; font-weight: 500; color: var(--text-soft); }
 .score-table thead th { font-size: 12px; color: var(--text-2); }
 .score-table thead th + th { text-align: right; }
 .score-table td { text-align: right; font-family: var(--mono); color: var(--text); }
 .score-table tfoot :is(th, td) { border-top: 1px solid var(--line); border-bottom: 0; font-weight: 600; color: var(--text); }
+
+/* Row tooltips: a list's row, or the score table's, lights while its tooltip shows (data-hot: on
+   hover or focus), the raised grey with an edge in the row's tone, or a deeper accent tint on a row
+   the accent marks already. The score table's light reaches past its flush cells, so its edge sits
+   where a list's does. */
+:is(.rl-row, .tk-row, .sc-row, .ag-row) { --lit: var(--raised); --edge: var(--text-2); cursor: pointer; }
+:is(.rl-row.rolled-back, .tk-row.p1, .sc-row.critical, .ag-row.flagged) { --lit: rgba(245, 181, 68, 0.17); --edge: var(--accent); }
+:is(.rl-row, .tk-row, .sc-row, .ag-row)[data-hot] { background: var(--lit); box-shadow: inset 2px 0 0 var(--edge); }
+:is(.rl-row, .tk-row, .sc-row, .ag-row):focus-visible { outline-offset: -2px; }
+.score-table :is(tbody, tfoot) tr { cursor: pointer; }
+.score-table tr[data-hot] > * { background: var(--raised); }
+.score-table tr[data-hot] > :first-child { box-shadow: -12px 0 0 var(--raised), -14px 0 0 var(--text-2); }
+.score-table tr[data-hot] > :last-child { box-shadow: 12px 0 0 var(--raised); }
+.score-table tr:focus-visible { outline-offset: -2px; }
+
+/* Copying a row: a lit row shows a copy icon at its right end, in its edge's tone, and a click on
+   the row copies its tooltip's JSON; the icon turns to a green check for a moment (data-copied).
+   On a list's row the icon sits over the row's end, on the light's colour made solid (the lit
+   tint over the list's ground), which fades in from the left over what it covers: the tail of a
+   cut line, but never a finding's CVSS score, which steps left out of its way. On the score
+   table it sits in the last cell's gutter, so it never covers a count. */
+:is(.rl-row, .tk-row, .sc-row, .ag-row), .score-table tr > :last-child {
+  position: relative;
+  --icon-copy: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='8' y='8' width='14' height='14' rx='2'/><path d='M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2'/></svg>");
+  --icon-check: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><path d='M20 6 9 17l-5-5'/></svg>");
+}
+:is(.rl-row, .tk-row, .sc-row, .ag-row)[data-hot]::before {
+  content: ""; position: absolute; top: 0; right: 0; bottom: 0; width: 46px;
+  background: linear-gradient(var(--lit), var(--lit)), var(--bg);
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 16px); mask-image: linear-gradient(to right, transparent, #000 16px);
+}
+.sc-row[data-hot] .sc-score { margin-right: 32px; }  /* clear of the cover's 46 px */
+:is(.rl-row, .tk-row, .sc-row, .ag-row)[data-hot]::after, .score-table tr[data-hot] > :last-child::after {
+  content: ""; position: absolute; top: 50%; right: 12px; width: 14px; height: 14px; margin-top: -7px;
+  background: var(--edge, var(--text-2));
+  -webkit-mask: var(--icon-copy) center / contain no-repeat; mask: var(--icon-copy) center / contain no-repeat;
+}
+.score-table tr[data-hot] > :last-child::after { right: 0; }
+:is(.rl-row, .tk-row, .sc-row, .ag-row)[data-copied]::after, .score-table tr[data-copied] > :last-child::after {
+  background: var(--green); -webkit-mask-image: var(--icon-check); mask-image: var(--icon-check);
+}
 
 /* Tooltip */
 .tip {
@@ -581,6 +659,30 @@ body {
 .tip em { display: block; font-style: normal; margin-top: 4px; color: var(--text); }
 .tip .reason { display: block; margin-top: 4px; color: var(--text-3); }
 .tip .rule { display: block; height: 1px; margin: 7px 0 6px; background: var(--line); }
+/* A JSON tooltip (a row's, a chart mark's, the crosshair's): its JSON in the mono, the windows'
+   line's greys (keys, strings, numbers), the literals in blue and the flagged values in the accent;
+   a caret at what it tells, on the side facing it (data-side), --caret from the tooltip's top (or
+   left, under or over it). */
+.tip.json {
+  max-width: min(400px, calc(100vw - 16px)); padding: 10px 13px 11px;
+  font-family: var(--mono); font-size: 11.5px; line-height: 1.6; color: var(--text-3);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.tip.json code { font: inherit; }
+.tip .j-p { color: var(--text-3); }
+.tip .j-key { color: var(--text-2); }
+.tip .j-str { color: var(--text-soft); }
+.tip .j-num { color: var(--text); }
+.tip .j-lit { color: var(--blue); }
+.tip .j-flag { color: var(--accent); font-weight: 600; }
+.tip.json::before {
+  content: ""; position: absolute; width: 9px; height: 9px;
+  background: var(--tip-bg); border: solid var(--line); border-width: 0 0 1px 1px;
+}
+.tip.json[data-side="right"]::before { left: -5.5px; top: calc(var(--caret, 20px) - 4.5px); transform: rotate(45deg); }
+.tip.json[data-side="left"]::before { right: -5.5px; top: calc(var(--caret, 20px) - 4.5px); transform: rotate(225deg); }
+.tip.json[data-side="below"]::before { top: -5.5px; left: calc(var(--caret, 20px) - 4.5px); transform: rotate(135deg); }
+.tip.json[data-side="above"]::before { bottom: -5.5px; left: calc(var(--caret, 20px) - 4.5px); transform: rotate(-45deg); }
 
 :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 
@@ -625,5 +727,5 @@ html.diagram-open { overflow: hidden; }
   .travel-a, .travel-b, .rpush-a, .rpush-b, .rl-row.fresh, .rback-a, .rback-b,
   .fill-a, .fill-b, .flush-a, .flush-b, .out-a, .out-b, .jpush-a, .jpush-b, .ag-row.fresh,
   .sc-row.fresh, .tl-cap, .tl-chip-dot { animation: none; }
-  .src-box, .tl-pill { transition: none; }
+  .src-box, .tl-pill, .cp { transition: none; }
 }
