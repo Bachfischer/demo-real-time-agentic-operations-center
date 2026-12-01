@@ -4,13 +4,14 @@
 # output tables the labs fill with INSERT statements (service_error_rate, service_health,
 # remediation_decisions; section 5's p1_tickets and ticket_triage, D-068, and
 # ticket_decisions, D-073; section 6's critical_cves and patch_decisions, D-070), progress,
-# the running score, the model, and the INSERT that keeps progress filled (D-076): 16
-# statements. patch_decisions also gets its RTCE topic (D-070). With main.tf's three resources
-# (the cluster, the pool and the settle pause), that is 20 resources in this module; a
-# per-developer stack (modules/developer) adds the environment, its binding and the root's name
-# suffix, 23 resources per developer. A demo environment (demo/, deploy_labs = true, D-069,
-# D-084) also gets the labs' 16 statements, at the end of this file: 32 statements, 36
-# resources here, 38 in the demo root (it has no name suffix). A shared environment (shared-env/,
+# the running score, the model, the INSERT that keeps progress filled (D-076), and the setup
+# check, hackathon_ready and the INSERT that writes its one record: 18 statements.
+# patch_decisions also gets its RTCE topic (D-070). With main.tf's three resources (the cluster,
+# the pool and the settle pause), that is 22 resources in this module; a per-developer stack
+# (modules/developer) adds the environment, its binding and the root's name suffix, 25 resources
+# per developer. A demo environment (demo/, deploy_labs = true, D-069, D-084) also gets the
+# labs' 16 statements, at the end of this file: 34 statements, 38 resources here, 40 in the
+# demo root (it has no name suffix). A shared environment (shared-env/,
 # D-079) gets none of them: its participants write them all, lab 6.2's connection included
 # (D-085).
 # Each statement is signed with the Global key and runs as that key's owner (principal_id).
@@ -31,18 +32,19 @@
 # means a changed DDL never reaches an existing table: DROP TABLE it first, then apply again.
 #
 # The CREATE TABLE bodies are copied from the files in sql/ and its service folders
-# (source_*.sql and sink_*.sql), the single source of truth for every schema, because this
-# folder must work when copied out of the repo, and so is the progress INSERT
-# (sql/insert_progress.sql).
+# (source_*.sql, sink_*.sql and hackathon_ready.sql), the single source of truth for every
+# schema, because this folder must work when copied out of the repo, and so are the progress
+# INSERT (sql/insert_progress.sql) and the setup check's (sql/insert_hackathon_ready.sql).
 # tests/test_platform_team_sync.py catches drift between these heredocs and the sql/ files.
 #
 # The statements are chained with depends_on in one line (D-037), in the order of this
 # file: the source tables, then the output tables in the order the labs fill them, progress,
-# the model, the progress INSERT, and then the labs' statements in lab order. The RTCE topic
+# the model, the progress INSERT, the setup check's table and INSERT, and then the labs'
+# statements in lab order. The RTCE topic
 # hangs off the chain, after patch_decisions' table. tests/test_platform_team_sync.py checks
 # the chain. A lab statement that is off (count 0) still holds its place: Terraform orders the
 # resource blocks, not their instances, so lab 6.2's connection on its own (D-079) still waits
-# for the progress INSERT, through the twelve empty statements before it.
+# for the setup check's INSERT, through the twelve empty statements before it.
 
 resource "confluent_flink_statement" "create_service_metrics_table" {
   statement_name = "create-service-metrics-table"
@@ -753,8 +755,8 @@ resource "confluent_flink_statement" "llm_textgen_model" {
 # The progress INSERT (sql/insert_progress.sql, D-076): answer_key against the three decision
 # tables, into progress. It runs in every environment, not behind deploy_labs: the score
 # belongs to the platform, like the tables, and no lab writes it. Its copy is checked character
-# for character, like the labs' (tests/test_platform_team_sync.py). It is the last statement
-# that is always on, after the model, and the labs' statements come after it.
+# for character, like the labs' (tests/test_platform_team_sync.py). It comes after the model,
+# and the setup check's two statements come after it.
 #
 # A long-running INSERT, like the labs' INSERTs below: the same two properties, no `stopped`
 # argument, and depends_on waits only until it is RUNNING. A change to its SQL replaces it (the
@@ -871,6 +873,77 @@ resource "confluent_flink_statement" "insert_progress" {
   depends_on = [confluent_flink_statement.llm_textgen_model]
 }
 
+# hackathon_ready, the setup check (sql/hackathon_ready.sql): one record that `uv run
+# validate-setup` and `uv run ops-wall --validate-setup` read back to prove a participant's card,
+# keys and network. In every environment, not behind deploy_labs, after the progress INSERT.
+# Infinite retention, because the INSERT below writes its record once, at apply time. The table
+# is copied like the other tables, with whitespace normalized (tests/test_platform_team_sync.py).
+resource "confluent_flink_statement" "create_hackathon_ready_table" {
+  statement_name = "create-hackathon-ready-table"
+  organization { id = data.confluent_organization.main.id }
+  environment { id = var.environment_id }
+  compute_pool { id = confluent_flink_compute_pool.main.id }
+  principal { id = var.principal_id }
+  rest_endpoint = data.confluent_flink_region.main.rest_endpoint
+  credentials {
+    key    = var.confluent_cloud_api_key
+    secret = var.confluent_cloud_api_secret
+  }
+
+  statement = <<-EOT
+    CREATE TABLE IF NOT EXISTS `hackathon_ready` (
+      `status` STRING NOT NULL COMMENT 'OK when the record was written by the setup INSERT',
+      `details` STRING NOT NULL COMMENT 'The message a participant sees once their setup can read the cluster'
+    )
+    DISTRIBUTED INTO 1 BUCKETS
+    WITH (
+      'changelog.mode' = 'append',
+      'connector' = 'confluent',
+      'kafka.cleanup-policy' = 'delete',
+      'kafka.retention.time' = '0',
+      'scan.startup.mode' = 'earliest-offset',
+      'value.format' = 'avro-registry'
+    );
+  EOT
+
+  properties = {
+    "sql.current-catalog"  = var.environment_name
+    "sql.current-database" = confluent_kafka_cluster.main.display_name
+  }
+
+  depends_on = [confluent_flink_statement.insert_progress]
+}
+
+# The setup check's record (sql/insert_hackathon_ready.sql), copied character for character like
+# the progress INSERT. It is bounded: it writes one row and completes, as the CREATEs do, so
+# Terraform runs it again only when the statement is re-created (after Confluent deletes a
+# terminal statement, or with -replace). The topic then holds the record twice, and both readers
+# show the latest. `uv run reset` and `uv run reset-all` never touch it: they match neither this
+# statement nor the topic. The labs' statements come after it.
+resource "confluent_flink_statement" "insert_hackathon_ready" {
+  statement_name = "insert-hackathon-ready"
+  organization { id = data.confluent_organization.main.id }
+  environment { id = var.environment_id }
+  compute_pool { id = confluent_flink_compute_pool.main.id }
+  principal { id = var.principal_id }
+  rest_endpoint = data.confluent_flink_region.main.rest_endpoint
+  credentials {
+    key    = var.confluent_cloud_api_key
+    secret = var.confluent_cloud_api_secret
+  }
+
+  statement = <<-EOT
+    INSERT INTO `hackathon_ready` VALUES ('OK', 'If you can read this you are ready for the hackathon');
+  EOT
+
+  properties = {
+    "sql.current-catalog"  = var.environment_name
+    "sql.current-database" = confluent_kafka_cluster.main.display_name
+  }
+
+  depends_on = [confluent_flink_statement.create_hackathon_ready_table]
+}
+
 # The labs' sixteen statements, for a demo environment only (D-069): off unless deploy_labs
 # is true, because attendees write these statements themselves in the workshop, in a shared
 # environment too (D-085). Each is copied from its sql/ file, from the statement's first line
@@ -970,7 +1043,7 @@ resource "confluent_flink_statement" "insert_service_error_rate" {
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
-  depends_on = [confluent_flink_statement.insert_progress]
+  depends_on = [confluent_flink_statement.insert_hackathon_ready]
 }
 
 # Lab 2.5 (sql/payments/2.5_service_health.sql): payments' ARIMA detection, written to service_health.

@@ -111,14 +111,45 @@ run "statements_signed_as_principal_in_the_environment_catalog" {
       contains(keys(output.flink_statements), "patch_decisions") &&
       contains(keys(output.flink_statements), "progress") &&
       contains(keys(output.flink_statements), "llm_textgen_model") &&
-      contains(keys(output.flink_statements), "insert_progress")
+      contains(keys(output.flink_statements), "insert_progress") &&
+      contains(keys(output.flink_statements), "hackathon_ready") &&
+      contains(keys(output.flink_statements), "insert_hackathon_ready")
     )
-    error_message = "the module must create the five source tables, the eight output tables, progress, the model and the progress INSERT"
+    error_message = "the module must create the five source tables, the eight output tables, progress, the model, the progress INSERT and the setup check's table and INSERT"
   }
 
   assert {
-    condition     = length(output.flink_statements) == 16
-    error_message = "the module must create fourteen tables, the model and the progress INSERT, and nothing else"
+    condition     = length(output.flink_statements) == 18
+    error_message = "the module must create fourteen tables, the model, the progress INSERT and the setup check's table and INSERT, and nothing else"
+  }
+}
+
+# The setup check: hackathon_ready, an append-only table with no key and infinite retention
+# ('0'), since its INSERT writes its one record once, at apply time, and participants read it days
+# later. Both run in every environment (deploy_labs is off here), after the progress INSERT.
+run "the_setup_check_table_and_its_insert_are_created" {
+  command = plan
+
+  module {
+    source = "./workshop_stack"
+  }
+
+  assert {
+    condition = (
+      can(regex("^CREATE TABLE IF NOT EXISTS `hackathon_ready`", confluent_flink_statement.create_hackathon_ready_table.statement)) &&
+      strcontains(confluent_flink_statement.create_hackathon_ready_table.statement, "`status` STRING NOT NULL") &&
+      strcontains(confluent_flink_statement.create_hackathon_ready_table.statement, "`details` STRING NOT NULL") &&
+      strcontains(confluent_flink_statement.create_hackathon_ready_table.statement, "'changelog.mode' = 'append'") &&
+      strcontains(confluent_flink_statement.create_hackathon_ready_table.statement, "'kafka.retention.time' = '0'") &&
+      strcontains(confluent_flink_statement.create_hackathon_ready_table.statement, "'scan.startup.mode' = 'earliest-offset'") &&
+      !strcontains(confluent_flink_statement.create_hackathon_ready_table.statement, "PRIMARY KEY")
+    )
+    error_message = "hackathon_ready must be an append-only table of two STRING NOT NULL columns, status and details, with no key and infinite retention"
+  }
+
+  assert {
+    condition     = confluent_flink_statement.insert_hackathon_ready.statement == "INSERT INTO `hackathon_ready` VALUES ('OK', 'If you can read this you are ready for the hackathon');\n"
+    error_message = "the setup check's INSERT must write the one OK record into hackathon_ready (heredoc indent stripped)"
   }
 }
 
@@ -541,8 +572,8 @@ run "deploy_labs_runs_the_sixteen_lab_statements_as_principal_in_the_environment
   }
 
   assert {
-    condition     = length(output.flink_statements) == 32
-    error_message = "with deploy_labs, the module must create the fourteen tables, the model, the progress INSERT and the labs' 16 statements"
+    condition     = length(output.flink_statements) == 34
+    error_message = "with deploy_labs, the module must create the fourteen tables, the model, the progress INSERT, the setup check's table and INSERT, and the labs' 16 statements"
   }
 
   assert {

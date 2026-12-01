@@ -54,6 +54,13 @@ DECISION_TOPICS = ("remediation_decisions", "ticket_decisions", "patch_decisions
 # deletes the INSERT with every running statement and empties this topic too, and the
 # readiness check expects the table.
 PROGRESS_TOPIC = "progress"
+# The setup check: one record the platform team's Terraform writes once, at apply time
+# (sql/insert_hackathon_ready.sql), which `uv run validate-setup` and `uv run ops-wall
+# --validate-setup` read back. It is in none of the lists above on purpose: no reset empties it,
+# since nothing would write the record again, and the readiness check doesn't expect it.
+HACKATHON_READY_TOPIC = "hackathon_ready"
+# The status the record carries when the setup check passes.
+READY_STATUS = "OK"
 
 # How long `tombstone_topics` reads one topic before it gives up on reaching the end. A decision
 # topic holds at most a day of decisions (24 h retention), a few seconds' read.

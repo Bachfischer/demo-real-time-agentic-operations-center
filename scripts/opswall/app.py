@@ -7,6 +7,10 @@ single-page app at http://localhost:8000, and pushes updates over a websocket at
 ~4 Hz. Only consumes — never touches Flink, never produces, costs nothing beyond
 the Kafka egress. Missing topics are not fatal — the wall renders with empty
 charts, and ``/healthz`` carries the reason. Stop with Ctrl-C.
+
+``--validate-setup`` serves the setup check in place of the wall: one consumer reads
+``hackathon_ready`` from the beginning (``scripts/opswall/setup_check.py``), and the page shows a
+waiting message until its record arrives, then the record.
 """
 
 from __future__ import annotations
@@ -16,13 +20,16 @@ import logging
 import sys
 import threading
 import webbrowser
+from collections.abc import Callable
 
 import uvicorn
+from fastapi import FastAPI
 
 from scripts.common.credentials import load_card
-from scripts.opswall.consumer import start_threads
+from scripts.opswall.consumer import start_setup_check_thread, start_threads
 from scripts.opswall.feed import Feed
-from scripts.opswall.server import create_app
+from scripts.opswall.server import create_app, create_setup_app
+from scripts.opswall.setup_check import SetupCheckState
 from scripts.opswall.state import OpsWallState
 
 logger = logging.getLogger("ops-wall")
@@ -37,6 +44,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Bind host (default 127.0.0.1; use 0.0.0.0 to show on a second device)",
     )
     p.add_argument("--no-browser", action="store_true", help="Do not auto-open a browser")
+    p.add_argument(
+        "--validate-setup",
+        action="store_true",
+        help="Show only the setup check: wait for the hackathon_ready record and display it",
+    )
     p.add_argument("-v", "--verbose", action="store_true", help="Also log consumer debug lines")
     return p
 
@@ -47,28 +59,41 @@ def main() -> None:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
-    state = OpsWallState()
     path, card = load_card(args.creds)
     logger.info("Using credential card: %s", path)
-
-    def starter(stop: threading.Event) -> list[threading.Thread]:
-        return start_threads(state=state, card=card, stop=stop)
-
-    feed = Feed(state, starter)
-    feed.start()
+    app, stop = _setup_check(card) if args.validate_setup else _wall(card)
 
     url = f"http://{args.host if args.host != '0.0.0.0' else 'localhost'}:{args.port}"
     logger.info("ops-wall live at %s  (Ctrl-C to stop)", url)
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
 
-    app = create_app(state)
     try:
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     except KeyboardInterrupt:
         pass
     finally:
-        feed.stop()
+        stop()
+
+
+def _wall(card: dict[str, str]) -> tuple[FastAPI, Callable[[], None]]:
+    """The wall's app, its feed started, and what stops the feed."""
+    state = OpsWallState()
+
+    def starter(stop: threading.Event) -> list[threading.Thread]:
+        return start_threads(state=state, card=card, stop=stop)
+
+    feed = Feed(state, starter)
+    feed.start()
+    return create_app(state), feed.stop
+
+
+def _setup_check(card: dict[str, str]) -> tuple[FastAPI, Callable[[], None]]:
+    """`--validate-setup`: the setup check's app, its one consumer started, and what stops it."""
+    state = SetupCheckState()
+    stop = threading.Event()
+    start_setup_check_thread(state, card, stop)
+    return create_setup_app(state), stop.set
 
 
 if __name__ == "__main__":  # pragma: no cover

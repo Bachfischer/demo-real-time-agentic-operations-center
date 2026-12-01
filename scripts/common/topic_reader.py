@@ -86,6 +86,7 @@ def read_topic(
     isolation: str = "read_committed",
     timestamps: bool = False,
     keys: bool = False,
+    quiet: bool = False,
 ) -> list[dict]:
     """Every record value in `topic`, oldest first per partition, as plain dicts.
 
@@ -97,7 +98,9 @@ def read_topic(
     `KAFKA_KEY`, decoded with the topic's registered key schema by `decode_key` (None for a
     record without a key), and a tombstone comes back as a record holding only its key,
     `TOMBSTONE` True and, with `timestamps`, its Kafka timestamp. `latest_per_key` turns that
-    into the table's rows.
+    into the table's rows. `quiet=True` silences librdkafka's own log lines (a refused key logs one
+    every few seconds until the metadata request gives up), for a caller that reports the
+    exception in its own words; errors still raise.
     """
     from confluent_kafka import OFFSET_BEGINNING, Consumer, KafkaError, KafkaException, TopicPartition
     from confluent_kafka.schema_registry.avro import AvroDeserializer
@@ -114,6 +117,7 @@ def read_topic(
             "enable.auto.commit": False,
             "enable.partition.eof": True,
             "isolation.level": isolation,
+            **({"log_level": 0} if quiet else {}),
         }
     )
     # The writer's schema by the id in each payload, key or value.

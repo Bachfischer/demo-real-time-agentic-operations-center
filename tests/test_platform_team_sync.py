@@ -1,14 +1,14 @@
-"""platform-team/ must work when copied out of the repo, so its workshop_stack module
-carries its own copies of the fourteen CREATE TABLE statements (five source tables, answer_key
+"""terraform/ must work when copied out of the repo, so its workshop_stack module
+carries its own copies of the fifteen CREATE TABLE statements (five source tables, answer_key
 the one answer key since D-076, eight output tables, ticket_decisions the last to come,
-D-073, and progress, the running score, D-076), of the progress INSERT (D-076) and of the labs'
-sixteen statements
+D-073, progress, the running score, D-076, and hackathon_ready, the setup check), of the
+progress INSERT (D-076), of the setup check's INSERT and of the labs' sixteen statements
 (D-069; section 4's four are one agent and one INSERT per use case, D-072, and section 6's five
 come from D-070).
 This test keeps those copies in step with the single source of truth in sql/ (the tables
 with whitespace normalized, the INSERTs and agents character for character, apart from lab
 6.2's endpoint, which is patch_agent_url), the labs' statements behind deploy_labs and the
-progress INSERT not, the statements chained in the order they are created in, and the
+platform's two INSERTs not, the statements chained in the order they are created in, and the
 Real-Time Context Engine on patch_decisions once its table exists (D-070)."""
 
 import re
@@ -20,7 +20,7 @@ import pytest
 from scripts.patchagent.app import PLACEHOLDER
 
 ROOT = Path(__file__).resolve().parents[1]
-STATEMENTS_TF = ROOT / "platform-team/modules/workshop_stack/statements.tf"
+STATEMENTS_TF = ROOT / "terraform/modules/workshop_stack/statements.tf"
 
 # (table, the sql/ file its CREATE TABLE is the source of truth for)
 COPIED_TABLES = (
@@ -38,11 +38,15 @@ COPIED_TABLES = (
     ("critical_cves", "sql/code-security/sink_critical_cves.sql"),  # D-070: labs 6.1 and 6.4
     ("patch_decisions", "sql/code-security/sink_patch_decisions.sql"),
     ("progress", "sql/sink_progress.sql"),  # D-076: the running score
+    ("hackathon_ready", "sql/hackathon_ready.sql"),  # the setup check
 )
 
-# (resource, the sql/ file its statement is copied from) for the platform's own INSERT (D-076):
-# the running score, in every environment, not behind deploy_labs.
-COPIED_PLATFORM_STATEMENTS = (("insert_progress", "sql/insert_progress.sql"),)
+# (resource, the sql/ file its statement is copied from) for the platform's own INSERTs, in every
+# environment, not behind deploy_labs: the running score (D-076) and the setup check's one record.
+COPIED_PLATFORM_STATEMENTS = (
+    ("insert_progress", "sql/insert_progress.sql"),
+    ("insert_hackathon_ready", "sql/insert_hackathon_ready.sql"),
+)
 
 # (resource, the sql/ file its statement is copied from), in lab order (D-069). Lab 6.2's
 # file holds two statements, the connection and then the tool, so it is listed twice, in the
@@ -111,7 +115,7 @@ def test_statements_tf_matches_sql_source(table, sql_path):
     )
 
 
-def test_all_fourteen_tables_are_present():
+def test_all_fifteen_tables_are_present():
     assert set(_heredoc_tables()) == {
         "service_metrics",
         "service_deployments",
@@ -127,6 +131,7 @@ def test_all_fourteen_tables_are_present():
         "critical_cves",
         "patch_decisions",
         "progress",
+        "hackathon_ready",
     }
 
 
@@ -254,17 +259,33 @@ def test_the_progress_insert_runs_in_every_environment():
     assert _lab_heredoc("insert_progress").startswith("INSERT INTO `progress`\n")
 
 
+def test_the_setup_check_runs_in_every_environment_and_keeps_its_record():
+    """The setup check's table and INSERT have no count, like the progress INSERT, so every
+    environment gets them. The INSERT writes its one record once, at apply time, so the table
+    keeps it for ever ('0'), and no reset list names the topic."""
+    from scripts.common.topics import DECISION_TOPICS, OUTPUT_TOPICS, PROGRESS_TOPIC, SOURCE_TOPICS
+
+    for resource in ("create_hackathon_ready_table", "insert_hackathon_ready"):
+        assert "count" not in _resource_bodies()[resource].split("statement = <<-EOT", 1)[0], resource
+    assert "'kafka.retention.time' = '0'" in _heredoc_tables()["hackathon_ready"]
+    assert _lab_heredoc("insert_hackathon_ready") == (
+        "INSERT INTO `hackathon_ready` VALUES ('OK', 'If you can read this you are ready for the hackathon');\n"
+    )
+    assert "hackathon_ready" not in {*SOURCE_TOPICS, *OUTPUT_TOPICS, *DECISION_TOPICS, PROGRESS_TOPIC}
+
+
 def test_the_statements_run_one_after_another_sources_then_outputs_then_the_model_then_the_labs():
     """D-037: one chain, each statement waiting for the one before. D-068: the sources first
     (D-076's answer_key where service_incidents was, D-070's cve_scans after the tickets),
     then the output tables in the order the labs fill them (D-073's ticket_decisions after
-    ticket_triage, and D-070's two after it), D-076's progress, the model, and the progress
-    INSERT, which reads answer_key and the three decision tables. D-069: then the labs'
-    statements, in lab order, section 6's five after 5.3's INSERT (D-070).
+    ticket_triage, and D-070's two after it), D-076's progress, the model, the progress
+    INSERT, which reads answer_key and the three decision tables, and the setup check's table
+    and INSERT. D-069: then the labs' statements, in lab order, section 6's five after 5.3's
+    INSERT (D-070).
 
     D-079: the chain holds when lab 6.2's connection is created on its own, too. Terraform
     orders on the resource blocks, and a block with count 0 is still a node in its graph, so the
-    connection waits for insert_progress through the twelve empty lab statements before it."""
+    connection waits for insert_hackathon_ready through the twelve empty lab statements before it."""
     bodies = _resource_bodies()
     after = {}
     for name, body in bodies.items():
@@ -291,6 +312,8 @@ def test_the_statements_run_one_after_another_sources_then_outputs_then_the_mode
         "create_progress_table",
         "llm_textgen_model",
         "insert_progress",
+        "create_hackathon_ready_table",
+        "insert_hackathon_ready",
         *(resource for resource, _ in COPIED_LAB_STATEMENTS),
     ]
     assert len(after) == len(bodies)  # every statement is on the chain
@@ -329,5 +352,5 @@ def test_each_statement_is_named_after_its_resource():
         assert found == [resource.replace("_", "-")], resource
         assert _STATEMENT_NAME.match(found[0]), found[0]
         names[resource] = found[0]
-    assert len(names) == 32
+    assert len(names) == 34
     assert len(set(names.values())) == len(names)

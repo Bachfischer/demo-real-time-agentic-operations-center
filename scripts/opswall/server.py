@@ -5,6 +5,9 @@ at ~4 Hz. The HTML is served with no-cache so a browser never holds a stale JS
 across runs. A /healthz endpoint summarises the consumer connection for the
 "empty dashboard, no reason given" case. /data-flow serves docs/data-flow.html,
 which the header's "Data flow" link opens over the wall (D-075).
+
+`ops-wall --validate-setup` serves create_setup_app instead: static/setup.html, the setup
+check alone, fed over the same websocket loop from a SetupCheckState.
 """
 
 from __future__ import annotations
@@ -13,12 +16,14 @@ import asyncio
 import contextlib
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from scripts.opswall.setup_check import SetupCheckState
 from scripts.opswall.state import SECURITY_ROW, OpsWallState
 
 logger = logging.getLogger("ops-wall.server")
@@ -70,19 +75,40 @@ def create_app(state: OpsWallState) -> FastAPI:
 
     @app.websocket("/ws")
     async def ws(socket: WebSocket) -> None:
-        await socket.accept()
-        try:
-            while True:
-                # default=str: Avro decoders can return datetimes/Decimals the
-                # stdlib json encoder refuses; stringifying is right for a UI
-                # that only reads the value as a label.
-                payload = json.dumps(state.snapshot(), separators=(",", ":"), default=str)
-                await socket.send_text(payload)
-                await asyncio.sleep(PUSH_INTERVAL_SEC)
-        except WebSocketDisconnect:
-            pass
-        except (RuntimeError, ConnectionError):
-            with contextlib.suppress(Exception):
-                await socket.close()
+        await _push_snapshots(socket, state.snapshot)
 
     return app
+
+
+def create_setup_app(state: SetupCheckState) -> FastAPI:
+    """`ops-wall --validate-setup`: the setup check's page and its websocket, nothing else."""
+    app = FastAPI(title="Ops wall · setup check")
+    app.mount("/static", NoCacheStaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.get("/")
+    async def index() -> HTMLResponse:
+        return HTMLResponse((STATIC_DIR / "setup.html").read_text(), headers=NO_CACHE)
+
+    @app.websocket("/ws")
+    async def ws(socket: WebSocket) -> None:
+        await _push_snapshots(socket, state.snapshot)
+
+    return app
+
+
+async def _push_snapshots(socket: WebSocket, snapshot: Callable[[], dict]) -> None:
+    """Send `snapshot()` as JSON at PUSH_INTERVAL_SEC until the page goes away."""
+    await socket.accept()
+    try:
+        while True:
+            # default=str: Avro decoders can return datetimes/Decimals the
+            # stdlib json encoder refuses; stringifying is right for a UI
+            # that only reads the value as a label.
+            payload = json.dumps(snapshot(), separators=(",", ":"), default=str)
+            await socket.send_text(payload)
+            await asyncio.sleep(PUSH_INTERVAL_SEC)
+    except WebSocketDisconnect:
+        pass
+    except (RuntimeError, ConnectionError):
+        with contextlib.suppress(Exception):
+            await socket.close()

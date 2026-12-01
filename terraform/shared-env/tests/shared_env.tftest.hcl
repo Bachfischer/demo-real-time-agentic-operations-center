@@ -185,8 +185,10 @@ run "no_lab_statement_and_the_rtce_topic" {
       "progress",
       "llm_textgen_model",
       "insert_progress",
+      "hackathon_ready",
+      "insert_hackathon_ready",
     ])
-    error_message = "the shared environment must run the fourteen tables, the model and the progress INSERT, and no lab statement"
+    error_message = "the shared environment must run the fourteen tables, the model, the progress INSERT and the setup check's table and INSERT, and no lab statement"
   }
 
   assert {

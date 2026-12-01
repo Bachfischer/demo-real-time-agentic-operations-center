@@ -51,6 +51,8 @@ from confluent_kafka.schema_registry.avro import AvroDeserializer
 from confluent_kafka.serialization import MessageField, SerializationContext
 
 from scripts.common.topic_reader import decode_key
+from scripts.common.topics import HACKATHON_READY_TOPIC
+from scripts.opswall.setup_check import SetupCheckState
 from scripts.opswall.state import HISTORY_SECONDS, RETAIN_MARGIN_SECONDS, OpsWallState
 
 logger = logging.getLogger("ops-wall.consumer")
@@ -185,7 +187,7 @@ def decode_record(
 
 
 def _tail(
-    state: OpsWallState,
+    state: OpsWallState | SetupCheckState,
     card: dict[str, str],
     topic: str,
     apply: callable,
@@ -412,6 +414,50 @@ def start_threads(state: OpsWallState, card: dict[str, str], stop: threading.Eve
         t.start()
         threads.append(t)
     return threads
+
+
+def start_setup_check_thread(state: SetupCheckState, card: dict[str, str], stop: threading.Event) -> threading.Thread:
+    """`ops-wall --validate-setup`'s one daemon thread: ``hackathon_ready`` from the earliest
+    offset, since its one record was written at apply time, into a SetupCheckState. A topic that
+    doesn't exist yet is an error here, unlike on the wall: it is what the participant came to
+    check, so the page says so instead of waiting silently, and keeps retrying. A refused key or
+    an unreachable cluster gets the hint `uv run validate-setup` gives, next to Kafka's error."""
+
+    def assign(c: Consumer) -> bool:
+        try:
+            if _assign_from_earliest(c, HACKATHON_READY_TOPIC):
+                return True
+        except KafkaException as exc:
+            state.record_error(
+                HACKATHON_READY_TOPIC,
+                "ASSIGN_FAILED",
+                f"Kafka refused the read or didn't answer ({exc}). "
+                "Check AIOPS_KAFKA_BOOTSTRAP and the Kafka key on your credential card.",
+            )
+            return False
+        state.record_error(
+            HACKATHON_READY_TOPIC,
+            "UNKNOWN_TOPIC",
+            f"{HACKATHON_READY_TOPIC} doesn't exist in this cluster yet: ask your platform team to re-run their apply",
+        )
+        return False
+
+    t = threading.Thread(
+        target=_tail,
+        kwargs=dict(
+            state=state,
+            card=card,
+            topic=HACKATHON_READY_TOPIC,
+            apply=state.apply_record,
+            stop=stop,
+            assign=assign,
+            deserializer=make_deserializer(_schema_registry(card)),
+        ),
+        name=f"ops-wall-{HACKATHON_READY_TOPIC}",
+        daemon=True,
+    )
+    t.start()
+    return t
 
 
 class _suppress:

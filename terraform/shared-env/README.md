@@ -268,18 +268,30 @@ and the use case it takes ([the use cases](#the-use-cases)).
    generator; watch the ops wall on the shared screen." Your card's `.md` has a "Shared
    environment" section, and its `.env` ends with `AIOPS_SHARED_ENV=1`. If none of that shows,
    you landed in another environment: see [Troubleshooting](#troubleshooting).
-3. **Use your team's pool** for every statement you start, `RIVER-OOPS-DEMO-<team>-pool`: pick
+3. **Check that you're ready for the hackathon:**
+
+    ```bash
+    uv run validate-setup
+    ```
+
+   It reads `hackathon_ready`, a topic the platform team's apply writes one record into, with
+   the keys on your card, and prints
+   `{"status":"OK","details":"If you can read this you are ready for the hackathon"}`. If it
+   can't, it says why on one line, such as a missing topic (ask the platform team to re-run
+   their apply) or a refused key. `uv run ops-wall --validate-setup` shows the same record in
+   your browser, with "Waiting for the setup check…" until it arrives.
+4. **Use your team's pool** for every statement you start, `RIVER-OOPS-DEMO-<team>-pool`: pick
    it in the Console or in VS Code. The card's `AIOPS_COMPUTE_POOL_ID` is the platform pool,
    which runs the platform's statements, the score among them. Statements of yours on it would
    share its CFUs with the score.
-4. **Don't run `ops-sim`.** The presenter runs the only generator; a second one would double
+5. **Don't run `ops-sim`.** The presenter runs the only generator; a second one would double
    every team's source topics. The deploy doesn't offer to start it, and `ops-sim` refuses
    anyway. `uv run ops-wall` is fine on your own laptop: it only reads.
-5. **Start over with `uv run reset --use-case <service>`** ([The scoped reset](#the-scoped-reset)).
+6. **Start over with `uv run reset --use-case <service>`** ([The scoped reset](#the-scoped-reset)).
    The labs' own notes say the same, with their use case filled in. A plain `uv run reset`
    refuses here.
-6. **Never run `uv run reset-all`.** It would stop every team's statements; it refuses anyway.
-7. **When you're finished,** run `uv run destroy`.
+7. **Never run `uv run reset-all`.** It would stop every team's statements; it refuses anyway.
+8. **When you're finished,** run `uv run destroy`.
 
 Several people in a team may run statements. Not overwriting each other is the team's job.
 
