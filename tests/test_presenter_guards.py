@@ -208,41 +208,31 @@ def test_reset_all_goes_ahead_with_presenter_on_a_shared_card(fakes, tmp_path):
     h = fakes(reset_all)
     reset_all.main(["--creds", write_card(tmp_path, "SHARED.env", SHARED), "--presenter"])
     assert sorted(h.admin.emptied) == sorted(ALL_TOPICS)
-    assert len(h.session.submitted) == 6  # the five agents and the tool: the connection stays (D-079)
+    assert len(h.session.submitted) == 7  # the five agents, the tool and the connection (D-085)
 
 
-# Lab 6.2's connection as the shared root's Terraform runs it: a CREATE that has COMPLETED.
-TERRAFORM_CONNECTION = {
+# Lab 6.2's connection as a team creates it: a CREATE that has COMPLETED.
+LAB_CONNECTION = {
     "name": "create-patch-agent-connection",
     "sql": "CREATE CONNECTION `patch_agent_connection`\nWITH ('type' = 'a2a', 'endpoint' = 'https://x.example');",
     "phase": "COMPLETED",
 }
 
 
-def test_reset_all_presenter_on_a_shared_card_keeps_terraforms_connection_and_says_so(fakes, tmp_path, capsys):
-    # The platform team's Terraform created it for the code-security team (D-079): no reset drops it
-    # there. Its COMPLETED statement survives anyway, since reset-all deletes only running ones.
-    h = fakes(
-        reset_all,
-        statements=[TERRAFORM_CONNECTION, {"name": "insert-progress", "sql": "INSERT INTO `progress` SELECT 1"}],
-    )
+def test_reset_all_presenter_on_a_shared_card_drops_the_connection_too(fakes, tmp_path, capsys):
+    # The teams create lab 6.2's connection in a shared environment as anywhere else (D-085).
+    h = fakes(reset_all, statements=[LAB_CONNECTION])
     reset_all.main(["--creds", write_card(tmp_path, "SHARED.env", SHARED), "--presenter"])
-    assert h.session.submitted[-1] == "DROP TOOL IF EXISTS `patch_agent_tool`;"
-    assert not any("CONNECTION" in sql for sql in h.session.submitted)
-    assert set(h.session.statements) == {"create-patch-agent-connection"}
+    assert h.session.submitted[-1] == "DROP CONNECTION IF EXISTS `patch_agent_connection`;"
     out = capsys.readouterr().out
-    assert "Dropping lab 6.2's tool...\n" in out
-    kept = out[out.index("  patch_agent_connection: kept") :].splitlines()[0]
-    assert "Terraform" in kept
-    tail = " ".join(out[out.index("Reset complete.") :].split())
-    assert "6.2 (the patch agent's tool; its connection stays)" in tail
-    assert "connection and tool" not in tail
+    assert "kept" not in out
+    assert "6.2 (the patch agent's connection and tool)" in " ".join(out.split())
 
 
 @pytest.mark.parametrize("presenter", [[], ["--presenter"]])
 @pytest.mark.parametrize("text", PER_DEVELOPER_CARDS)
 def test_reset_all_on_a_per_developer_card_still_drops_the_connection(fakes, tmp_path, capsys, text, presenter):
-    h = fakes(reset_all, statements=[TERRAFORM_CONNECTION])
+    h = fakes(reset_all, statements=[LAB_CONNECTION])
     reset_all.main(["--creds", write_card(tmp_path, "DEMO.env", text), *presenter])
     assert len(h.session.submitted) == 7
     assert h.session.submitted[-1] == "DROP CONNECTION IF EXISTS `patch_agent_connection`;"

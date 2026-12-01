@@ -13,8 +13,7 @@ output "compute_pool_name" {
 }
 
 locals {
-  # The labs' statements that exist: all sixteen with deploy_labs, none without (D-069), or
-  # with create_patch_agent_connection alone, lab 6.2's connection (D-079).
+  # The labs' statements that exist: all sixteen with deploy_labs, none without (D-069).
   lab_statements = {
     for key, list in {
       insert_service_error_rate     = confluent_flink_statement.insert_service_error_rate
@@ -40,8 +39,7 @@ locals {
 # A test can't reach resources inside a module, so the roots' tests read the
 # statements' catalog, pool, principal and SQL from here. The name is the statement's fixed one
 # (D-077), as listed in the Console. The progress INSERT is listed always (D-076), the labs'
-# statements only when deploy_labs is on (D-069), and lab 6.2's connection also when
-# create_patch_agent_connection is (D-079).
+# statements only when deploy_labs is on (D-069).
 output "flink_statements" {
   value = {
     for key, s in merge({

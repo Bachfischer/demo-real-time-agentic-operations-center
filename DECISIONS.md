@@ -2621,7 +2621,10 @@ pipeline. The shared scheduler serves payments alone (about 19 incidents an hour
 examples are an `INVESTIGATE_UPSTREAM` and an `OBSERVE` on payments. The release agent's
 latency ROLLBACK example is on payments too.
 
-### D-068 · DECISION · checkout becomes a ticket pipeline; payments alone keeps ARIMA (partly superseded by D-072, D-073 and D-076)
+**Amended by D-082.** Outside a bad deploy, web-gateway's errors are no longer always 0.5 %:
+error blips rise below lab 2.2's threshold between deploys.
+
+### D-068 · DECISION · checkout becomes a ticket pipeline; payments alone keeps ARIMA (partly superseded by D-072, D-073, D-076 and D-081)
 **What.** checkout and payments were detected the same way: the simulator produced per-second
 metrics, labs 2.3–2.5 windowed them, and `ML_DETECT_ANOMALIES` (ARIMA) flagged latency and
 traffic spikes and lows for the release and capacity agents. Two services told one story. The
@@ -3432,6 +3435,9 @@ connection and the tool.
 platform's progress INSERT, which keeps the running score in `progress`. Starting over still
 replaces the same seven statements; the progress INSERT, which `reset-all` deletes, comes back
 with the apply like the labs' INSERTs, so the plan adds 17 (not checked live).
+
+**Amended by D-084.** The demo is no longer a `demo` workspace of the per-developer root: it is
+its own root, `platform-team/demo/`, and the per-developer root has no `deploy_labs`.
 
 ### D-070 · DECISION · Code security incidents: a Streaming Agent that calls an external agent over A2A
 **What.** The workshop shows Streaming Agents that only reason over their input. It should
@@ -5529,6 +5535,9 @@ Terraform creates its connection), D-076 (its out-of-scope per-service reset is 
 --use-case`) and D-077 (one set of the fixed names per environment, the shared one included;
 `statements.tf` moved).
 
+**Amended by D-085.** Terraform no longer creates lab 6.2's connection in the shared
+environment, and no reset keeps it there: the code-security team creates it.
+
 ### D-080 · DECISION · sql/ holds only the end-to-end statements, one folder per service
 **What.** `sql/` held the walkthrough's stepping stones beside the statements the end-to-end
 flow runs: the 2.1 joins, the 2.2 error-rate query without its INSERT, the 2.3 windowing and
@@ -5554,3 +5563,199 @@ lab 6.4 half. `opsgen/tests/test_engine.py` reads the detector config from lab 2
 6.2 from `sql/code-security/`. Paths in `statements.tf`'s comments, the schemas' docs,
 `scripts/evaluate.py`'s hints and the SQL headers follow the move. Supersedes D-026; older
 entries keep the old paths.
+
+### D-081 · DECISION · The ops wall's rows in a 2x2 grid; their medians move from the Issues panels to the score
+**What.** The wall stacked one full-width row per service, each with an Issues panel beside it
+(injected, detected of injected with the missed line, the median times to detect and to
+remediate, over the last 10 minutes, D-068), and the score under the rows (D-076). The user
+wanted the four rows side by side, and the score as the one place for the numbers.
+**Options.** For the medians: (a) the wall keeps working them out and shows them as two score
+columns; (b) Flink works them out in `progress`; (c) drop them. For a row's body: (a) its left
+column at about 40 % beside its charts; (b) its left column at the design's 600 px beside its
+charts when the row is wide enough, above them otherwise.
+**Choice.**
+- A 2x2 grid of rows: web-gateway and payments on top, checkout and the security row under
+  them. The snapshot sends the rows in that order, the score's (it sent checkout second). The
+  page has no maximum width; under 1400 px the grid is one column. The two rows of a grid row
+  are as tall as each other. The rows have no Issues panel.
+- (b) for the body, at the design's sizes: the 600 px left column, the charts' heights as they
+  were. A container query on the row moves its charts or timeline below the left column when
+  the row is narrower than 1024 px, where the design's 1320 px media query did on a full-width
+  row. On a 1920 px screen at 100 % the cells stack and the page scrolls; zoomed out to about
+  80 % they are side by side, and the four rows and the score fit on one screen.
+- (a) for the medians: each score row carries its use case's `medianTimeToDetect` and
+  `medianTimeToRemediate`, in seconds and in words, over the last 10 minutes, each use case
+  timed as its Issues panel was (state.py's docstring). The Total has none ("—"). The headers
+  say "last 10 min" and the subtitle "Counts: running total · Medians: last 10 min"; the table
+  is capped at 1000 px. Injected, detected and missed are gone from the wall: progress's counts
+  stand in for them.
+**Why.**
+- Not in Flink: `progress` scores in event time only, so that a replay still scores perfectly
+  (D-071, D-076), and no answer time is an event time: the decisions' times are Kafka write
+  times and `detected_at` is wall-clock. Flink would also need a median aggregate the repo has
+  never used. Too much for two columns eight days before the hackathon.
+- 40 % fell at the first render: payments' Σ cluster (250 px and its line) left its records
+  list about 45 px, and checkout's sources left its tickets about 120 px. The user chose to
+  keep every size: scrolling or zooming out is fine.
+**Impact.** In `state.py`, `_incident_medians`, `_ticket_medians` and `_finding_medians` replace
+the three `_*_issues`, `_score_json` takes their results, and `issues` leaves the rows.
+`opswall.js` loses the Issues panel and `renderIssues`, and draws the two median cells, with
+`median_time_to_detect_seconds` and `median_time_to_remediate_seconds` in a score row's tooltip.
+The opswall tests follow. `sql/sink_progress.sql`'s comment on a FAILED patch still names the
+Issues panel: its Terraform copy must match it, and Flink and Terraform stay as they were.
+Supersedes D-068's frame and Issues panel; adds two columns to D-076's score.
+**Amended by D-083:** the score is a scoreboard of cards, and the Total carries pooled medians.
+
+### D-082 · DECISION · web-gateway's error blips: errors that rise and stay under lab 2.2's threshold
+**What.** web-gateway's errors chart showed two levels only: 0.5 % (normal and good deploys) or
+40 % (a bad deploy). Every rise was a breach, so the 25 % line never had anything to tell apart.
+The user wanted rises below 25 %, and spikes the filter doesn't catch, shaped on the filter's
+condition rather than random.
+**Options.** (a) Random noise on the error share; (b) shapes built on lab 2.2's rule: a window is
+HIGH when `SUM(error_count) >= 0.25 * SUM(traffic_count)` over a 10-second, epoch-aligned
+`TUMBLE`, so only a window's sum counts, never a second's rate.
+**Choice.** (b), three kinds, none of them an incident (no answer-key record, nothing for an
+agent to do):
+- **ELEVATED**: 15-40 s at 6-15 %, a raised band under the line.
+- **BURST**: 1-3 s at 40-90 % inside one window. Its seconds cross the line on the chart; the
+  window's other seconds dilute it to at most 15 % (seconds x rate ≤ 1.5).
+- **SPLIT**: 4 or 6 s centred on a window boundary, half in each window. In one window the
+  burst would be 27-30 % and flagged (offline, at least 87 % of the time at the lowest rates);
+  split by the boundary it is 13.5-15 % in each window and never is. It is the tumbling window's
+  blind spot, made on purpose.
+Each kind keeps every window it touches at or under `BLIP_MAX_WINDOW_RATE` (15 %) on average.
+At each web-gateway deploy, good or bad, a blip is planned with probability
+`Config.blip_share` (0.4), kind uniform, between the first boundary after start + 40 s (past a
+bad deploy's last window, [+30, +40)) and the next deploy, so a blip never shares a window with
+a bad deploy. About 18 an hour, against about 27 bad deploys. Own RNG, `Random(seed + 5)`: the
+deploy clock, the shared schedule, and traffic and latency are the same with or without blips
+(`binomial` draws once per request whatever the share). Dated from the deploys, so the same
+however incidents end. `--no-incidents` turns them off. ops-sim prints a console line at each
+blip's start (`ERROR BLIP`, its kind, rate, length and expected window shares).
+**Why.** A 25 % threshold is only interesting when the data comes near it: a band under the
+line shows that the rule doesn't fire on any rise, a burst shows that the rule judges windows
+and not seconds, and a split shows what a tumbling window misses. A blip window flagged by
+accident would be a false positive with no incident behind it, so the shapes leave 10 points
+of margin, more than 5 standard deviations at about 500 requests a window.
+**Measured.** Offline (`.scratch/web-gateway-threshold/research/blip_check.py`, output in
+`blip_check.out`), with `opsgen.distributions` at 50 rps: each kind at its highest rate, 100,000
+windows each, none at or over 25 %, the highest 22.9 %. The real `Simulation`, 20 seeds x 3 h,
+nothing resolved (every bad deploy runs 35 s): no HIGH window outside a bad deploy; blip windows
+up to 19.9 %, single seconds up to 98 %.
+**Impact.** `opsgen/engine.py` (`ErrorBlip`, `plan_blip`, the blip constants and
+`ERROR_RATE_THRESHOLD`; `Config.blip_share`; `Engine.blip_rng`, the plan at each deploy,
+`effect_for`, a `blip` event), `opsgen/simulation.py` (the sixth RNG stream), `opsgen/sinks.py`
+(the console line and the dry-run JSON). Tests: the new `opsgen/tests/test_error_blips.py` (the
+threshold matches lab 2.2's SQL; every blip in its slot and under the cap in every window; each
+kind's shape; lab 2.2's rule flags only bad deploys' windows with a blip between every two
+deploys; blips change only errors; `--no-incidents`; the console line), and
+`test_deploy_clock.py`'s baseline check runs without blips. Nothing reads them downstream: no
+SQL, Terraform, wall or `evaluate` change.
+
+### D-083 · DECISION · The score becomes a scoreboard; the Total's medians pool every use case
+**What.** The user wanted the score table redrawn after a mock: a hero card with the Total's
+accuracy as a ring and a level with XP, tiles for its counts and two medians, then a team
+leaderboard of cards. The mock's median tiles need a wall-wide median, which D-081 left out.
+**Options.** For those tiles: (a) pool every use case's times into one median; (b) drop the
+two tiles; (c) keep them as "—".
+**Choice.** (a), the user's pick. `_score_json` pools the times of every use case (the
+`_*_times` helpers return the raw lists) and gives the Total the same four median keys as a row.
+The page, in `opswall.js` and `opswall.css`:
+- Hero: accuracy = the Total's correct / its anomalies, so every anomaly weighs the same (not
+  an average of the use cases' accuracies). A level from the correct answers, seven named
+  (`LEVELS`, from "Wolverine", for its self-healing, at 0 to "Self-healing legend" at 350), with
+  no XP and no progress bar: the ring shows the progress.
+- Leaderboard: a card per use case, ranked by accuracy as the table was. "To go" (still open)
+  = anomalies − correct − wrong action. Its bar has 24 segments split by largest remainder
+  between correct, wrong, false alarms and open, each nonzero count getting at least one.
+  One card under the other at every width.
+- Layout: the leaderboard on the left, the Total on the right (its top at the first card's):
+  the hero across the top, then the counts in one column and the medians in the other, the
+  mock's hero-beside-tiles grid transposed. Under 1100 px the Total goes over the leaderboard.
+- The pill says "Live · running totals" and follows the connection, as the header's lamp does:
+  the counts are running totals, so the mock's "last 10 min" would mislead.
+**Why.** A tile that is always "—" tells nothing. Pooling mixes what each use case times (an
+incident's detection, a ticket's classification, a finding's decision), but a headline number
+for the whole wall is what the scoreboard is for, and each card keeps its own medians.
+**Impact.** `state.py` (`Times`, `_incident_times`, `_ticket_times`, `_finding_times`,
+`_score_json`), `index.html`, `opswall.js` (`renderScore` and the hero and card helpers,
+`showConn`), `opswall.css`. Tests: the Total's medians in `test_opswall_state.py`,
+`test_opswall_server.py` and `test_opswall_ingest.py`, plus one pooling test. Amends D-081.
+
+### D-084 · DECISION · The demo environment gets its own Terraform root, `platform-team/demo/`
+**What.** The demo (D-069) was a `demo` workspace of the per-developer root, with its own
+`demo.tfvars`, behind the root variables `deploy_labs` and `patch_agent_url`. Every plan there
+needed `terraform workspace select demo` and `-var-file=demo.tfvars`, and a plan without the
+file would tear the demo down and build the workshop's stacks in its state. The user wanted one
+folder for the demo, as `shared-env/` is for the shared environment (D-079).
+**Choice.**
+- `platform-team/demo/`: a root with its own state and `terraform.tfvars`, calling
+  `../modules/developer` with `deploy_labs = true`. One `presenter_email`, an
+  `environment_name` used as given (no random suffix, so no third copy of the name
+  sanitizer), and a required `patch_agent_url` with the old validation. One output, `demo`,
+  with the presenter's `uv run deploy --environment <name>`. The plan adds 38, the developer
+  stack's 23 less the suffix plus the labs' 16. The restart's `-replace` addresses are
+  `module.demo.module.workshop_stack.…`.
+- The per-developer root loses `deploy_labs` and `patch_agent_url` and passes `false` and `""`
+  to `modules/developer`, so the workshop's apply can't start the labs' statements at all.
+  `modules/developer` and `modules/workshop_stack` are unchanged.
+**Why.** A folder makes the demo's state and variables obvious and removes the
+workspace-and-var-file trap. The presenter already passed `--environment`, since an
+OrganizationAdmin sees every environment, so the email-derived name bought nothing.
+**Not checked live.** A demo apply from the new root.
+**Impact.** `platform-team/demo/` (new: `main.tf`, `variables.tf`, `outputs.tf`,
+`versions.tf`, `providers.tf`, `terraform.tfvars.example`, `README.md`, `tests/demo.tftest.hcl`,
+which takes over the demo runs of `tests/environments.tftest.hcl`); `platform-team/variables.tf`,
+`main.tf`, `terraform.tfvars.example`; `platform-team/README.md` ("A demo environment" now
+points to `demo/README.md`) and `shared-env/README.md` (its links and comparison table);
+comments in `modules/workshop_stack/statements.tf` and `sql/code-security/6.2_patch_agent_tool.sql`.
+Amends D-069.
+
+### D-085 · DECISION · The shared environment's Terraform no longer creates lab 6.2's connection
+**What.** In the shared environment (D-079) the platform team's apply created lab 6.2's
+connection to the presenter's patch agent, from `patch_agent_url` in its `terraform.tfvars`: the
+presenter's tunnel had to be up before the apply, and the code-security team ran only 6.2's
+`CREATE TOOL`. The user asked to remove the connection and the URL from the shared-env
+Terraform.
+**Choice.**
+- `shared-env/` has no `patch_agent_url` and creates no lab statement: 16 statements, and the
+  `workshop` output has no patch agent line. `modules/workshop_stack` loses
+  `create_patch_agent_connection`, which only `shared-env/` set: the connection is back behind
+  `deploy_labs` alone, so only the demo root (D-084) creates it.
+- The code-security team runs 6.2 in full, once for the team, against a running patch agent:
+  the presenter's or one of its own. The apply no longer waits for a tunnel.
+- The resets keep nothing in a shared environment: `lab_objects.SHARED_ENV_KEEPS`,
+  `resettable`, `reset.scope` and code-security's shared next steps are gone, so `reset
+  --use-case code-security` and `reset-all --presenter` drop the connection there too, as in a
+  per-developer environment. A changed tunnel URL is now a scoped reset and 6.1 to 6.4 again.
+**Why.** The keep rule only existed because Terraform created the connection; with the team
+creating it, keeping it would leave a stale connection that 6.2's `CREATE CONNECTION` then fails
+on.
+**Not checked live.** A shared apply without the connection, and a scoped reset that drops a
+team's connection there.
+**Impact.** `platform-team/shared-env/` (`main.tf`, `variables.tf`, `outputs.tf`,
+`terraform.tfvars.example`, `tests/shared_env.tftest.hcl`, `README.md`);
+`modules/workshop_stack/` (`variables.tf`, `statements.tf`, `outputs.tf`),
+`modules/developer/main.tf`, `tests/workshop_stack.tftest.hcl`, `platform-team/README.md`'s Files
+table; `scripts/common/lab_objects.py`, `scripts/reset.py`, `scripts/reset_all.py`;
+`tests/test_reset.py`, `tests/test_presenter_guards.py`, `tests/test_platform_team_sync.py`; the
+headers of `sql/code-security/6.1`, `6.2` and `6.4`. Amends D-079.
+
+### D-086 · DECISION · The per-developer root moves to `platform-team/per-developer/`
+**What.** With `shared-env/` (D-079) and `demo/` (D-084) in folders of their own, the
+per-developer root was the only one left at the top of `platform-team/`, mixed with the shared
+modules and their tests. The user asked to move it to its own folder too.
+**Choice.**
+- `platform-team/per-developer/`: the root's `.tf` files, its README (the per-developer guide,
+  which keeps steps 1 to 6 that the other guides link to), `tests/naming.tftest.hcl`,
+  `tests/environments.tftest.hcl`, and `terraform.tfvars.example`, restored from `HEAD` (it was
+  deleted in the working tree) without its demo block. It calls `../modules/developer`.
+- The module tests move to `modules/tests/`, run from `modules/`, whose `versions.tf` is a
+  configuration that creates nothing and carries the roots' provider pins.
+- The top `README.md` is a short index: which folder to use when, the shared modules, the
+  offline checks.
+**Why.** One folder per way of running the workshop, each with its own state and tfvars, and
+the shared code beside them.
+**Impact.** The moves above; links and comments to the old paths in `shared-env/`, `demo/`,
+`scripts/preprovisioned/lookup.py`, `tests/test_preprovisioned_lookup.py` and the headers of five
+`sql/` files. Amends D-079 and D-084 (their paths).

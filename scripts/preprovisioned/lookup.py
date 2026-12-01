@@ -92,7 +92,7 @@ class Resources:
 
 def sanitize_local_part(email: str) -> str:
     """`John.Doe@acme.com` -> `John-Doe`. Twin of `local.sanitized` in
-    platform-team/main.tf (keep both, and the example lists, in step). Raises
+    platform-team/per-developer/main.tf (keep both, and the example lists, in step). Raises
     ValueError when nothing usable is left."""
     local = email.split("@", 1)[0]
     name = re.sub(r"[^A-Za-z0-9_-]", "-", local)

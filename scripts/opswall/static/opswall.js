@@ -3,12 +3,12 @@
 /*  Ops wall — render code, driven by the live /ws snapshot (D-054).
  *
  *  The wall's state does all the counting; this page only draws what the snapshot says.
- *  The frame is the target design's (D-068): a header, then one full-width row per service
- *  in the snapshot's order. A row is its main panel (name and status chip on the left, a
- *  detail slot on the right, then its body) and its Issues panel (svc.issues: injected,
- *  detected of injected with the missed line, the median times to detect and to remediate; the
- *  security row words them its own way), which moves below the row on a narrow screen. svc.row
- *  says which kind of row (ROW_KINDS, under "Rows", holds what differs between them):
+ *  The frame (D-081): a header, then the rows in a 2×2 grid in the snapshot's order (web-gateway
+ *  and payments on top, checkout and the security row under them; one column on a narrow
+ *  screen), then the score table. A row is its main panel: name and status chip on the left, a
+ *  detail slot on the right, then its body. The rows have no Issues panel: their medians are on
+ *  the score table. svc.row says which kind of row (ROW_KINDS, under "Rows", holds what differs
+ *  between them):
  *  - "releases" (web-gateway, the design's deploy row) draws the laptop, the line and the
  *    Releases list on the left and its Errors chart (D-067) on the right, with "Running v…"
  *    in the header (see "Releases row" below);
@@ -22,12 +22,13 @@
  *    findings and agent runs with an external lane (see "Security row" below).
  *  The two timelines are one SVG renderer that each of those rows configures (see "Timeline"
  *  below, issue 13 of each).
- *  Under the rows, the score table (D.score, D-076): progress's running counts per use case and
- *  their Total, drawn by its own function (see "Score" below), outside the rows.
- *  Every row of every list (Releases, Aggregated records, Tickets, Scan findings) and of the score
- *  table lights while it is hovered or focused, and shows what it stands for as JSON beside its
- *  table (see "Row tooltips" below); a click on the row copies that JSON (see "Copying a row"
- *  below). The metric charts' tooltips are JSON as well, each beside the
+ *  Above the rows, the scoreboard (D.score, D-076, D-081, D-083): the Total's accuracy, level and
+ *  counts with the pooled medians, then a card per use case ranked by accuracy, drawn by its own
+ *  function (see "Score" below), outside the rows.
+ *  Every row of every list (Releases, Aggregated records, Tickets, Scan findings) and every card of
+ *  the scoreboard lights while it is hovered or focused, and shows what it stands for as JSON
+ *  beside its table or card (see "Row tooltips" below); a click on it copies that JSON (see
+ *  "Copying a row" below). The metric charts' tooltips are JSON as well, each beside the
  *  mark it tells (see "Chart tooltips" below), and the charts hover the way the two timelines do:
  *  while one mark is hot, every other mark of the row's charts dims (see "Hot marks" below).
  *  Every row's time axis is the last 2 minutes (D.chartSeconds), the design's "−2m … now".
@@ -51,7 +52,7 @@
  *  - under the strip, the timelines' pills: one per detection ("Detected" and what it read) and
  *    one per mitigation ("Mitigated" and the agent's action), each pointing up at its triangle
  *    and following it as it moves left
- *  The rows' status and Issues numbers come ready-made as well; what each mark means is in
+ *  The rows' status and the score's medians come ready-made as well; what each mark means is in
  *  its tooltip.
  *  All positions are axis-relative seconds (0 = left edge, chartSeconds = now). The DOM is
  *  made once and updated in place by every snapshot (D-062): a row per service, a box per
@@ -60,13 +61,20 @@
  */
 
 // ---------- WebSocket ----------
+// The connection shows twice: in the header, and on the scoreboard's pill.
+function showConn(state, text) {
+  for (const c of document.querySelectorAll(".conn")) {
+    c.classList.remove("connecting", "live", "offline");
+    c.classList.add(state);
+    c.querySelector(".conn-label").textContent = text;
+  }
+}
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/ws`);
-  const conn = document.getElementById("conn"), label = conn.querySelector(".conn-label");
-  ws.onopen = () => { label.textContent = "Live"; conn.className = "conn live"; };
+  ws.onopen = () => showConn("live", "Live");
   ws.onclose = () => {
-    label.textContent = "Reconnecting…"; conn.className = "conn offline";
+    showConn("offline", "Reconnecting…");
     setTimeout(connect, 1500);
   };
   ws.onmessage = (e) => {
@@ -371,10 +379,10 @@ function logScale(kind, values) {
 const PLOT_H = { errors: 200, latency: 112, traffic: 64 };
 const GRID = { errors: [1, 0.5], latency: [0.5], traffic: [] };
 const STRIP_H = 26;
-const PILL_BAND = 52;  // under the strip: the pills' carets (8 px), the pills (38) and 6 px under them
+let PILL_BAND = 52;  // under the strip: the pills' carets (8 px), the pills (TL_Y.pillH) and 6 px under them
 const chartHeight = kind => (PLOT_H[kind] || 112) + STRIP_H + PILL_BAND;
 const HALF_R = 5;  // the marker strip's half diamonds: half of the timelines' event diamond (r 5)
-const LABEL_CHAR = 6.6;  // about the width of one Geist Mono character at 11 px
+let LABEL_CHAR = 6.6;  // about the width of one Geist Mono character at 11 px, times the text size
 const diamond = (x, y, r) => `M ${x} ${y - r} L ${x + r} ${y} L ${x} ${y + r} L ${x - r} ${y} Z`;
 // Half a diamond, its flat side on x: the left half points back (-1), the right half on (+1).
 const halfDiamond = (x, y, r, dir) => `M ${x} ${y - r} L ${x + dir * r} ${y} L ${x} ${y + r} Z`;
@@ -675,9 +683,9 @@ function updateChartPill(g, q, m, top) {
   setAttr(g, "data-hk", blockKeys(q.b));
   if (g.style.transform !== `translate(${L}px, 0px)`) g.style.transform = `translate(${L}px, 0px)`;
   put(P.box, { x: 0, y: top, width: q.w, height: h });
-  put(P.head, { x: 10, y: top + 16 });
+  put(P.head, { x: 10, y: top + 16 * FS });
   setText(P.head, q.head);
-  put(P.status, { x: 10, y: top + 31 });
+  put(P.status, { x: 10, y: top + 31 * FS });
   setText(P.status, q.status);
   setClass(P.status, q.tone ? `cp-status ${q.tone}` : "cp-status");
   const cx = r1(Math.max(12, Math.min(q.mx - L, q.w - 12)));
@@ -751,36 +759,11 @@ function createRow() {
         <div class="charts"></div>
         ${axisHTML()}
       </div>
-    </section>
-    <aside class="panel frame issues">
-      <div class="issues-head"><h3>Issues</h3><span>Last 10 min</span></div>
-      <div class="stats">
-        <div class="stat">
-          <span class="stat-label"></span>
-          <span class="stat-value" data-k="injected"></span>
-        </div>
-        <div class="stat">
-          <span class="stat-label"></span>
-          <span class="stat-line"><span class="stat-value" data-k="detected"></span><span class="stat-of"></span></span>
-          <span class="stat-missed"></span>
-        </div>
-        <div class="stat">
-          <span class="stat-label"></span>
-          <span class="stat-value" data-k="medianTimeToDetect"></span>
-        </div>
-        <div class="stat remediate">
-          <span class="stat-label"></span>
-          <span class="stat-value" data-k="medianTimeToRemediate"></span>
-        </div>
-      </div>
-    </aside>`;
+    </section>`;
   const status = row.querySelector(".status");
   row._ui = {
-    main: row.querySelector(".row-main"), issues: row.querySelector(".issues"),
+    main: row.querySelector(".row-main"),
     name: row.querySelector("h2"), status, statusText: status.lastElementChild,
-    stat: Object.fromEntries([...row.querySelectorAll(".stat-value")].map(n => [n.dataset.k, n])),
-    labels: [...row.querySelectorAll(".stat-label")], of: row.querySelector(".stat-of"),
-    missed: row.querySelector(".stat-missed"), remediate: row.querySelector(".stat.remediate"),
     charts: [], chartsKey: null,
   };
   // The row's hot marks (see "Hot marks"): the mark under the pointer, or the focused one.
@@ -822,29 +805,15 @@ function ensureCharts(row, kinds) {
 
 // What differs between the kinds of row (svc.row, see the top of this file), in one place: the
 // row's class, whether it draws the snapshot's charts (a row without them has no time axis
-// either), what makes and updates its body (made on its first update), and its Issues panel's
-// words, the four labels top to bottom and the tooltip on the time to remediate. A kind the page
+// either), and what makes and updates its body (made on its first update). A kind the page
 // doesn't know draws the frame and its charts.
-const INCIDENT_WORDS = {
-  labels: ["Injected", "Detected", "Median time to detect", "Median time to remediate"],
-  remediate: "Measured from the incident's start to the agent's answer",
-};
 const ROW_KINDS = {
-  releases: { cls: "releases-row", charts: true, update: updateReleaseRow, issues: INCIDENT_WORDS },
-  windows: { cls: "windows-row", charts: true, update: updateWindowsRow, issues: INCIDENT_WORDS },
-  tickets: {
-    cls: "ticket-row", charts: false, update: updateTicketRow,
-    issues: { ...INCIDENT_WORDS, remediate: "Measured from the ticket's creation to the responder's answer" },
-  },
-  security: {  // critical findings and decisions, not incidents: spec decision 26's words
-    cls: "security-row", charts: false, update: updateSecurityRow,
-    issues: {
-      labels: ["Critical findings", "Right decisions", "Median time to decide", "Median time to patch"],
-      remediate: "Measured from the finding's scan to the patch agent's finish, patched findings only",
-    },
-  },
+  releases: { cls: "releases-row", charts: true, update: updateReleaseRow },
+  windows: { cls: "windows-row", charts: true, update: updateWindowsRow },
+  tickets: { cls: "ticket-row", charts: false, update: updateTicketRow },
+  security: { cls: "security-row", charts: false, update: updateSecurityRow },
 };
-const OTHER_ROW = { cls: "", charts: true, update: () => {}, issues: INCIDENT_WORDS };
+const OTHER_ROW = { cls: "", charts: true, update: () => {} };
 
 function updateRow(row, svc) {
   const ui = row._ui, status = svc.status || "healthy", kind = ROW_KINDS[svc.row] || OTHER_ROW;
@@ -852,10 +821,8 @@ function updateRow(row, svc) {
   setClass(row, kind.cls ? `svc-row ${kind.cls} ${status}` : `svc-row ${status}`);
   setText(ui.name, svc.name);
   setAttr(ui.main, "aria-label", svc.name);
-  setAttr(ui.issues, "aria-label", `${svc.name} issues in the last 10 minutes`);
   setClass(ui.status, `status ${status}`);
   setText(ui.statusText, svc.statusText || "");
-  renderIssues(ui, svc.issues || {}, kind.issues);
   kind.update(row, svc);
   ui.charts.forEach((c, i) => {
     c.host._m = { ...metricModel(svc, c.kind), deployLabels: i === 0 };  // the design labels the top chart's markers
@@ -978,8 +945,12 @@ const ROW_INFO = {
       flags: f.critical ? ["cvss_score", "critical"] : [],
     };
   },
-  score: r => {
+  score: r => {  // a use case's card, or the Total's, whose medians pool them all (D-083)
     const n = k => r[k] ?? 0, anomalies = n("anomalies");
+    const medians = {
+      median_time_to_detect_seconds: tenth(r.medianTimeToDetect) ?? null,
+      median_time_to_remediate_seconds: tenth(r.medianTimeToRemediate) ?? null,
+    };
     return {
       data: {
         use_case: r.name,
@@ -988,6 +959,7 @@ const ROW_INFO = {
         wrong_action: n("wrongAction"),
         false_alarms: n("falseAlarms"),
         accuracy: anomalies ? Math.round((n("correct") / anomalies) * 100) / 100 : null,
+        ...medians,
       },
       flags: [n("wrongAction") && "wrong_action", n("falseAlarms") && "false_alarms"].filter(Boolean),
     };
@@ -1387,8 +1359,6 @@ function updateTicket(g, it, X) {
 // findings", the newest findings with their repository and CVSS score, a critical one in the
 // accent. A finding id the page hasn't seen (not on the first snapshot, at most FRESH_SECONDS old)
 // sends a packet along the line, in the accent when critical, rings the laptop and fades its row
-// in. The Issues panel takes spec decision 26's words (ROW_KINDS): critical findings, right
-// decisions with the missed line, the median times to decide and to patch.
 // On the right, "Findings and agent runs", the design in `inspiration/Findings timeline
 // redesign.html` (issue 13), drawn by the shared timeline (see "Timeline" below, SECURITY_TIMELINE).
 // A pill per critical finding, two lines (its CVE id, and our agent's label word for word under it,
@@ -1592,17 +1562,19 @@ const SECURITY_TIMELINE = {
   createItem: createFinding, updateItem: updateFinding,
 };
 
-// The timeline's bands, top to bottom, in px: the pills (two lines each), the event track, the
-// first lane, the gap, the second lane, the strip of other items, the axis line and its labels.
-// The security row's design, tightened from its 294 px to 260.
-const TL_Y = { pill: 4, pillH: 38, event: 62, aTop: 80, aBot: 116, bTop: 168, bBot: 204,
-               otherTop: 216, otherBot: 226, axis: 234, label: 252, H: 260 };
-const TL_GUTTER = 118;  // the lane names' column, left of the plot
+// The timeline's bands, top to bottom, in px at 100 %: the pills (two lines each), the event track,
+// the first lane, the gap, the second lane, the strip of other items, the axis line and its labels.
+// The security row's design, tightened from its 294 px to 260. TL_Y is them at the text size (see
+// "Text size"): taller text needs taller pills and lanes.
+const TL_Y_BASE = { pill: 4, pillH: 38, event: 62, aTop: 80, aBot: 116, bTop: 168, bBot: 204,
+                    otherTop: 216, otherBot: 226, axis: 234, label: 252, H: 260 };
+const TL_Y = { ...TL_Y_BASE };
+let TL_GUTTER = 118;    // the lane names' column, left of the plot, times the text size
 const TL_RIGHT = 8;     // between the plot and the panel's edge
-const TL_BAR = { pad: 8, h: 20, half: 9 };  // a bar's inset in its lane, its height, and a split bar's
+// A bar's inset in its lane (centring it, whatever the lane's height), its height, and a split bar's.
+const TL_BAR = { pad: 8, h: 20, half: 9 };
 const PILL_GAP = 6;     // between two pills
-const TL_FONT = { id: '500 12px "Geist Mono", ui-monospace, monospace', status: '400 12px "Geist", system-ui, sans-serif',
-                  chip: '500 11px "Geist Mono", ui-monospace, monospace' };
+let TL_FONT = null;     // the pills' and chips' fonts at the text size, to measure them (sizeText())
 const textWidth = (() => {
   const ctx = document.createElement("canvas").getContext("2d");
   return (text, font) => { ctx.font = font; return ctx.measureText(text).width; };
@@ -1660,21 +1632,23 @@ function timelineChart(host, cfg) {
   // its chip or its detail; the gap's words between the lanes.
   const Y = TL_Y, mids = [(Y.aTop + Y.aBot) / 2, (Y.bTop + Y.bBot) / 2], gap = (Y.aBot + Y.bTop) / 2;
   const gutter = s("g", { class: "tl-gutter" }, svg);
-  s("text", { class: "tl-gl", x: 0, y: Y.event + 4 }, gutter).textContent = cfg.gutter.event;
+  s("text", { class: "tl-gl", x: 0, y: Y.event + 4 * FS }, gutter).textContent = cfg.gutter.event;
   cfg.lanes.forEach((lane, k) => {
     const mid = mids[k];
-    if (k) s("text", { class: "tl-gs", x: 0, y: gap + 4 }, gutter).textContent = cfg.gutter.gap;
-    if (lane.square === "ext") s("rect", { class: "tl-sq ext", x: 0.5, y: mid - 12.5, width: 8, height: 8, rx: 2 }, gutter);
-    else s("rect", { class: "tl-sq ours", x: 0, y: mid - 13, width: 9, height: 9, rx: 2 }, gutter);
-    p.names[k] = s("text", { class: "tl-gn", x: 15, y: mid - 4 }, gutter);
+    if (k) s("text", { class: "tl-gs", x: 0, y: gap + 4 * FS }, gutter).textContent = cfg.gutter.gap;
+    // Each offset is the design's at 100 %, times the text size, as the text it sits by is.
+    const f = FS;
+    if (lane.square === "ext") s("rect", { class: "tl-sq ext", x: 0.5, y: mid - 12.5 * f, width: 8 * f, height: 8 * f, rx: 2 }, gutter);
+    else s("rect", { class: "tl-sq ours", x: 0, y: mid - 13 * f, width: 9 * f, height: 9 * f, rx: 2 }, gutter);
+    p.names[k] = s("text", { class: "tl-gn", x: 15 * f, y: mid - 4 * f }, gutter);
     if (!lane.chip) {
-      p.details[k] = s("text", { class: "tl-gs", x: 15, y: mid + 12 }, gutter);
+      p.details[k] = s("text", { class: "tl-gs", x: 15 * f, y: mid + 12 * f }, gutter);
       return;
     }
     const chip = s("g", { class: "tl-chip" }, gutter);
-    p.chips[k] = { g: chip, box: s("rect", { class: "tl-chip-box", x: 15, y: mid + 1, height: 16, rx: 8 }, chip),
-                   dot: s("circle", { class: "tl-chip-dot", cx: 24, cy: mid + 9, r: 3 }, chip),
-                   text: s("text", { class: "tl-chip-text", y: mid + 13 }, chip) };
+    p.chips[k] = { g: chip, box: s("rect", { class: "tl-chip-box", x: 15 * f, y: mid + f, height: 16 * f, rx: 8 * f }, chip),
+                   dot: s("circle", { class: "tl-chip-dot", cx: 24 * f, cy: mid + 9 * f, r: 3 * f }, chip),
+                   text: s("text", { class: "tl-chip-text", y: mid + 13 * f }, chip) };
   });
   s("text", { class: "tl-gs", x: 0, y: Y.otherBot - 1 }, gutter).textContent = cfg.gutter.other;
   p.ticks = s("g", { "clip-path": `url(#${cfg.id}-clip)` }, svg);
@@ -1742,7 +1716,10 @@ function drawTimeline(host) {
   put(p.track, { x1: pl, x2: pr, y1: Y.event, y2: Y.event });
   p.grid.forEach((n, k) => { const x = X(AXIS * (k + 1) / 4); put(n, { x1: x, x2: x, y1: Y.aTop, y2: Y.axis }); });
   put(p.axis, { x1: pl, x2: pr, y1: Y.axis, y2: Y.axis });
-  p.labels.forEach((n, i) => { put(n, { x: X(AXIS * i / 4), y: Y.label }); setText(n, axisLabel(i)); });
+  // −90s and −30s only where the five labels have room, which large text can take (see "Text size")
+  p.labels.forEach((n, i) => {
+    put(n, { x: X(AXIS * i / 4), y: Y.label }); setText(n, axisLabel(i)); show(n, i % 2 === 0 || pw / 4 >= 36 * FS);
+  });
 
   // The gutter's names, each lane's detail or chip under it, as the snapshot says them (svc.lanes).
   const lanes = svc.lanes || [];
@@ -1753,9 +1730,9 @@ function drawTimeline(host) {
     if (!chip) return;
     const state = lane.state || "", working = !!lane.working;
     setClass(chip.g, working ? "tl-chip working" : "tl-chip");
-    put(chip.box, { width: Math.ceil(textWidth(state, TL_FONT.chip)) + (working ? 24 : 14) });
+    put(chip.box, { width: Math.ceil(textWidth(state, TL_FONT.chip)) + (working ? 24 : 14) * FS });
     show(chip.dot, working);
-    put(chip.text, { x: working ? 32 : 22 });
+    put(chip.text, { x: (working ? 32 : 22) * FS });
     setText(chip.text, state);
   });
 
@@ -1901,9 +1878,9 @@ function updatePill(g, q) {
   setAttr(g, "data-tip", q.it.tip.html);
   if (g.style.transform !== `translate(${L}px, 0px)`) g.style.transform = `translate(${L}px, 0px)`;
   put(P.box, { x: 0, y: top, width: q.w, height: Y.pillH });
-  put(P.id, { x: 10, y: top + (q.status ? 16 : 23) });
+  put(P.id, { x: 10, y: top + (q.status ? 16 : 23) * FS });
   setText(P.id, q.head);
-  put(P.status, { x: 10, y: top + 31 });
+  put(P.status, { x: 10, y: top + 31 * FS });
   setText(P.status, q.status);
   setClass(P.status, q.tone ? `tl-pst ${q.tone}` : "tl-pst");
   const cx = r1(Math.max(L + 12, Math.min(q.mx, L + q.w - 12)) - L);
@@ -1912,50 +1889,104 @@ function updatePill(g, q) {
   put(P.tether, { x1: cx, y1: bottom + 6, x2: q.mx - L, y2: Y.event - 6 });
 }
 
-// ---------- Issues ----------
-// A row's Issues panel (D-068): the numbers the state counted (svc.issues), whatever they
-// were counted from, under its kind's words (ROW_KINDS). Detected reads "x of y" over a missed
-// line, amber when any was missed. The durations come in words ("6s", "1m 05s", "—" with
-// nothing to show).
-function renderIssues(ui, I, words) {
-  ui.labels.forEach((n, i) => setText(n, words.labels[i]));
-  setAttr(ui.remediate, "title", words.remediate);
-  const injected = I.injected ?? 0, missed = I.missed ?? 0;
-  setText(ui.stat.injected, String(injected));
-  setText(ui.stat.detected, String(I.detected ?? 0));
-  setText(ui.of, `of ${injected}`);
-  setText(ui.missed, missed ? `${missed} missed` : "None missed");
-  setClass(ui.missed, missed ? "stat-missed some" : "stat-missed");
-  setText(ui.stat.medianTimeToDetect, I.medianTimeToDetectText || "—");
-  setText(ui.stat.medianTimeToRemediate, I.medianTimeToRemediateText || "—");
-}
-
 // ---------- Score ----------
-// The score table under the rows (D-076): a row per use case of progress, with its name, then the
-// Total, all as the state sends them (D.score: it adds the Total up, and the names come with it,
-// as the rows' do, D-068). It lives outside #rows, which render() syncs one child per service and
-// would take it for a row it no longer has. Plain for now: the design comes later. Each row, the
-// Total's too, has its tooltip beside the table (see "Row tooltips").
+// The scoreboard above the rows (D-076, D-081, D-083), all as the state sends it (D.score: it adds
+// the Total up and pools its medians, and the names come with it, as the rows' do, D-068). It lives
+// outside #rows, which render() syncs one child per service and would take it for a row it no
+// longer has.
+// - Beside the leaderboard, the Total's hero: its accuracy as a ring (all the use cases' correct
+//   answers over all their anomalies, not an average of their accuracies), with its correct,
+//   wrong-action and false-alarm counts in the same card, and its two medians as tiles under it.
+// - The leaderboard: a card per use case, best accuracy first. A card has its rank, its name, its
+//   anomalies and how many are still open (neither right nor wrong yet), its accuracy, a bar of
+//   BOARD_SEGMENTS segments split between its correct, wrong, false-alarm and open counts, and its
+//   counts and medians as chips.
+// The hero and every card have their tooltip beside them (see "Row tooltips").
+const BOARD_SEGMENTS = 24;
 const scoreRows = document.getElementById("score-rows");
 const scoreTotal = besideTip(document.getElementById("score-total"));
-function createScoreRow() {
-  const tr = besideTip(document.createElement("tr"));
-  tr.innerHTML = `<th scope="row"></th>${["anomalies", "correct", "wrongAction", "falseAlarms"]
-    .map(k => `<td data-k="${k}"></td>`).join("")}`;
-  return tr;
+const scoreTiles = document.querySelector(".sb-side");
+const accuracyOf = r => r.anomalies ? (r.correct ?? 0) / r.anomalies : -1;
+const pctText = r => r.anomalies ? `${Math.round(accuracyOf(r) * 100)}%` : "—";
+const openOf = r => Math.max(0, (r.anomalies ?? 0) - (r.correct ?? 0) - (r.wrongAction ?? 0));
+
+function setCounts(host, r) {
+  for (const el of host.querySelectorAll("[data-k]")) setText(el, String(r[el.dataset.k] ?? 0));
+  for (const el of host.querySelectorAll("[data-m]")) setText(el, r[el.dataset.m] || "—");
 }
-function setCounts(tr, counts) {
-  for (const td of tr.querySelectorAll("td")) setText(td, String(counts[td.dataset.k] ?? 0));
+
+// The hero: the ring fills clockwise from the top, its cap at the arc's end.
+function renderHero(t) {
+  const q = sel => scoreTotal.querySelector(sel), ratio = Math.max(0, Math.min(1, accuracyOf(t)));
+  const arc = q(".sb-ring-arc"), cap = q(".sb-ring-cap");
+  const dash = `${Math.round(ratio * 1000) / 10} 100`, turn = `rotate(${Math.round(ratio * 3600) / 10}deg)`;
+  if (arc.style.strokeDasharray !== dash) arc.style.strokeDasharray = dash;
+  if (cap.style.transform !== turn) cap.style.transform = turn;
+  setText(q(".sb-acc"), pctText(t));
+  setText(q(".sb-resolved"), `${t.correct ?? 0} of ${t.anomalies ?? 0} anomalies resolved`);
+  setCounts(scoreTiles, t);
 }
+
+// A card's bar: BOARD_SEGMENTS segments over its correct, wrong, false-alarm and open counts, in
+// proportion (largest remainder), every count above zero getting at least one.
+function segmentsOf(r) {
+  const counts = [r.correct ?? 0, r.wrongAction ?? 0, r.falseAlarms ?? 0, openOf(r)];
+  const total = counts.reduce((a, b) => a + b, 0);
+  if (!total) return Array(BOARD_SEGMENTS).fill(3);
+  const exact = counts.map(c => (c / total) * BOARD_SEGMENTS), n = exact.map(Math.floor);
+  const order = exact.map((x, i) => i).sort((a, b) => (exact[b] - n[b]) - (exact[a] - n[a]));
+  for (let left = BOARD_SEGMENTS - n.reduce((a, b) => a + b, 0), k = 0; left > 0; left--, k++) n[order[k]]++;
+  for (let i = 0; i < 4; i++) {
+    if (counts[i] && !n[i]) { n[n.indexOf(Math.max(...n))]--; n[i] = 1; }
+  }
+  return n.flatMap((c, i) => Array(c).fill(i));
+}
+const SEGMENT_CLASS = ["correct", "wrong", "false", ""];
+
+function createTeamCard() {
+  const li = besideTip(document.createElement("li"));
+  li.className = "sb-card sb-team";
+  const chip = (tone, attr, key, label) => `<span class="sb-chip ${tone}"><b ${attr}="${key}"></b><span>${label}</span></span>`;
+  li.innerHTML =
+    '<div class="sb-team-id"><span class="sb-rank"></span>' +
+      '<div class="sb-team-who"><span class="sb-team-name"></span><span class="sb-team-sub"></span></div></div>' +
+    '<div class="sb-team-prog"><div class="sb-prog-head"><span class="sb-prog-text"></span><b class="sb-prog-pct"></b></div>' +
+      `<div class="sb-segs">${"<i></i>".repeat(BOARD_SEGMENTS)}</div></div>` +
+    `<div class="sb-chips">${chip("correct", "data-k", "correct", "correct")}${chip("wrong", "data-k", "wrongAction", "wrong")}` +
+      `${chip("false", "data-k", "falseAlarms", "false")}${chip("detect", "data-m", "medianTimeToDetectText", "detect")}` +
+      `${chip("fix", "data-m", "medianTimeToRemediateText", "fix")}</div>`;
+  return li;
+}
+// What a card says over its bar: how far its catches (right or wrong) are.
+function progressText(r) {
+  const anomalies = r.anomalies ?? 0, caught = (r.correct ?? 0) + (r.wrongAction ?? 0);
+  if (!anomalies) return "No anomalies yet";
+  if (!caught) return "Waiting for first catch";
+  return caught >= anomalies ? "All caught" : `${caught} of ${anomalies} caught`;
+}
+function updateTeamCard(li, r, rank) {
+  const q = sel => li.querySelector(sel);
+  setText(q(".sb-rank"), `#${rank}`);
+  setText(q(".sb-team-name"), r.name);
+  setText(q(".sb-team-sub"), `${r.anomalies ?? 0} anomalies · ${openOf(r)} to go`);
+  setText(q(".sb-prog-text"), progressText(r));
+  setText(q(".sb-prog-pct"), pctText(r));
+  const segs = segmentsOf(r);
+  [...q(".sb-segs").children].forEach((seg, i) => setClass(seg, SEGMENT_CLASS[segs[i]]));
+  setCounts(li, r);
+  setAttr(li, "data-tip", jsonTip(ROW_INFO.score(r)));
+}
+
+// Best first: cards sort by accuracy, highest on top; a team with no anomalies yet sinks to the
+// bottom, and ties keep the state's order.
 function renderScore(score) {
   if (!score) return;
-  sync(scoreRows, score.rows || [], r => r.name, createScoreRow, (tr, r) => {
-    setText(tr.firstElementChild, r.name);
-    setCounts(tr, r);
-    setAttr(tr, "data-tip", jsonTip(ROW_INFO.score(r)));
-  });
-  setCounts(scoreTotal, score.total || {});
-  setAttr(scoreTotal, "data-tip", jsonTip(ROW_INFO.score({ ...(score.total || {}), name: "Total" })));
+  const total = score.total || {};
+  renderHero(total);
+  setAttr(scoreTotal, "data-tip", jsonTip(ROW_INFO.score({ ...total, name: "Total" })));
+  const ranked = [...(score.rows || [])].sort((a, b) => accuracyOf(b) - accuracyOf(a));
+  const rankOf = new Map(ranked.map((r, i) => [r.name, i + 1]));
+  sync(scoreRows, ranked, r => r.name, createTeamCard, (li, r) => updateTeamCard(li, r, rankOf.get(r.name)));
 }
 
 // ---------- Tooltip ----------
@@ -2169,6 +2200,64 @@ diagram.addEventListener("close", () => {
   if (diagram.contains(document.activeElement)) document.activeElement.blur();
 });
 
+// ---------- Text size ----------
+// The header's control (A−, the size, A+) and the keys -, + (or =) and 0 make every font larger in
+// steps, and back to 100 %, the layout as it is: the browser's zoom still fits the page to a screen.
+// The size is kept in localStorage, so a wall's screen keeps it across reloads. CSS sizes each font,
+// and each box sized to its text (a list's rows and their push, a badge, the timeline's height, the
+// tooltip, the score table), times --fs; sizeText() sets the same factor on what the charts and
+// timelines draw to fit their text (their pills, the timelines' bands, lane names and chips, the
+// deploy labels' room). A plot, an axis and a bar keep their size. A row lays its charts out when it
+// is made, so a new size makes the rows again, from the last snapshot. A modified key (Cmd +) is
+// still the browser's zoom.
+const TEXT_SIZES = [1, 1.1, 1.25, 1.4, 1.5, 1.6, 1.8];
+const TEXT_SIZE_KEY = "opswall.textSize";
+let FS = 1;
+let LAST = null;  // the last snapshot (render()), to make the rows again from at a new text size
+const textSmaller = document.getElementById("text-smaller"), textLarger = document.getElementById("text-larger");
+const textReset = document.getElementById("text-reset");
+function sizeText(fs) {
+  FS = fs;
+  document.documentElement.style.setProperty("--fs", String(fs));
+  for (const k in TL_Y_BASE) TL_Y[k] = Math.round(TL_Y_BASE[k] * fs * 2) / 2;
+  TL_BAR.pad = (TL_Y.aBot - TL_Y.aTop - TL_BAR.h) / 2;
+  TL_GUTTER = Math.round(118 * fs);
+  PILL_BAND = 8 + TL_Y.pillH + 6;
+  LABEL_CHAR = 6.6 * fs;
+  const px = n => `${Math.round(n * fs * 10) / 10}px`;
+  TL_FONT = { id: `500 ${px(12)} "Geist Mono", ui-monospace, monospace`,
+              status: `400 ${px(12)} "Geist", system-ui, sans-serif`,
+              chip: `500 ${px(11)} "Geist Mono", ui-monospace, monospace` };
+}
+function setTextSize(fs) {
+  if (!TEXT_SIZES.includes(fs)) fs = 1;
+  const changed = fs !== FS;
+  sizeText(fs);
+  textReset.textContent = `${Math.round(fs * 100)}%`;
+  textSmaller.disabled = fs === TEXT_SIZES[0];
+  textLarger.disabled = fs === TEXT_SIZES[TEXT_SIZES.length - 1];
+  try { localStorage.setItem(TEXT_SIZE_KEY, String(fs)); } catch { /* private mode: this visit only */ }
+  if (!changed) return;
+  hideTip();
+  lineHover = null; hideLineTip();
+  const rows = document.getElementById("rows");
+  rows.replaceChildren();
+  rows._keyed = null;  // sync() would put the old rows back
+  if (LAST) render(LAST);
+}
+const stepText = d => setTextSize(TEXT_SIZES[Math.max(0, Math.min(TEXT_SIZES.length - 1, TEXT_SIZES.indexOf(FS) + d))]);
+textSmaller.addEventListener("click", () => stepText(-1));
+textLarger.addEventListener("click", () => stepText(1));
+textReset.addEventListener("click", () => setTextSize(1));
+document.addEventListener("keydown", e => {
+  if (e.metaKey || e.ctrlKey || e.altKey || diagram.open) return;
+  const d = { "-": -1, "+": 1, "=": 1 }[e.key];
+  if (d) stepText(d);
+  else if (e.key === "0") setTextSize(1);
+});
+sizeText(1);
+try { setTextSize(Number(localStorage.getItem(TEXT_SIZE_KEY)) || 1); } catch { setTextSize(1); }
+
 // ---------- Render ----------
 // One ResizeObserver for every chart host: a new width redraws that chart.
 const ro = new ResizeObserver(entries => {
@@ -2186,6 +2275,7 @@ function clockText(sec) {
 }
 
 function render(D) {
+  LAST = D;
   AXIS = D.chartSeconds || 120;
   UPDATED = D.updatedAt || Date.now() / 1000;
   THRESHOLD = D.errorThresholdPct ?? THRESHOLD;

@@ -2,7 +2,7 @@
 
 Read this if you run a **team workshop** of the Self-Healing IT workshop in **one shared
 Confluent Cloud environment**: as the platform team that builds it, as a participant, or as
-the presenter. The per-developer guide, [`../README.md`](../README.md), is the other way to run
+the presenter. The per-developer guide, [`../per-developer/README.md`](../per-developer/README.md), is the other way to run
 the workshop; this guide links to its checks rather than repeating them (D-079).
 
 ## What this is
@@ -76,25 +76,25 @@ fresh apply** shortly before the workshop and isn't touched before then.
 
 The per-developer guide's checks apply here, with a few differences:
 
-- **Tools and key:** its [step 1](../README.md#1-install-the-tools-and-sign-in) and
-  [step 2](../README.md#2-get-an-organizationadmin-global-api-key). This root runs with the same
+- **Tools and key:** its [step 1](../per-developer/README.md#1-install-the-tools-and-sign-in) and
+  [step 2](../per-developer/README.md#2-get-an-organizationadmin-global-api-key). This root runs with the same
   Global key, owned by an `OrganizationAdmin`. It creates no service accounts and no API keys:
   that one key is the provider credential and signs every Flink statement.
   `terraform init` downloads the same providers, minus `hashicorp/random`.
 - **Every participant is a user in the org,** instructors and the presenter included: its
-  [step 3](../README.md#3-check-that-every-developer-is-a-user-in-your-organization). An email
+  [step 3](../per-developer/README.md#3-check-that-every-developer-is-a-user-in-your-organization). An email
   that isn't a user fails the plan; this root never invites anyone.
-- **Quotas:** its [step 4](../README.md#4-check-your-quotas), with N = 1: one environment and
+- **Quotas:** its [step 4](../per-developer/README.md#4-check-your-quotas), with N = 1: one environment and
   one cluster. **Also check the Flink limits.** Each pool gets `max_cfu = flink_max_cfu`
   (default 10), and there are `len(teams) + 1` pools in one environment and region: with three
   teams, that is 4 pools with a ceiling of 10 CFUs each. Check the org's quotas on compute pools
   and CFUs for that environment and region before the apply. Not checked yet: which quota codes
   cover these. If `confluent service-quota list organization` doesn't show them, ask Confluent
   Support or your account team.
-- **Region:** its [step 5](../README.md#5-check-the-region). Participants skip sections 7–9 (the
+- **Region:** its [step 5](../per-developer/README.md#5-check-the-region). Participants skip sections 7–9 (the
   Real-Time Context Engine and Lightning), but the apply still turns the Real-Time Context Engine
   on for `patch_decisions`, so the region must support it.
-- **Networking:** its [step 6](../README.md#6-check-networking-and-access). The generator runs
+- **Networking:** its [step 6](../per-developer/README.md#6-check-networking-and-access). The generator runs
   on the presenter's laptop only, and the patch agent's tunnel on whoever's laptop runs it, so
   outbound 9092 and the tunnel matter there first. Participants' bindings must still be direct,
   never through an SSO group mapping: API keys don't carry group-mapped permissions.
@@ -154,7 +154,7 @@ the next apply.
 `modules/workshop_stack` (D-079), and no `moved` blocks were added. So an existing
 per-developer stack is recreated under new addresses on its
 next apply. Destroy it and apply again rather than applying over it
-([Updating stacks you built earlier](../README.md#updating-stacks-you-built-earlier)).
+([Updating stacks you built earlier](../per-developer/README.md#updating-stacks-you-built-earlier)).
 
 ### 4. Apply
 
@@ -173,7 +173,7 @@ plus one per team and one per participant**:
 1. One environment, with the Stream Governance Essentials package
 2. The 20 resources of `modules/workshop_stack`: the cluster, the platform pool, the 60-second
    pause, the sixteen platform statements and the Real-Time Context Engine topic (items 4 to 23
-   of the per-developer [list](../README.md#7-create-the-instructors-environments))
+   of the per-developer [list](../per-developer/README.md#7-create-the-instructors-environments))
 3. One Flink compute pool per team, `RIVER-OOPS-DEMO-<team>-pool`
 4. One `EnvironmentAdmin` role binding per participant, on their user directly
 
@@ -186,10 +186,10 @@ or `environment_name` isn't a valid display name.
 
 **`rm terraform.tfplan`:** the saved plan contains your API secret in plain text. So does the
 state, `terraform.tfstate` in this folder: protect it as the per-developer guide says
-([Terraform state](../README.md#terraform-state)).
+([Terraform state](../per-developer/README.md#terraform-state)).
 
 **If the apply stops,** follow the per-developer guide's
-[If the apply stops](../README.md#if-the-apply-stops). Addresses in this root have no
+[If the apply stops](../per-developer/README.md#if-the-apply-stops). Addresses in this root have no
 `module.developer["<email>"].` in front: the progress `INSERT` is
 `module.workshop_stack.confluent_flink_statement.insert_progress`.
 
@@ -359,7 +359,7 @@ team uses yours, the patch agent behind its tunnel. Your email must be in `parti
 
    No tunnel product is required. If you use a cloudflared quick tunnel, read the
    `--protocol http2` note in the per-developer guide's
-   [step 6](../README.md#6-check-networking-and-access). Hand the URL to the code-security team
+   [step 6](../per-developer/README.md#6-check-networking-and-access). Hand the URL to the code-security team
    for 6.2's `CREATE CONNECTION`, and keep both running for the whole workshop.
 3. **Deploy into the shared environment by name:**
 
@@ -414,11 +414,11 @@ The three guards print their reason on the first line and the way out on the sec
 | The deploy prints no `Shared: yes` line, and the card has no "Shared environment" section | You landed in another environment, most likely your own per-developer one. Run `uv run destroy`, then `uv run deploy --track pre-provisioned --environment <name>`. |
 | Lab 6.2's `CREATE CONNECTION` fails: the connection already exists | Someone in the team already created it: the environment holds one. Run only 6.2's `CREATE TOOL`, or, to point it elsewhere, see [If the tunnel URL changes](#if-the-tunnel-url-changes). |
 | 6.4 writes `INVALID` decisions whose answer starts "Exception while initializing A2A client" | Flink can't reach the patch agent: it or its tunnel is down, or the tunnel's URL changed ([If the tunnel URL changes](#if-the-tunnel-url-changes)). |
-| `✗ table <name> is missing — ask your platform team to re-run their apply` | A statement didn't complete. The platform team re-runs the apply ([If the apply stops](../README.md#if-the-apply-stops)). |
+| `✗ table <name> is missing — ask your platform team to re-run their apply` | A statement didn't complete. The platform team re-runs the apply ([If the apply stops](../per-developer/README.md#if-the-apply-stops)). |
 | The ops wall's score table shows 0 anomalies while `ops-sim` runs | The progress `INSERT` isn't running: someone ran `reset-all --presenter`, or it went `FAILED`. The platform team re-applies, with the `-replace` above if it `FAILED`. |
 
 The deploy's other messages are in the per-developer guide's
-[When a developer comes to you](../README.md#when-a-developer-comes-to-you).
+[When a developer comes to you](../per-developer/README.md#when-a-developer-comes-to-you).
 
 <details>
 <summary>Reference</summary>
@@ -429,7 +429,7 @@ One Standard Kafka cluster, and Flink compute on the platform pool and the team 
 demand up to `flink_max_cfu` each, from the apply to the destroy. The progress `INSERT` runs all
 the time. The agents' model calls follow the one generator: each running copy of an agent
 `INSERT` calls the model about as often as in one developer's environment (the per-developer
-[Cost](../README.md#cost)). Two people running the same agent `INSERT` double its calls.
+[Cost](../per-developer/README.md#cost)). Two people running the same agent `INSERT` double its calls.
 
 ### Files
 

@@ -1,7 +1,7 @@
 """The environment-name sanitizer, the pure environment-choice logic, and shared detection.
 
 SANITIZER_EXAMPLES must stay identical to the examples in
-platform-team/tests/naming.tftest.hcl (the HCL twin). If you change one, change both."""
+platform-team/per-developer/tests/naming.tftest.hcl (the HCL twin). If you change one, change both."""
 
 import pytest
 

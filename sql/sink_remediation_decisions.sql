@@ -39,7 +39,7 @@
 --
 -- IF NOT EXISTS never changes an existing table: a changed DDL needs a DROP TABLE first.
 -- D-073 changed it, and D-076 again, so the stacks built before them drop this table before
--- the apply that recreates it (platform-team/README.md).
+-- the apply that recreates it (platform-team/per-developer/README.md).
 
 CREATE TABLE IF NOT EXISTS `remediation_decisions` (
   `window_end` TIMESTAMP(3) NOT NULL COMMENT 'End of the window (service_health or service_error_rate) the decision was made on',

@@ -41,12 +41,13 @@ class Tick(NamedTuple):
 
 
 class Simulation:
-    """One generator run. Five independent RNG streams derived from `seed`:
+    """One generator run. Six independent RNG streams derived from `seed`:
     - the scheduler's, `Random(seed)`: payments' incidents;
     - the traffic's, `Random(seed + 1)`: the metric values;
     - web-gateway's deploy clock, `Random(seed + 2)` (D-067);
     - checkout's ticket clock, `Random(seed + 3)` (D-068);
-    - the scan clock, `Random(seed + 4)`: the CVE scan findings (D-070).
+    - the scan clock, `Random(seed + 4)`: the CVE scan findings (D-070);
+    - web-gateway's error blips, `Random(seed + 5)` (D-082).
     So each schedule is reproducible, and independent of how much the others draw.
     `seed=None` seeds them all from the OS (not reproducible)."""
 
@@ -80,7 +81,11 @@ class Simulation:
             self.deployments[svc.name] = state
         # web-gateway's deploy clock has its own rng, so it never moves the shared schedule (D-067)
         self.deploy_rng = random.Random(None if seed is None else seed + 2)
-        self.engine = Engine(rng=self.sched_rng, start=start, config=self.config, deploy_rng=self.deploy_rng)
+        # and so do its error blips (D-082)
+        self.blip_rng = random.Random(None if seed is None else seed + 5)
+        self.engine = Engine(
+            rng=self.sched_rng, start=start, config=self.config, deploy_rng=self.deploy_rng, blip_rng=self.blip_rng
+        )
         # checkout's ticket clock has its own rng too, so tickets never move another service's
         # schedule (D-068). --no-incidents turns it off. Its id counters, one per source,
         # continue across restarts like the incident counter; a state file without them (from

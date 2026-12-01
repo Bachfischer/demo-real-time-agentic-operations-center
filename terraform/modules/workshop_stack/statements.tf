@@ -8,10 +8,11 @@
 # statements. patch_decisions also gets its RTCE topic (D-070). With main.tf's three resources
 # (the cluster, the pool and the settle pause), that is 20 resources in this module; a
 # per-developer stack (modules/developer) adds the environment, its binding and the root's name
-# suffix, 23 resources per developer. A demo environment (deploy_labs = true, D-069) also gets
-# the labs' 16 statements, at the end of this file: 32 statements, 36 resources here, 39 per
-# developer. A shared environment with the presenter's patch agent (create_patch_agent_connection,
-# D-079) gets only one of them, lab 6.2's connection: 17 statements, 21 resources here.
+# suffix, 23 resources per developer. A demo environment (demo/, deploy_labs = true, D-069,
+# D-084) also gets the labs' 16 statements, at the end of this file: 32 statements, 36
+# resources here, 38 in the demo root (it has no name suffix). A shared environment (shared-env/,
+# D-079) gets none of them: its participants write them all, lab 6.2's connection included
+# (D-085).
 # Each statement is signed with the Global key and runs as that key's owner (principal_id).
 #
 # Each statement has a fixed name (D-077): its resource name with hyphens, such as
@@ -871,12 +872,10 @@ resource "confluent_flink_statement" "insert_progress" {
 }
 
 # The labs' sixteen statements, for a demo environment only (D-069): off unless deploy_labs
-# is true, because attendees write these statements themselves in the workshop. The one
-# exception is lab 6.2's connection, which create_patch_agent_connection also turns on, for a
-# shared environment, where the presenter runs the one patch agent (D-079). Each is copied
-# from its sql/ file, from the statement's first line to its end (lab 6.2's file holds two,
-# the connection and the tool, D-070), and tests/test_platform_team_sync.py checks the copies
-# character for character. The one difference is lab 6.2's endpoint, patch_agent_url.
+# is true, because attendees write these statements themselves in the workshop, in a shared
+# environment too (D-085). Each is copied from its sql/ file, from the statement's first line
+# to its end (lab 6.2's file holds two, the connection and the tool, D-070), and
+# tests/test_platform_team_sync.py checks the copies character for character. The one difference is lab 6.2's endpoint, patch_agent_url.
 #
 # Turn deploy_labs on only while the environment's output topics are empty: in the apply that
 # creates the environment, or right after `uv run reset` (or `uv run reset-all`, which empties
@@ -895,7 +894,7 @@ resource "confluent_flink_statement" "insert_progress" {
 # and drops the agents, the tool and the connection, so a plain apply runs all sixteen
 # again. `uv run reset-all` drops the same objects but deletes only the running statements,
 # so after it re-apply with -replace on the five create_*_agent statements and lab 6.2's
-# connection and tool: platform-team/README.md, "A demo environment".
+# connection and tool: platform-team/demo/README.md, "Starting the demo over".
 
 # Lab 2.2 (sql/web-gateway/2.2_service_error_rate.sql): web-gateway's error-rate rule, written to service_error_rate.
 resource "confluent_flink_statement" "insert_service_error_rate" {
@@ -1692,15 +1691,11 @@ resource "confluent_flink_statement" "insert_critical_cves" {
 # placeholder: the one place a copy differs from its file. The password is in the SQL text, as
 # in the file, and so in the state and the Console: Flink requires a username and a password
 # on an A2A connection, and patch-agent checks neither.
-# It runs with deploy_labs, or on its own with create_patch_agent_connection: in a shared
-# environment (shared-env/, D-079) the platform team creates it, and the code-security team
-# runs only 6.2's CREATE TOOL on it. No reset drops it there (scripts/common/lab_objects.py).
 # A new patch_agent_url changes the statement, so Terraform replaces it, and CREATE CONNECTION
 # fails while the connection exists (ALTER CONNECTION changes only credentials): drop it first,
-# then apply with -replace (README, "A demo environment"; shared-env/README.md, "If the tunnel
-# URL changes").
+# then apply with -replace (demo/README.md, "Starting the demo over").
 resource "confluent_flink_statement" "create_patch_agent_connection" {
-  count = var.deploy_labs || var.create_patch_agent_connection ? 1 : 0
+  count = var.deploy_labs ? 1 : 0
 
   statement_name = "create-patch-agent-connection"
 
@@ -1730,12 +1725,11 @@ resource "confluent_flink_statement" "create_patch_agent_connection" {
   }
 
   # A precondition, not a validation on patch_agent_url: a validation can read deploy_labs
-  # only from Terraform 1.9. The shared root sets create_patch_agent_connection only with a
-  # URL, so there it never fails.
+  # only from Terraform 1.9. The demo root requires the URL, so there it never fails.
   lifecycle {
     precondition {
       condition     = var.patch_agent_url != ""
-      error_message = "deploy_labs (or create_patch_agent_connection) needs patch_agent_url: the URL of the tunnel in front of the presenter's `uv run patch-agent`, which lab 6.2's connection points at (README, \"A demo environment\")."
+      error_message = "deploy_labs needs patch_agent_url: the URL of the tunnel in front of the presenter's `uv run patch-agent`, which lab 6.2's connection points at (demo/README.md)."
     }
   }
 

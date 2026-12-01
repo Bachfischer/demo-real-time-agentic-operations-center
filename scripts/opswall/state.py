@@ -43,13 +43,13 @@ one key, the first write time is kept and the newer content wins, as before (D-0
   time to answer are measured on its first block.
 - The tile: a block open → ``anomaly``; a fix within the last 120 s → ``remediated``;
   otherwise ``healthy``.
-- The **Issues panel** of a row (``issues``, D-068), over the incidents that started in the
-  last 10 minutes: injected; detected (an owned block, and not missed); missed; the median
-  time to detect and the median time to remediate (start → the first block's answer, time to
-  detect plus time to answer; while that block waits unanswered, start → the first answer),
-  both over answered incidents. A ticket service has its own, counted from tickets (below);
-  the page draws ``issues`` whatever it was counted from, the medians in the words it shows
-  ("6s", "1m 05s", "—" with none). There is no global summary.
+- The **medians** of a metric service (D-081), over the answered incidents that started in the
+  last 10 minutes: the median time to detect (start → the first block's start) and the median
+  time to remediate (start → the first block's answer, time to detect plus time to answer;
+  while that block waits unanswered, start → the first answer). Checkout and the security row
+  have their own, from tickets and findings (below). They go on the use case's row of the
+  score, in seconds and in the words the page shows ("6s", "1m 05s", "—" with none), not on
+  the service's row: the rows have no Issues panel any more.
 - The **samples** are the raw ``service_metrics`` records, one per metric service per
   second (D-058, D-068), kept for the history plus a margin (``trim()``). The snapshot
   carries the ones on the chart; the page draws them as the latency and traffic lines
@@ -61,7 +61,7 @@ one key, the first write time is kept and the newer content wins, as before (D-0
   ROLLBACK of its service, good deploys included, keyed by ``deployed_at`` so the 5-s
   heartbeat adds nothing.
 - The **chart** of every row shows the last 2 minutes (``CHART_SECONDS``, the design's, D-068);
-  what has left it still counts in the Issues panel and the status, worked out over the
+  what has left it still counts in the medians and the status, worked out over the
   history.
 - A **releases** row (web-gateway, the design's deploy row, D-068) also carries its running
   version (the latest ``service_deployments`` record's, heartbeat included) and its Releases
@@ -99,9 +99,8 @@ one key, the first write time is kept and the newer content wins, as before (D-0
   and its ``track`` and ``split`` in its lane, by the security row's rule, each lane on its own
   and over every run the state holds (checkout's issue 13). The row is "Agent resolving P1"
   while a run is open; ``openP1`` counts the open runs' tickets, and each lane says whether it
-  is Working or Idle. Its **Issues panel** counts the really-HIGH P1
-  tickets created in the last 10 minutes: detected (a HIGH verdict), missed (LOW, INVALID, or
-  no verdict 30 s after the ticket), ticket -> verdict, ticket -> action. Its list is the
+  is Working or Idle. Its **medians** are over the really-HIGH P1 tickets
+  created in the last 10 minutes: ticket -> HIGH verdict, ticket -> action. Its list is the
   newest 5 tickets, each with its source's name, and the count of the last 10 minutes; its
   marks are the tickets of the last 2 minutes, each with its subject and its source's name.
 - The **"Code security incidents" row** (``row: "security"``, D-070) comes after the services'
@@ -123,23 +122,23 @@ one key, the first write time is kept and the newer content wins, as before (D-0
   external bar appears when our agent answers, not while the patch runs); our run carries the
   part of its bar that span covers, the hatch. The row is "Agent on critical CVE" while a run
   of ours is open, and ``openCriticals`` counts their findings. Its
-  **Issues panel** scores the critical findings reported in the last 10 minutes that have an
-  answer key: right (the action expected, within 60 s of lab 6.1's record, and no ``FAILED``
-  patch), missed (another action, ``INVALID``, a ``FAILED`` patch, or no decision within those
-  60 s, a late right one included), the median
-  finding -> decision, and finding -> the patch's finish for the ``PATCHED`` ones. Its list is
+  **medians** are over the critical findings reported in the last 10 minutes that have an
+  answer key: finding -> decision, and finding -> the patch's finish for the ``PATCHED`` ones.
+  Its list is
   the newest 5 findings and the count of the last 10 minutes; its marks are the findings of the
   last 2 minutes, critical or not.
 
-The **score** (``score``, D-076) is the one thing on the page the wall doesn't count. Flink keeps
-it in ``progress``, one row per use case, as ``answer_key`` names them (web-gateway, payments,
+The **score** (``score``, D-076) holds the counts the wall doesn't count. Flink keeps
+them in ``progress``, one row per use case, as ``answer_key`` names them (web-gateway, payments,
 checkout and ``code-security``), each with its anomalies, correct answers, wrong actions and false
 alarms over everything the topics hold. ``apply_progress`` keeps the latest record per
 ``service_name``, and ``delete_progress`` zeroes a use case on its tombstone. The snapshot carries
 the four rows in that order, each with the name the page shows (the security row's is
 ``SECURITY_NAME``), and their Total, which the wall adds up because ``progress`` has no Total
-row. A use case with no record yet shows zeros. The score is a running total, not the last 10
-minutes, so ``trim()`` leaves it alone; the Issues panels stay the live view.
+row. A use case with no record yet shows zeros. The counts are a running total, not the last 10
+minutes, so ``trim()`` leaves them alone. Each row also carries its use case's two medians, which
+the wall works out over the last 10 minutes (D-081); the Total carries the medians of every use
+case's times pooled, for the scoreboard's headline tiles (D-083).
 
 State stores absolute epoch seconds everywhere. The snapshot turns positions into the
 axis-relative seconds the page draws with: ``t - (now - CHART_SECONDS)``, clipped to
@@ -163,7 +162,7 @@ from opsgen.findings import SERVICE as FINDING_SERVICE
 from opsgen.services import SERVICES, TICKET_SERVICES, metric_service_names
 from opsgen.tickets import HIGH, LOW, SOURCES, SOURCES_BY_CODE
 
-HISTORY_SECONDS = 600  # what the state keeps and the Issues panel counts over: the last 10 minutes
+HISTORY_SECONDS = 600  # what the state keeps and the medians are taken over: the last 10 minutes
 CHART_SECONDS = 120    # every row's chart, checkout's timeline included: the last 2 minutes (D-068)
 WINDOW_SECONDS = 10.0
 ANSWER_WAIT_SECONDS = 30.0      # an unanswered block goes this long after its run's last detection
@@ -288,7 +287,7 @@ class Ticket:
     classified_at: float | None = None  # the ticket_triage record's Kafka timestamp
     # HIGH once its answer_key record has come, LOW without one: only a truly HIGH ticket has a
     # record (D-076). ops-sim writes it on the ticket's own tick, so a HIGH ticket reads LOW for
-    # a moment at most. Nothing on the page shows this field (the Issues panel only counts the
+    # a moment at most. Nothing on the page shows this field (the medians only count the
     # HIGH ones), so the wall takes absence as LOW at once rather than waiting a few seconds.
     true_severity: str = LOW
     expected_action: str | None = None  # answer_key's, for a truly HIGH ticket
@@ -479,7 +478,7 @@ class OpsWallState:
     def delete_decision(self, key: dict) -> None:
         """A ``remediation_decisions`` tombstone's key, ``(window_end, service_name)`` (D-076):
         ``uv run reset`` deleted that window's decision, so the wall forgets it. The block it
-        closed opens again, or goes once its wait is over, and the tile and the Issues panel
+        closed opens again, or goes once its wait is over, and the tile and the medians
         follow, all derived at snapshot time (D-054). The replay's decision on the window then
         counts like a first one, written when the replay wrote it."""
         name, we = key.get("service_name"), _to_seconds(key.get("window_end"))
@@ -579,7 +578,7 @@ class OpsWallState:
 
     def _ticket_truth(self, tid: str, record: dict) -> None:
         """A ticket's ``answer_key`` record, from ``apply_answer_key``: the ticket is truly HIGH,
-        and should get the record's action, for the Issues panel. A LOW ticket has no record
+        and should get the record's action, for the medians. A LOW ticket has no record
         (D-076). Its ``started_at`` is the ticket's ``event_time``. Call under the lock."""
         ticket = self._tickets.setdefault(tid, Ticket(tid))
         if ticket.event_time is None:
@@ -642,7 +641,7 @@ class OpsWallState:
 
     def _finding_truth(self, fid: str, record: dict) -> None:
         """A finding's ``answer_key`` record, from ``apply_answer_key``: what the critical finding
-        should get, for the Issues panel. A finding that isn't critical has no record (D-076).
+        should get, for the medians. A finding that isn't critical has no record (D-076).
         Its ``started_at`` is the finding's ``event_time``. Call under the lock."""
         finding = self._findings.setdefault(fid, Finding(fid))
         if finding.event_time is None:
@@ -756,14 +755,22 @@ class OpsWallState:
             return _axis(t, chart_left)
 
         with self._lock:
-            services = []
-            for s in self._services.values():
+            services, times = [], {}  # the rows, and each use case's times for the score's medians (D-081)
+            # The metric services first, then the ticket service: the page's 2x2 grid puts
+            # web-gateway and payments on top, checkout and the security row under them (D-081),
+            # the score table's order.
+            for s in sorted(self._services.values(), key=lambda s: s.name in TICKET_SERVICES):
                 if s.name in TICKET_SERVICES:
                     tickets = [t for t in self._tickets.values() if t.service_name in (None, s.name)]
                     services.append(_ticket_row(s.name, tickets, now))
+                    times[s.name] = _ticket_times(tickets, now)
                 else:
-                    services.append(_metric_row(s, now, left, chart_left, rel))
-            services.append(_security_row(list(self._findings.values()), now))  # no service: beside them (D-070)
+                    incidents, blocks = _incidents_and_blocks(s, now, left)
+                    services.append(_metric_row(s, incidents, blocks, now, left, chart_left, rel))
+                    times[s.name] = _incident_times(incidents, blocks, left, now)
+            findings = list(self._findings.values())
+            services.append(_security_row(findings, now))  # no service: beside them (D-070)
+            times[FINDING_SERVICE] = _finding_times(findings, now)
             return {
                 "chartSeconds": CHART_SECONDS,  # every row's time axis
                 "errorThresholdPct": ERROR_RATE_THRESHOLD_PCT,
@@ -771,26 +778,32 @@ class OpsWallState:
                 "updatedAt": now,
                 "connectionErrors": dict(self._connection_errors),
                 "services": services,
-                "score": _score_json(self._progress),  # the table under the rows (D-076)
+                "score": _score_json(self._progress, times),  # the scoreboard over the rows (D-076, D-081, D-083)
             }
 
 
 # ---- snapshot helpers ---------------------------------------------------------
 
-def _metric_row(s: ServiceState, now: float, left: float, chart_left: float, rel) -> dict:
-    """A metric service's row: its charts and what they draw, its status and Issues numbers. The
-    blocks, the incidents and the status are worked out over the history (``left``), the chart
-    shows what reaches its last 2 minutes (``chart_left``). A "releases" row adds its running
-    version and its Releases list, a "windows" row its window and its newest windows."""
+def _incidents_and_blocks(s: ServiceState, now: float, left: float) -> tuple[list[IncidentEvent], list[_Block]]:
+    """A metric service's incidents and blocks over the history (``left``), each block with its
+    owner: what its row and its medians are both worked out from."""
     rows = {source: sorted((r for r in getattr(s, source) if r.window_end >= left), key=lambda r: r.window_end)
             for source in ("health", "error_rates")}
     incidents = sorted((i for i in s.incidents if _incident_end(i, now) >= left),
                        key=lambda i: i.started_at)
     blocks = _blocks(rows, s.decisions, now)
-    charts = _charts(s.name)
     for b in blocks:
         b.incident = _owner(b, incidents, now)
+    return incidents, blocks
 
+
+def _metric_row(s: ServiceState, incidents: list[IncidentEvent], blocks: list[_Block],
+                now: float, left: float, chart_left: float, rel) -> dict:
+    """A metric service's row: its charts and what they draw, and its status. The blocks, the
+    incidents and the status are worked out over the history (``left``), the chart shows what
+    reaches its last 2 minutes (``chart_left``). A "releases" row adds its running version and
+    its Releases list, a "windows" row its window and its newest windows."""
+    charts = _charts(s.name)
     status, status_text = _status(blocks, now)
     kind = "releases" if s.name in ERRORS_CHART_SERVICES else "windows"
     row = {
@@ -798,7 +811,6 @@ def _metric_row(s: ServiceState, now: float, left: float, chart_left: float, rel
         "row": kind,  # which kind of row the page builds (D-068)
         "status": status,
         "statusText": status_text,
-        "issues": _incident_issues(incidents, blocks, left, now),  # the page draws it whatever it counts
         "groundTruth": [_incident_json(i, [b for b in blocks if b.incident is i], now, rel)
                         for i in incidents if _incident_end(i, now) >= chart_left],
         "blocks": [_block_json(b, now, rel) for b in blocks if (b.end if b.closer else now) >= chart_left],
@@ -953,15 +965,15 @@ def _incident_json(inc: IncidentEvent, owned: list[_Block], now: float, rel) -> 
     }
 
 
-def _issues_json(injected: int, detected: int, missed: int,
-                 to_detect: list[float], to_remediate: list[float]) -> dict:
-    """A service's Issues panel (D-068): the counts, and the medians in seconds (None
+# A use case's times over the last 10 minutes, for its medians (D-081): to detect, to remediate.
+Times = tuple[list[float], list[float]]
+
+
+def _medians_json(to_detect: list[float], to_remediate: list[float]) -> dict:
+    """Two medians for the score, a use case's (D-081) or the Total's (D-083): in seconds (None
     with nothing to take one over) and in the words the page shows."""
     to_detect_median, to_remediate_median = _median(to_detect), _median(to_remediate)
     return {
-        "injected": injected,
-        "detected": detected,
-        "missed": missed,
         "medianTimeToDetect": to_detect_median,
         "medianTimeToRemediate": to_remediate_median,
         "medianTimeToDetectText": _dur_text(to_detect_median),
@@ -969,20 +981,15 @@ def _issues_json(injected: int, detected: int, missed: int,
     }
 
 
-def _incident_issues(incidents: list[IncidentEvent], blocks: list[_Block], left: float, now: float) -> dict:
-    """The Issues panel of a metric service: the incidents that started in the last 10 minutes
-    (one cut by the chart's left edge started earlier), and their blocks."""
-    recent = [inc for inc in incidents if inc.started_at >= left]
-    detected = missed = 0
+def _incident_times(incidents: list[IncidentEvent], blocks: list[_Block], left: float, now: float) -> Times:
+    """A metric service's times for its medians: over the answered incidents that started in the
+    last 10 minutes (one cut by the chart's left edge started earlier), and their blocks."""
     to_detect, to_remediate = [], []
-    for inc in recent:
+    for inc in incidents:
+        if inc.started_at < left:
+            continue
         owned = [b for b in blocks if b.incident is inc]
-        verdict = _verdict(inc, owned, now)
-        if verdict == "missed":
-            missed += 1  # even while a block of its run is still drawn: nobody answered
-        elif owned:
-            detected += 1
-        if verdict == "answered":
+        if _verdict(inc, owned, now) == "answered":
             # Spec decision 29: timeToDetect + timeToAnswer, the first block's start to its answer.
             # While the first block is still drawn unanswered that sum is undefined, so it runs
             # to the first answer of a later block instead.
@@ -990,7 +997,7 @@ def _incident_issues(incidents: list[IncidentEvent], blocks: list[_Block], left:
             answered = first if first.closer else min((b for b in owned if b.closer), key=lambda b: b.end)
             to_detect.append(first.start - inc.started_at)
             to_remediate.append(answered.end - inc.started_at)
-    return _issues_json(len(recent), detected, missed, to_detect, to_remediate)
+    return to_detect, to_remediate
 
 
 # ---- a timeline's runs: checkout's (D-068) and the security row's (D-070) --------------------
@@ -1057,7 +1064,7 @@ TICKET_FIELDS = ("source", "service_name", "priority", "subject")  # what p1_tic
 
 
 def _ticket_row(name: str, tickets: list[Ticket], now: float) -> dict:
-    """A ticket service's row: its status and Issues numbers, its two sources, the list, and the
+    """A ticket service's row: its status, its two sources, the list, and the
     timeline with each lane's state and each run's tone and track. Timeline positions are
     seconds from its left edge, ``now - CHART_SECONDS``."""
     left = now - CHART_SECONDS
@@ -1076,7 +1083,6 @@ def _ticket_row(name: str, tickets: list[Ticket], now: float) -> dict:
         "row": "tickets",  # which kind of row the page builds (D-068)
         "status": "working" if working else "healthy",
         "statusText": "Agent resolving P1" if working else "Healthy",
-        "issues": _ticket_issues(tickets, now),
         "sources": [{"key": s.code, "name": s.name} for s in SOURCES],
         "tickets": {
             "received": sum(1 for t in listed if now - RECEIVED_SECONDS <= t.event_time <= now),
@@ -1098,21 +1104,15 @@ def _source_name(code: str | None) -> str | None:
     return SOURCES_BY_CODE[code].name if code in SOURCES_BY_CODE else code
 
 
-def _ticket_issues(tickets: list[Ticket], now: float) -> dict:
-    """A ticket service's Issues panel (spec decision 36), over the tickets created in the
-    last 10 minutes: injected, the P1s that are truly HIGH (an ``answer_key`` record; a ticket
-    without one is LOW, D-076); detected, those the classifier called HIGH; missed, those it
-    called LOW or INVALID, or hasn't called 30 s after the ticket; the median ticket -> HIGH
-    verdict, and ticket -> the responder's action, whatever it is. A LOW ticket called HIGH,
-    and a wrong action, are evaluate's."""
+def _ticket_times(tickets: list[Ticket], now: float) -> Times:
+    """A ticket service's times for its medians (spec decision 36, D-081), over the P1 tickets created in the
+    last 10 minutes that are truly HIGH (an ``answer_key`` record; a ticket without one is LOW,
+    D-076): ticket -> the classifier's HIGH verdict, and ticket -> the responder's action,
+    whatever it is."""
     injected = [t for t in tickets if t.priority == "P1" and t.true_severity == HIGH
                 and t.event_time is not None and now - RECEIVED_SECONDS <= t.event_time <= now]
-    detected = [t for t in injected if t.verdict == HIGH]
-    missed = [t for t in injected if t.verdict in (LOW, INVALID)
-              or (t.verdict is None and now - t.event_time > TICKET_WAIT_SECONDS)]
-    return _issues_json(
-        len(injected), len(detected), len(missed),
-        [t.classified_at - t.event_time for t in detected if t.classified_at is not None],
+    return (
+        [t.classified_at - t.event_time for t in injected if t.verdict == HIGH and t.classified_at is not None],
         [t.answered_at - t.event_time for t in injected if t.answered_at is not None],
     )
 
@@ -1143,8 +1143,8 @@ def _ticket_tone(run: _Run) -> str | None:
     ``_security_tone`` names our security agent's: the classifier's "good" for a HIGH verdict,
     "muted" for LOW, "bad" for INVALID and "No answer"; the responder's "good" for any action
     but INVALID, "bad" for INVALID and "No answer"; None while the run is open, which the page
-    draws in the text colour. It says the outcome, not whether it was right: that is the Issues
-    panel's and evaluate's (spec decision 36)."""
+    draws in the text colour. It says the outcome, not whether it was right: that is the
+    score's and evaluate's (spec decision 36)."""
     if run.open:
         return None
     t = run.item
@@ -1182,7 +1182,7 @@ def _dur_words(sec: float) -> str:
 
 
 def _dur_text(sec: float | None) -> str:
-    """An Issues panel's duration: "6s", or "—" with nothing to show."""
+    """A median's duration: "6s", or "—" with nothing to show."""
     return "—" if sec is None else _dur_words(sec)
 
 
@@ -1215,7 +1215,7 @@ def _fill(item: Ticket | Finding, record: dict, fields: tuple[str, ...]) -> None
 SECURITY_ROW = "security"  # the row kind; the services' rows are "releases", "tickets" and "windows"
 SECURITY_NAME = "Code security incidents"
 SECURITY_WAIT_SECONDS = 60.0  # our agent's run gives up this long after it started; checkout's 30 s is too short
-SCANNED_SECONDS = 600.0       # "N scanned" and the Issues panel count the findings reported this long ago or since
+SCANNED_SECONDS = 600.0       # "N scanned" and the medians count the findings reported this long ago or since
 FINDINGS_LISTED = 5           # the newest findings the list shows
 # The timeline's lanes, top to bottom: our agent's, and the patch agent's. The patch agent is always
 # "external" on the wall (spec Terms), and the wall hears of its call only when our agent answers (spec
@@ -1238,7 +1238,7 @@ PATCH_LINE = re.compile(r"\*{0,2}Patch:\*{0,2}[ \t]*([^\n]+)")
 
 
 def _security_row(findings: list[Finding], now: float) -> dict:
-    """The "Code security incidents" row: its status and Issues numbers, the list of findings,
+    """The "Code security incidents" row: its status, the list of findings,
     and the timeline with its two lanes. Timeline positions are seconds from its left edge,
     ``now - CHART_SECONDS``."""
     left = now - CHART_SECONDS
@@ -1256,7 +1256,6 @@ def _security_row(findings: list[Finding], now: float) -> dict:
         "row": SECURITY_ROW,  # which kind of row the page builds
         "status": "working" if working else "healthy",
         "statusText": "Agent on critical CVE" if working else "Healthy",
-        "issues": _finding_issues(findings, now),
         "findings": {
             "scanned": sum(1 for f in listed if now - SCANNED_SECONDS <= f.event_time <= now),
             "newest": [{"id": f.finding_id, "repository": f.repository, "cveId": f.cve_id, "cvssScore": f.cvss_score,
@@ -1408,28 +1407,13 @@ def _patch_tip(run: _Run) -> dict:
     }
 
 
-def _finding_issues(findings: list[Finding], now: float) -> dict:
-    """The security row's Issues panel (spec decision 26), over the critical findings reported
-    in the last 10 minutes that have an answer key: injected, all of them; detected, those whose
-    action is the one expected and came within 60 s of lab 6.1's record (of the finding, if lab
-    6.1 never wrote one), when our bar gives up, and not a FAILED patch; missed, those given
-    another action, INVALID or a FAILED patch (a patch agent behind a dead tunnel, issue 12), or
-    no decision within those 60 s, a late right one included; the median finding -> decision,
-    whatever the action and however late, and finding -> the patch's finish, PATCHED only."""
+def _finding_times(findings: list[Finding], now: float) -> Times:
+    """The security row's times for its medians (spec decision 26, D-081), over the critical findings reported
+    in the last 10 minutes that have an answer key: finding -> decision, whatever the action and
+    however late, and finding -> the patch's finish, PATCHED only."""
     scored = [f for f in findings if f.critical and f.expected_action is not None
               and f.event_time is not None and now - SCANNED_SECONDS <= f.event_time <= now]
-
-    def in_time(f: Finding) -> bool:  # decided, or still waiting, within the 60 s
-        decided = f.decided_at if f.decided_at is not None else now
-        return decided - (f.critical_at or f.event_time) <= SECURITY_WAIT_SECONDS
-
-    def wrong(f: Finding) -> bool:  # an answer that is a miss whenever it came
-        return f.action is not None and (f.action != f.expected_action or f.patch_status == FAILED)
-
-    right = [f for f in scored if f.action is not None and not wrong(f) and in_time(f)]
-    missed = [f for f in scored if wrong(f) or not in_time(f)]
-    return _issues_json(
-        len(scored), len(right), len(missed),
+    return (
         [f.decided_at - f.event_time for f in scored if f.decided_at is not None],
         [f.patch_finished_at - f.event_time for f in scored
          if f.patch_status == PATCHED and f.patch_finished_at is not None],
@@ -1456,12 +1440,19 @@ SCORE_COUNTS = {"anomalies": "anomalies", "correct": "correct", "wrong_action": 
                 "false_alarms": "falseAlarms"}
 
 
-def _score_json(progress: dict[str, dict[str, int]]) -> dict:
-    """The score table: a row per use case, zeros until its first ``progress`` record, then the
-    Total, which the wall adds up because ``progress`` has none."""
+def _score_json(progress: dict[str, dict[str, int]], times: dict[str, Times]) -> dict:
+    """The score: a row per use case, its counts zeros until its first ``progress`` record, then
+    its two medians (D-081, none for a use case with no row on the wall); then the Total, which
+    the wall adds up because ``progress`` has none. The Total's medians pool every use case's
+    times (D-083): each use case times something else, but the scoreboard's headline tiles want
+    one number for the whole wall."""
     zeros = dict.fromkeys(SCORE_COUNTS.values(), 0)
-    rows = [{"name": SCORE_NAMES.get(name, name), **progress.get(name, zeros)} for name in SCORE_SERVICES]
-    return {"rows": rows, "total": {key: sum(r[key] for r in rows) for key in zeros}}
+    none: Times = ([], [])
+    rows = [{"name": SCORE_NAMES.get(name, name), **progress.get(name, zeros),
+             **_medians_json(*times.get(name, none))} for name in SCORE_SERVICES]
+    pooled = [[t for name in SCORE_SERVICES for t in times.get(name, none)[k]] for k in (0, 1)]
+    return {"rows": rows,
+            "total": {**{key: sum(r[key] for r in rows) for key in zeros}, **_medians_json(*pooled)}}
 
 
 def _block_json(b: _Block, now: float, rel) -> dict:

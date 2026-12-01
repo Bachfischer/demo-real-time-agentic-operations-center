@@ -1,6 +1,6 @@
 # modules/developer on its own: one developer's environment and binding, and the workshop
 # built in that environment. What the workshop holds (the cluster, the pool and the
-# statements) is modules/workshop_stack's, tested in tests/workshop_stack.tftest.hcl.
+# statements) is modules/workshop_stack's, tested in workshop_stack.tftest.hcl beside this file.
 # `terraform test` (Terraform >= 1.7 for mock_provider). Every provider is mocked, so
 # nothing here talks to Confluent Cloud or sleeps.
 
@@ -36,7 +36,7 @@ variables {
 
 run "environment_and_direct_binding" {
   module {
-    source = "./modules/developer"
+    source = "./developer"
   }
 
   assert {
@@ -62,7 +62,7 @@ run "environment_and_direct_binding" {
 # planned, so the mocked environment and cluster ids are known.
 run "the_workshop_is_built_in_the_developers_environment" {
   module {
-    source = "./modules/developer"
+    source = "./developer"
   }
 
   assert {

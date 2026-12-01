@@ -46,6 +46,14 @@ gap or rests) and with its own rng, so it never moves the shared schedule:
   BAD_DEPLOY_ERRORS incident: 40 % of requests fail, traffic and latency stay normal, up to
   35 s, resolved like any incident, ended by a ROLLBACK.
 - `no_incidents` stops the clock too: no version changes at all.
+
+web-gateway's error blips (D-082, `ErrorBlip`, `plan_blip`), with their own rng too: at each
+deploy, good or bad, a blip with probability `blip_share` (0.4) somewhere between the first
+boundary 40 s after it (past a bad deploy's last window) and the next deploy. A blip fails more
+requests for a while, shaped against lab 2.2's rule so that no window it touches reaches 25 %:
+a raised band (ELEVATED), a short burst inside one window (BURST), or a burst split across a
+window boundary that one window would have flagged (SPLIT). It is no incident, and
+`no_incidents` stops it too.
 """
 
 from __future__ import annotations
@@ -112,11 +120,94 @@ DEPLOY_CLOCK_MAX_GOOD_IN_A_ROW = 2
 
 WINDOW_SECONDS = 10  # Flink's tumbling window; incidents start on its boundaries
 
+# D-082: web-gateway's error blips. Errors that rise without a bad deploy and that lab 2.2 must
+# NOT flag, so the errors chart shows more than "0.5 % or 40 %". Lab 2.2 flags a 10-second,
+# epoch-aligned window when SUM(error_count) >= 25 % of SUM(traffic_count): the per-second
+# rate never matters, only the window's sum. Each kind is shaped on that rule:
+# - ELEVATED: 15-40 s at 6-15 %, a raised band that stays under the line;
+# - BURST: 1-3 s at 40-90 %, inside one window: the seconds cross the line on the chart, and
+#   the other seconds of the window dilute them to at most 15 %;
+# - SPLIT: 4 or 6 s across a window boundary, half in each window: in one window the burst
+#   would reach 27-30 % and be flagged (at least 4 times in 5), split in two it is 13.5-15 %
+#   in each and never is.
+# A blip is no incident: no answer-key record, nothing for an agent to do.
+ERROR_RATE_THRESHOLD = 0.25  # lab 2.2's; a test keeps the two in step
+ELEVATED = "ELEVATED"
+BURST = "BURST"
+SPLIT = "SPLIT"
+BLIP_KINDS = (ELEVATED, BURST, SPLIT)
+# The most errors a blip adds to any window, as a share of its requests. 10 points under the
+# threshold: at 50 requests/s (about 500 a window) that is over 5 standard deviations, so the
+# noise never carries a blip's window over 25 % (none of 600,000 worst-case windows offline,
+# the highest 22.9 %, D-082).
+BLIP_MAX_WINDOW_RATE = 0.15
+BLIP_SHARE = 0.4  # the chance of a blip between two deploys; in Config
+BLIP_ELEVATED_SECONDS = (15, 40)
+BLIP_ELEVATED_RATE = (0.06, BLIP_MAX_WINDOW_RATE)
+BLIP_BURST_SECONDS = (1, 2, 3)
+BLIP_SPIKE_MIN_RATE = 0.40  # a burst's or split's seconds are well above the line on the chart
+BLIP_SPIKE_MAX_RATE = 0.90
+BLIP_SPLIT_SECONDS = (4, 6)  # even, so each window gets half
+# A split's errors as a share of ONE window's requests: what it would be if it didn't straddle.
+BLIP_SPLIT_WHOLE_RATE = (0.27, 2 * BLIP_MAX_WINDOW_RATE)
+
 
 def next_window_boundary(t: float) -> float:
     """The first 10-second window boundary at or after `t` (epoch seconds). Flink's
     tumbling windows are epoch-aligned, so this is where a window starts."""
     return float(math.ceil(t / WINDOW_SECONDS) * WINDOW_SECONDS)
+
+
+@dataclass(frozen=True)
+class ErrorBlip:
+    """A rise in web-gateway's failed requests from `start` to `end` (whole seconds) that lab
+    2.2 doesn't flag (D-082). Only the error share changes: traffic and latency stay normal."""
+
+    kind: str  # ELEVATED | BURST | SPLIT
+    start: float
+    end: float
+    error_rate: float
+
+    def window_rates(self) -> list[float]:
+        """The expected error share of each 10-second window the blip touches, its other
+        seconds at the normal 0.5 %: what lab 2.2 compares with 25 %, before the noise."""
+        rates = []
+        w = math.floor(self.start / WINDOW_SECONDS) * WINDOW_SECONDS
+        while w < self.end:
+            bad = min(self.end, w + WINDOW_SECONDS) - max(self.start, w)
+            rates.append((bad * self.error_rate + (WINDOW_SECONDS - bad) * ERROR_RATE) / WINDOW_SECONDS)
+            w += WINDOW_SECONDS
+        return rates
+
+
+def plan_blip(rng: random.Random, slot_start: float, slot_end: float, share: float) -> ErrorBlip | None:
+    """Maybe one blip inside [slot_start, slot_end), two window boundaries at least 20 s apart:
+    with probability `share`, a kind drawn uniformly and shaped so that every window it touches
+    stays at or under BLIP_MAX_WINDOW_RATE (D-082)."""
+    windows = round((slot_end - slot_start) / WINDOW_SECONDS)
+    if windows < 2 or rng.random() >= share:  # a split needs a boundary inside the slot
+        return None
+    kind = rng.choice(BLIP_KINDS)
+    if kind == ELEVATED:
+        lo, hi = BLIP_ELEVATED_SECONDS
+        seconds = rng.randint(lo, min(hi, windows * WINDOW_SECONDS))
+        start = slot_start + rng.randint(0, windows * WINDOW_SECONDS - seconds)
+        return ErrorBlip(kind, start, start + seconds, rng.uniform(*BLIP_ELEVATED_RATE))
+    if kind == BURST:
+        # all `seconds` in one window, so that window's errors are seconds x rate / 10
+        seconds = rng.choice(BLIP_BURST_SECONDS)
+        rate = rng.uniform(
+            BLIP_SPIKE_MIN_RATE, min(BLIP_SPIKE_MAX_RATE, BLIP_MAX_WINDOW_RATE * WINDOW_SECONDS / seconds)
+        )
+        start = slot_start + WINDOW_SECONDS * rng.randrange(windows) + rng.randint(0, WINDOW_SECONDS - seconds)
+        return ErrorBlip(kind, start, start + seconds, rate)
+    # SPLIT: centred on a boundary inside the slot. The rate puts the whole burst over the
+    # threshold (seconds x rate / 10 >= 27 %) and each half at or under the cap.
+    seconds = rng.choice(BLIP_SPLIT_SECONDS)
+    lo, hi = BLIP_SPLIT_WHOLE_RATE
+    rate = rng.uniform(lo * WINDOW_SECONDS / seconds, hi * WINDOW_SECONDS / seconds)
+    boundary = slot_start + WINDOW_SECONDS * rng.randint(1, windows - 1)
+    return ErrorBlip(kind, boundary - seconds // 2, boundary + seconds // 2, rate)
 
 
 def _first_tick_of_window(now: float) -> bool:
@@ -157,7 +248,9 @@ class Config:
     # 25 s of normal traffic follow it before the next deploy.
     deploy_clock_first: float = 60.0
     deploy_clock_gaps: tuple[float, ...] = (60.0, 70.0, 80.0, 90.0)
-    no_incidents: bool = False  # no incidents and no deploys at all, web-gateway's included
+    # D-082: the chance of an error blip on web-gateway between two of its deploys.
+    blip_share: float = BLIP_SHARE
+    no_incidents: bool = False  # no incidents, deploys or blips at all, web-gateway's included
 
 
 @dataclass
@@ -213,12 +306,13 @@ class Decision:
 class Event:
     """Something that happened this tick, for the console/log and the ground-truth file."""
 
-    kind: str  # "deploy" (a good one, D-067) | "bad_deploy" | "incident_start" | "incident_end"
+    kind: str  # "deploy" (a good one, D-067) | "bad_deploy" | "incident_start" | "incident_end" | "blip" (D-082)
     now: float
     service_name: str
     old_version: str | None = None
     new_version: str | None = None
     incident: Incident | None = None
+    blip: ErrorBlip | None = None
 
 
 @dataclass
@@ -263,6 +357,8 @@ class Engine:
     # web-gateway's deploy clock draws from this (D-067). Simulation passes Random(seed + 2);
     # an Engine built without one (in tests) gets a fixed one, so it stays reproducible.
     deploy_rng: object = None
+    # web-gateway's error blips draw from this (D-082), the same way: Random(seed + 5).
+    blip_rng: object = None
 
     active: dict[str, Incident] = field(default_factory=dict, init=False)  # by service
     last_incident_end: dict[str, float] = field(default_factory=dict, init=False)  # by service
@@ -272,9 +368,13 @@ class Engine:
     quiet_until: float = field(default=0.0, init=False)
 
     clock: DeployClock | None = field(default=None, init=False)  # None with no_incidents
+    blip: ErrorBlip | None = field(default=None, init=False)  # the last one planned (D-082)
+    blip_announced: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         self.quiet_until = next_window_boundary(self.start + self.config.quiet_period)
+        if self.blip_rng is None:
+            self.blip_rng = random.Random(1)
         if not self.config.no_incidents:
             self.clock = DeployClock(
                 rng=self.deploy_rng if self.deploy_rng is not None else random.Random(0),
@@ -288,6 +388,9 @@ class Engine:
         inc = self.active.get(service_name)
         if inc is not None and inc.degradation_start <= now < inc.degradation_end:
             return inc.effect()
+        b = self.blip
+        if service_name == DEPLOY_CLOCK_SERVICE and b is not None and b.start <= now < b.end:
+            return Effect(error_rate=b.error_rate)  # errors only, like a bad deploy's (D-082)
         return NEUTRAL
 
     # --- resolve ---------------------------------------------------------------
@@ -319,12 +422,16 @@ class Engine:
         self._end_incidents(now, deployments, events)
         self._start_incidents(now, deployments, events)
         self._deploy_on_the_clock(now, deployments, events)
+        self._announce_blip(now, events)
         return events
 
     def _deploy_on_the_clock(self, now: float, deployments: dict[str, DeploymentState], events: list[Event]) -> None:
         # web-gateway's deploys (D-067): outside the shared scheduler, its quiet period, gap
         # and rests. A bad one is a BAD_DEPLOY_ERRORS incident, started like any other.
-        if self.clock is None or (due := self.clock.due(now)) is None:
+        if self.clock is None:
+            return
+        at = self.clock.next_at
+        if (due := self.clock.due(now)) is None:
             return
         svc = DEPLOY_CLOCK_SERVICE
         assert svc not in self.active, "deploys are 60 s or more apart, incidents 35 s at most"
@@ -333,6 +440,19 @@ class Engine:
         else:
             old, new = deployments[svc].deploy(now)
             events.append(Event("deploy", now, svc, old, new))
+        # D-082: maybe a blip before the next deploy, from the first boundary after this one's
+        # incident would be over (+40 s), good or bad, so the two never share a window; and
+        # whole windows to the next deploy, so it never meets the next one's first window.
+        # Dated from the deploys like the clock, so it is the same however incidents end.
+        slot_start = next_window_boundary(at + self.config.max_duration)
+        self.blip = plan_blip(self.blip_rng, slot_start, self.clock.next_at, self.config.blip_share)
+        self.blip_announced = False
+
+    def _announce_blip(self, now: float, events: list[Event]) -> None:
+        # A console line on the blip's first tick (D-082), for the presenter: no record.
+        if self.blip is not None and not self.blip_announced and now >= self.blip.start:
+            events.append(Event("blip", now, DEPLOY_CLOCK_SERVICE, blip=self.blip))
+            self.blip_announced = True
 
     def _end_incidents(self, now: float, deployments: dict[str, DeploymentState], events: list[Event]) -> None:
         # End: rollback a bad deploy; everything else just returns to baseline.

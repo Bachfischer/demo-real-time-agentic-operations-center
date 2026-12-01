@@ -49,11 +49,8 @@ remediation_decisions that names neither agent is no use case's: only the plain 
 The sources, the progress INSERT and its table stay, as they do for the plain reset, so that use
 case's score drops back and climbs again as its statements replay. In a shared environment (a card
 with `AIOPS_SHARED_ENV=1`) a reset without `--use-case` refuses, with no `--presenter` way past it:
-the presenter's full wipe is `uv run reset-all --presenter`. There, too, code-security leaves lab
-6.2's connection alone, and the statement that created it: the platform team's Terraform created it,
-to the presenter's patch agent (D-079). `scope` is the one place that rule changes a use case: the
-CREATE TOOL statement still goes, by the tool it names, and the next steps say to run only 6.2's
-CREATE TOOL.
+the presenter's full wipe is `uv run reset-all --presenter`. Otherwise a use case's reset is the
+same there: the teams create every lab object, lab 6.2's connection included (D-085).
 """
 
 from __future__ import annotations
@@ -63,13 +60,13 @@ import re
 import sys
 import textwrap
 from collections.abc import Collection
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from dotenv import dotenv_values
 
 from scripts.common.credentials import is_shared_env, resolve_card
 from scripts.common.flink import FlinkSession, wait_until_gone
-from scripts.common.lab_objects import LAB_OBJECT_NAMES, drop_lab_objects, resettable
+from scripts.common.lab_objects import LAB_OBJECT_NAMES, drop_lab_objects
 from scripts.common.paths import get_project_root
 from scripts.common.topics import DECISION_TOPICS, OUTPUT_TOPICS, empty_topics, tombstone_topics
 
@@ -97,9 +94,6 @@ class UseCase:
     # Its statements to run again, in lab order, worded as `_print_next_steps` words every use
     # case's: what `_print_use_case_next_steps` lists.
     next_steps: tuple[str, ...] = ()
-    # The same in a shared environment, where they differ: code-security's, whose connection the
-    # platform team's Terraform keeps there (D-079). Empty: as next_steps.
-    shared_next_steps: tuple[str, ...] = ()
 
 
 # Decision 16's table. The names are the ones in `progress` and on the ops wall.
@@ -141,29 +135,8 @@ USE_CASES = {
             "     (6.4_insert_security_agent.sql). Started before the patch agent and its tunnel are up, 6.4",
             "     writes FAILED for every replayed finding.",
         ),
-        shared_next_steps=(
-            "  1. 6.1 (6.1_critical_cves.sql).",
-            "  2. 6.2's CREATE TOOL only (6.2_patch_agent_tool.sql): patch_agent_connection stays, since the",
-            "     platform team's Terraform created it, to the presenter's patch agent. Then 6.3's agent",
-            "     (6.3_security_agent.sql) and 6.4's INSERT (6.4_insert_security_agent.sql). The presenter",
-            "     keeps `uv run patch-agent` and its tunnel up: a finding decided while they are down is",
-            "     written unpatched.",
-        ),
     ),
 }
-
-
-def scope(use_case: str, shared: bool) -> UseCase:
-    """What `reset --use-case` cleans up: USE_CASES[use_case], or in a shared environment that use
-    case less the objects the platform team's Terraform owns there (`resettable`), with its shared
-    next steps. The one place a shared environment changes a use case (D-079): only code-security
-    changes, keeping lab 6.2's connection and the statement that created it."""
-    case = USE_CASES[use_case]
-    if not shared:
-        return case
-    return replace(
-        case, objects=resettable(case.objects, shared=True), next_steps=case.shared_next_steps or case.next_steps
-    )
 
 
 # No `--presenter` in it: a plain reset has no way past this guard (D-079).
@@ -234,39 +207,37 @@ def uses_lab_object(sql: str, objects: Collection[str] = LAB_OBJECT_NAMES) -> bo
     return any(name.lower() in objects for name in named)
 
 
-def is_target(sql: str, use_case: str | None = None, shared: bool = False) -> bool:
-    """Whether reset deletes the statement: any lab statement, or with `use_case` that use case's,
-    as `scope` gives it for a shared environment or not. A use case's INSERT into a decision table it
-    shares is its own by the objects it names."""
+def is_target(sql: str, use_case: str | None = None) -> bool:
+    """Whether reset deletes the statement: any lab statement, or with `use_case` that use case's.
+    A use case's INSERT into a decision table it shares is its own by the objects it names."""
     if use_case is None:
         return writes_output_table(sql) or uses_lab_object(sql)
-    case = scope(use_case, shared)
+    case = USE_CASES[use_case]
     return writes_output_table(sql, case.tables) or uses_lab_object(sql, case.objects)
 
 
-def _targets(session: FlinkSession, use_case: str | None = None, shared: bool = False) -> list[tuple[str, str]]:
+def _targets(session: FlinkSession, use_case: str | None = None) -> list[tuple[str, str]]:
     """(name, SQL) of every statement, in any phase, that writes an output table or uses a lab
     object, or with `use_case`, one of that use case's."""
     found = []
     for st in session.list_statements():
         sql = st.get("spec", {}).get("statement", "") or ""
-        if is_target(sql, use_case, shared):
+        if is_target(sql, use_case):
             found.append((st.get("name", ""), sql))
     return found
 
 
-def _scope_words(use_case: str | None, shared: bool = False) -> tuple[str, str, str]:
+def _scope_words(use_case: str | None) -> tuple[str, str, str]:
     """Whose statements reset deletes, the tables they write and what they use, for its messages."""
     if use_case is None:
         return "", _either(OUTPUT_TOPICS), "a lab agent, tool or connection"
-    case = scope(use_case, shared)
+    case = USE_CASES[use_case]
     return f"{use_case} ", _either(case.tables), _either(case.objects)
 
 
-def _clean_up(session: FlinkSession, card: dict, use_case: str | None, shared: bool = False) -> list[str]:
+def _clean_up(session: FlinkSession, card: dict, use_case: str | None) -> list[str]:
     """Steps 2 to 4, once the statements are gone: drop the objects, tombstone the decisions and
-    empty the other output topics, every use case's or `use_case`'s only. Returns the problems.
-    In a shared environment `drop_lab_objects` keeps what `resettable` keeps, as `scope` does."""
+    empty the other output topics, every use case's or `use_case`'s only. Returns the problems."""
     if use_case is None:
         problems = drop_lab_objects(session, label="aiops-reset")
         problems += tombstone_topics(
@@ -274,7 +245,7 @@ def _clean_up(session: FlinkSession, card: dict, use_case: str | None, shared: b
         )
         return problems + empty_topics(card, EMPTIED_TOPICS, "Emptying the other output topics (the tables stay)...")
     case = USE_CASES[use_case]
-    problems = drop_lab_objects(session, label="aiops-reset", only=case.objects, shared=shared)
+    problems = drop_lab_objects(session, label="aiops-reset", only=case.objects)
     owned = tuple(t for t in case.tables if t in DECISION_TOPICS)
     if owned:
         problems += tombstone_topics(
@@ -317,8 +288,8 @@ def _print_next_steps() -> None:
     print("\nRestart the ops wall (Ctrl-C, then `uv run ops-wall`) for a clean view.")
 
 
-def _print_use_case_next_steps(use_case: str, shared: bool = False) -> None:
-    case = scope(use_case, shared)
+def _print_use_case_next_steps(use_case: str) -> None:
+    case = USE_CASES[use_case]
     print(f"\nNext, run {use_case}'s statements again with Run in the Flink workspace. Every INSERT reads")
     print("from the earliest offset, so the only rule is CREATE before INSERT. In lab order:")
     for line in case.next_steps:
@@ -363,7 +334,7 @@ def main(argv: list[str] | None = None) -> None:
         choices=tuple(USE_CASES),
         help=(
             "Clean up this use case only: its statements, its agents (and for code-security the tool and the "
-            "connection, which a shared environment keeps), its output topics and its decisions (for web-gateway "
+            "connection), its output topics and its decisions (for web-gateway "
             "and payments, their own keys in remediation_decisions). Every other use case's work is left alone. "
             "Without it, every use case."
         ),
@@ -380,9 +351,9 @@ def main(argv: list[str] | None = None) -> None:
     if use_case is None and shared:
         sys.exit(SHARED_ENV_REFUSAL)
 
-    whose, tables, objects = _scope_words(use_case, shared)
+    whose, tables, objects = _scope_words(use_case)
     session = FlinkSession(card)
-    targets = _targets(session, use_case, shared)
+    targets = _targets(session, use_case)
     if targets:
         print(f"\nDeleting {len(targets)} {whose}statement(s) that write {tables}, or use {objects}:")
         for name, sql in targets:
@@ -400,7 +371,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         print(f"\nNo {whose}statement writes {tables}, or uses {objects}.")
 
-    problems = _clean_up(session, card, use_case, shared)
+    problems = _clean_up(session, card, use_case)
     if problems:
         print("\nreset finished with problems: " + "; ".join(problems))
         sys.exit(1)
@@ -408,7 +379,7 @@ def main(argv: list[str] | None = None) -> None:
     if use_case is None:
         _print_next_steps()
     else:
-        _print_use_case_next_steps(use_case, shared)
+        _print_use_case_next_steps(use_case)
 
 
 if __name__ == "__main__":

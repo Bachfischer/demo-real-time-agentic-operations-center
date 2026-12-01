@@ -15,17 +15,16 @@ mock_provider "confluent" {
 mock_provider "time" {}
 
 variables {
-  environment_id                = "env-abc123"
-  environment_name              = "John-Doe-c21e_env"
-  region                        = "eu-central-1"
-  flink_max_cfu                 = 20
-  csp_hosted_model              = "anthropic.claude-sonnet-4-6"
-  deploy_labs                   = false
-  create_patch_agent_connection = false
-  patch_agent_url               = ""
-  principal_id                  = "u-abc123"
-  confluent_cloud_api_key       = "MOCKGLOBALKEY"
-  confluent_cloud_api_secret    = "mock-global-secret"
+  environment_id             = "env-abc123"
+  environment_name           = "John-Doe-c21e_env"
+  region                     = "eu-central-1"
+  flink_max_cfu              = 20
+  csp_hosted_model           = "anthropic.claude-sonnet-4-6"
+  deploy_labs                = false
+  patch_agent_url            = ""
+  principal_id               = "u-abc123"
+  confluent_cloud_api_key    = "MOCKGLOBALKEY"
+  confluent_cloud_api_secret = "mock-global-secret"
 }
 
 # The developer's deploy finds the cluster and pool by these names.
@@ -33,7 +32,7 @@ run "cluster_and_pool" {
   command = plan
 
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -66,7 +65,7 @@ run "cluster_and_pool" {
 
 run "statements_signed_as_principal_in_the_environment_catalog" {
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -130,7 +129,7 @@ run "the_progress_table_and_its_insert_are_created" {
   command = plan
 
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -177,7 +176,7 @@ run "the_answer_key_table_is_created" {
   command = plan
 
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -200,7 +199,7 @@ run "the_ticket_source_table_is_created" {
   command = plan
 
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -222,7 +221,7 @@ run "the_cve_source_table_is_created" {
   command = plan
 
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -249,7 +248,7 @@ run "the_ticket_output_tables_are_created" {
   command = plan
 
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -307,7 +306,7 @@ run "the_cve_output_tables_are_created" {
   command = plan
 
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -348,7 +347,7 @@ run "the_decision_tables_are_upsert_tables" {
   command = plan
 
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -390,7 +389,7 @@ run "the_decision_tables_are_upsert_tables" {
 # attendees. Applied, not planned, so the mocked environment and cluster ids are known.
 run "rtce_serves_patch_decisions" {
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -419,7 +418,7 @@ run "the_source_tables_and_model_are_created" {
   command = plan
 
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -451,7 +450,7 @@ run "the_three_output_tables_are_created" {
   command = plan
 
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -503,7 +502,7 @@ run "no_lab_statements_without_deploy_labs" {
   command = plan
 
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -538,7 +537,7 @@ run "deploy_labs_runs_the_sixteen_lab_statements_as_principal_in_the_environment
   }
 
   module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   assert {
@@ -614,99 +613,7 @@ run "deploy_labs_without_a_patch_agent_url_fails_the_plan" {
   }
 
   module {
-    source = "./modules/workshop_stack"
-  }
-
-  expect_failures = [confluent_flink_statement.create_patch_agent_connection]
-}
-
-# A shared environment's connection to the presenter's patch agent (D-079): lab 6.2's first
-# statement on its own, with the labs off. The code-security team writes the tool, so there is
-# none here, nor any other lab statement.
-run "create_patch_agent_connection_runs_only_lab_6_2s_connection" {
-  variables {
-    create_patch_agent_connection = true
-    patch_agent_url               = "https://patch-agent.example.com"
-  }
-
-  module {
-    source = "./modules/workshop_stack"
-  }
-
-  assert {
-    condition = (
-      length(confluent_flink_statement.create_patch_agent_connection) == 1 &&
-      can(regex("^CREATE CONNECTION `patch_agent_connection`\n", confluent_flink_statement.create_patch_agent_connection[0].statement)) &&
-      strcontains(confluent_flink_statement.create_patch_agent_connection[0].statement, "'endpoint' = 'https://patch-agent.example.com',\n")
-    )
-    error_message = "create_patch_agent_connection must create lab 6.2's connection, to patch_agent_url"
-  }
-
-  assert {
-    condition = alltrue([
-      for s in [
-        confluent_flink_statement.insert_service_error_rate,
-        confluent_flink_statement.insert_service_health,
-        confluent_flink_statement.create_release_agent,
-        confluent_flink_statement.create_health_agent,
-        confluent_flink_statement.insert_release_agent,
-        confluent_flink_statement.insert_health_agent,
-        confluent_flink_statement.insert_p1_tickets,
-        confluent_flink_statement.create_ticket_classifier,
-        confluent_flink_statement.insert_ticket_classifier,
-        confluent_flink_statement.create_ticket_responder,
-        confluent_flink_statement.insert_ticket_responder,
-        confluent_flink_statement.insert_critical_cves,
-        confluent_flink_statement.create_patch_agent_tool,
-        confluent_flink_statement.create_security_agent,
-        confluent_flink_statement.insert_security_agent,
-      ] : length(s) == 0
-    ])
-    error_message = "create_patch_agent_connection must create no other lab statement: not the tool, which the team writes"
-  }
-
-  assert {
-    condition = (
-      length(output.flink_statements) == 17 &&
-      output.flink_statements.create_patch_agent_connection.name == "create-patch-agent-connection" &&
-      output.flink_statements.create_patch_agent_connection.principal == "u-abc123" &&
-      output.flink_statements.create_patch_agent_connection.compute_pool == confluent_flink_compute_pool.main.id &&
-      output.flink_statements.create_patch_agent_connection.statement == confluent_flink_statement.create_patch_agent_connection[0].statement
-    )
-    error_message = "flink_statements must list the 16 platform statements and the connection, on the platform pool as principal_id, with its SQL"
-  }
-}
-
-# With deploy_labs too, still one connection.
-run "deploy_labs_and_create_patch_agent_connection_make_one_connection" {
-  command = plan
-
-  variables {
-    deploy_labs                   = true
-    create_patch_agent_connection = true
-    patch_agent_url               = "https://patch-agent.example.com"
-  }
-
-  module {
-    source = "./modules/workshop_stack"
-  }
-
-  assert {
-    condition     = length(confluent_flink_statement.create_patch_agent_connection) == 1 && length(confluent_flink_statement.create_patch_agent_tool) == 1
-    error_message = "deploy_labs with create_patch_agent_connection must still make one connection, and the tool"
-  }
-}
-
-# The precondition covers this way in too: a connection needs somewhere to point.
-run "create_patch_agent_connection_without_a_url_fails_the_plan" {
-  command = plan
-
-  variables {
-    create_patch_agent_connection = true
-  }
-
-  module {
-    source = "./modules/workshop_stack"
+    source = "./workshop_stack"
   }
 
   expect_failures = [confluent_flink_statement.create_patch_agent_connection]

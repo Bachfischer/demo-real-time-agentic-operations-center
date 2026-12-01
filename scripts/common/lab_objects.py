@@ -2,10 +2,8 @@
 
 `CREATE AGENT`, `CREATE TOOL` and `CREATE CONNECTION` fail while their object exists, and an
 agent, like a table, outlives the statement that created it. So labs 4.2, 5.2, 5.3, 6.2 and
-6.3 can only run again once these are dropped (D-070, D-071).
-
-In a shared environment one of them is the platform team's, not a lab's: `resettable` says which,
-for both commands (D-079).
+6.3 can only run again once these are dropped (D-070, D-071). In a shared environment too: the
+teams create every one of them there, lab 6.2's connection included (D-085).
 """
 
 from __future__ import annotations
@@ -22,19 +20,6 @@ LAB_AGENTS = ("release_agent", "health_agent", "ticket_classifier", "ticket_resp
 LAB_TOOLS_AND_CONNECTIONS = (("TOOL", "patch_agent_tool"), ("CONNECTION", "patch_agent_connection"))
 # Every lab object by name, for matching statements that use one.
 LAB_OBJECT_NAMES = (*LAB_AGENTS, *(name for _, name in LAB_TOOLS_AND_CONNECTIONS))
-# In a shared environment the platform team's Terraform creates lab 6.2's connection, to the
-# presenter's patch agent, for the code-security team (D-079). No reset drops it there, nor
-# deletes the statement that created it: only a re-apply with -replace would create it again.
-# The team's tool still goes, and the team creates it again on the same connection.
-SHARED_ENV_KEEPS = ("patch_agent_connection",)
-KEPT_BECAUSE = "the platform team's Terraform created it for this shared environment"
-
-
-def resettable(objects: Collection[str], shared: bool) -> tuple[str, ...]:
-    """The lab objects among `objects`, in their order, that a reset may drop and delete the statements
-    of: all of them, or in a shared environment (a card with `AIOPS_SHARED_ENV=1`) all but
-    SHARED_ENV_KEEPS. The one rule `reset` and `reset-all` both follow (D-079)."""
-    return tuple(name for name in objects if not (shared and name in SHARED_ENV_KEEPS))
 
 
 def drop(session: FlinkSession, heading: str, objects: list[tuple[str, str]], label: str) -> list[str]:
@@ -59,15 +44,11 @@ def drop(session: FlinkSession, heading: str, objects: list[tuple[str, str]], la
     return problems
 
 
-def drop_lab_objects(
-    session: FlinkSession, label: str, only: Collection[str] | None = None, shared: bool = False
-) -> list[str]:
+def drop_lab_objects(session: FlinkSession, label: str, only: Collection[str] | None = None) -> list[str]:
     """Drop the agents, then lab 6.2's tool and connection; returns the problems found. With
     `only`, just the objects it names, in the same order: one use case's (`reset --use-case`,
-    D-079). With `shared`, a shared environment's: what `resettable` keeps is not dropped, and
-    it says so."""
-    wanted = [name for name in LAB_OBJECT_NAMES if only is None or name in only]
-    dropped = resettable(wanted, shared)
+    D-079)."""
+    dropped = [name for name in LAB_OBJECT_NAMES if only is None or name in only]
     agents = [agent for agent in LAB_AGENTS if agent in dropped]
     rest = [(kind, name) for kind, name in LAB_TOOLS_AND_CONNECTIONS if name in dropped]
     problems: list[str] = []
@@ -77,7 +58,4 @@ def drop_lab_objects(
     if rest:
         what = " and ".join(kind.lower() for kind, _ in rest)
         problems += drop(session, f"Dropping lab 6.2's {what}...", rest, label)
-    for name in wanted:
-        if name not in dropped:
-            print(f"  {name}: kept, {KEPT_BECAUSE} (D-079)")
     return problems

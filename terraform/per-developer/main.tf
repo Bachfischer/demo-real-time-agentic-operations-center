@@ -1,11 +1,11 @@
 # =============================================================================
-# Platform team: everything each developer's environment needs, one stack per
-# developer (modules/developer): a new, empty environment with a direct
+# The per-developer workshop: everything each developer's environment needs, one stack per
+# developer (../modules/developer): a new, empty environment with a direct
 # EnvironmentAdmin role binding for the developer's own user account, and in it the
-# workshop (modules/workshop_stack): a Kafka cluster, a Flink compute pool, the workshop's
+# workshop (../modules/workshop_stack): a Kafka cluster, a Flink compute pool, the workshop's
 # fourteen tables and model, the INSERT that keeps the running score in progress (D-076),
-# and the Real-Time Context Engine on patch_decisions. With deploy_labs, the labs'
-# statements too, for a demo environment (D-069).
+# and the Real-Time Context Engine on patch_decisions. Never the labs' statements, which
+# attendees write themselves: a demo environment, with them running, is ../demo/'s (D-084).
 #
 # Run with a Global key owned by an OrganizationAdmin. It creates no service
 # accounts and no API keys: that one key is the provider credential and signs
@@ -69,7 +69,7 @@ resource "random_id" "env_suffix" {
 
 # Removing an email destroys that developer's whole stack, their work included.
 module "developer" {
-  source   = "./modules/developer"
+  source   = "../modules/developer"
   for_each = local.emails
 
   user_id                    = data.confluent_user.developer[each.key].id
@@ -77,8 +77,8 @@ module "developer" {
   region                     = var.region
   flink_max_cfu              = var.flink_max_cfu
   csp_hosted_model           = var.csp_hosted_model
-  deploy_labs                = var.deploy_labs
-  patch_agent_url            = var.patch_agent_url
+  deploy_labs                = false
+  patch_agent_url            = ""
   principal_id               = local.principal_id
   confluent_cloud_api_key    = var.confluent_cloud_api_key
   confluent_cloud_api_secret = var.confluent_cloud_api_secret

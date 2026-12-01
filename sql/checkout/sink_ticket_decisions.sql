@@ -47,7 +47,7 @@
 -- rejects on a compact-only topic. One bucket keeps the order. Not checked live: whether
 -- Confluent Cloud accepts 'value.fields-include' and the key columns first. IF NOT EXISTS
 -- never changes an existing table: a changed DDL needs a DROP TABLE first, and D-076 changed
--- it (platform-team/README.md).
+-- it (platform-team/per-developer/README.md).
 
 CREATE TABLE IF NOT EXISTS `ticket_decisions` (
   `event_time` TIMESTAMP(3) COMMENT 'When the ticket was created, copied from ticket_triage',

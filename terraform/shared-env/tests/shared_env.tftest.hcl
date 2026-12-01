@@ -1,7 +1,7 @@
 # The shared root on its own: one environment with the workshop in it, one pool per team
 # beside the platform pool, and every participant bound directly as EnvironmentAdmin. What the
 # workshop holds (the cluster, the platform pool and the statements) is
-# modules/workshop_stack's, tested in ../tests/workshop_stack.tftest.hcl; here only how this
+# modules/workshop_stack's, tested in ../modules/tests/workshop_stack.tftest.hcl; here only how this
 # root uses it. `terraform test` (Terraform >= 1.7 for mock_provider). Every provider is
 # mocked, so nothing here talks to Confluent Cloud or sleeps.
 

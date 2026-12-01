@@ -13,9 +13,7 @@ the continuous workshop never needs it in the normal flow. It:
    6.2's `patch_agent_tool` and `patch_agent_connection`, in that order, since each uses the
    next (D-070). `CREATE AGENT`, `CREATE TOOL` and `CREATE CONNECTION` have no
    `IF NOT EXISTS`, so labs 4.2, 5.2, 5.3, 6.2 and 6.3 could not be run again otherwise.
-   In a shared environment it keeps the connection, and says so: the platform team's
-   Terraform created it, to the presenter's patch agent (D-079), and its COMPLETED CREATE
-   statement survives step 2;
+   In a shared environment too: the teams create the connection there as well (D-085);
 4. empties fourteen topics, all with delete cleanup: the five source topics (checkout's
    `support_tickets`, D-068, the scanner's `cve_scans`, D-070, and `answer_key`, D-076, among
    them), the eight lab output topics
@@ -144,7 +142,7 @@ def main(argv: list[str] | None = None) -> None:
     session = FlinkSession(card)
     problems: list[str] = []
     problems += _stop_running_statements(session)
-    problems += drop_lab_objects(session, label="aiops-reset", shared=shared)
+    problems += drop_lab_objects(session, label="aiops-reset")
     if not args.keep_source:
         problems += empty_topics(card, SOURCE_TOPICS, "Emptying the source topics...")
     problems += empty_topics(
@@ -164,8 +162,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1)
     print("\nReset complete. The output tables are still there, and nothing was rebuilt: start `uv run ops-sim`,")
     print("then run the lab INSERTs (2.2, 2.5, 4.3, 5.1, 5.2, 5.3, 6.1 and 6.4) again,")
-    lab_6_2 = "the patch agent's tool; its connection stays" if shared else "the patch agent's connection and tool"
-    print(f"and create the agents again in labs 4.2, 5.2, 5.3, 6.2 ({lab_6_2}) and 6.3.")
+    print("and create the agents again in labs 4.2, 5.2, 5.3, 6.2 (the patch agent's connection and tool) and 6.3.")
     print("The platform's progress INSERT, the running score, was stopped too: ask your platform team to re-apply.")
 
 

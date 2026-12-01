@@ -6,7 +6,7 @@ everything you need to prepare, run and clean up the environments.
 
 **A team workshop in one shared environment** (several teams in one cluster, the presenter
 running the only generator) has its own Terraform root and guide:
-[`shared-env/`](shared-env/README.md) (D-079). It links back here for the user, quota, region
+[`../shared-env/`](../shared-env/README.md) (D-079). It links back here for the user, quota, region
 and networking checks.
 
 ## What this does
@@ -19,13 +19,13 @@ This Terraform module builds **each developer's workshop stack**:
 - **the workshop's tables and AI model:** five source tables, `service_metrics` (append-only, one metrics sample a second each for web-gateway and payments), `service_deployments` (upsert, keyed by `service_name`), `answer_key` (the simulator's answer key for every use case: the incidents, the truly HIGH tickets and the critical findings), `support_tickets` (checkout's support tickets) and `cve_scans` (CVE scan findings for River Shop's repositories), all empty until the developer runs `uv run ops-sim`; eight output tables, `service_error_rate`, `service_health`, `remediation_decisions`, `p1_tickets`, `ticket_triage`, `ticket_decisions`, `critical_cves` and `patch_decisions`, which the developer fills with `INSERT` statements in the labs (so the developer never writes a `CREATE TABLE`, and the ops wall can read all of its topics from the start), the three decision tables among them upsert tables, one decision per window, ticket or finding (D-076); `progress`, the running score, one row per use case, and the `INSERT` that keeps it filled from `answer_key` and the three decision tables, which runs all the time in every environment (D-076); and `llm_textgen_model` on the Confluent-hosted `anthropic.claude-sonnet-4-6` (`csp_hosted_model`);
 - **the Real-Time Context Engine on `patch_decisions`**, the security agent's decisions (section 6), so a coding agent can ask about them over MCP. `remediation_decisions` stays a Console step for the developers.
 
-The environment and its binding are `modules/developer`'s. Everything from the cluster on is
-`modules/workshop_stack`'s, which the shared root calls too, so both build the same workshop
+The environment and its binding are `../modules/developer`'s. Everything from the cluster on is
+`../modules/workshop_stack`'s, which the shared root calls too, so both build the same workshop
 from one copy of every statement (D-079).
 
-For a demo, `deploy_labs = true` also starts the labs' statements, so the finished
-pipeline runs without anyone typing them. That is for a separate demo environment only; see
-[A demo environment](#a-demo-environment).
+It never starts the labs' statements, which attendees write themselves. **A demo
+environment**, with the finished pipeline already running, has its own Terraform root and
+guide: [`../demo/`](../demo/README.md) (D-084).
 
 There is **no static/seed table**: unlike some workshops, this one builds all of its
 data live from the generator, so there is nothing to seed and nothing to count.
@@ -43,7 +43,7 @@ it), runs `confluent login`, then `uv run deploy --track pre-provisioned` from t
 workshop repository, with no Terraform. The deploy mints a Global, a Kafka and a
 Schema Registry key for their own account and writes them to a local credential card.
 It creates nothing else in the environment. The full developer steps are in the
-[pre-provisioned walkthrough](../docs/tracks/PRE-PROVISIONED.md).
+[pre-provisioned walkthrough](../../docs/tracks/PRE-PROVISIONED.md).
 
 ## Your steps
 
@@ -62,7 +62,7 @@ It creates nothing else in the environment. The full developer steps are in the
 | | [11. Developer access](#11-developer-access) |
 | During | [When a developer comes to you](#when-a-developer-comes-to-you) |
 | Afterwards | [12. Tear down](#12-tear-down) |
-| Any time, separately | [A demo environment](#a-demo-environment) |
+| Any time, separately | [A demo environment](../demo/README.md), in `../demo/` |
 
 The clusters bill from the moment they're created, so apply everyone's stacks shortly
 before the workshop; the instructors' go first, for the rehearsal.
@@ -147,7 +147,7 @@ confluent rtce region list
 
 ## 7. Create the instructors' environments
 
-Run everything from this folder.
+Run everything from this folder, `platform-team/per-developer/`.
 
 ```bash
 cp terraform.tfvars.example terraform.tfvars
@@ -309,26 +309,25 @@ rm terraform.tfplan
 
 `xargs -0` passes each address as it is, quotes and brackets included. Every replaced statement
 is `IF NOT EXISTS` or an `INSERT`: the tables and the model stay, and the progress `INSERT`
-starts again from the earliest offset. In a demo stack, run `uv run reset` first: it drops
-the agents, the tool and the connection, whose `CREATE` statements would otherwise fail. Not
-checked live.
+starts again from the earliest offset. In a demo stack ([`../demo/`](../demo/README.md)), run `uv
+run reset` first: it drops the agents, the tool and the connection, whose `CREATE` statements
+would otherwise fail. Not checked live.
 
 The cluster, the pool, the pause, the statements and the RTCE topic moved from
 `modules/developer` into `modules/workshop_stack` (D-079), with no `moved` blocks. On a stack
-applied before that, the plan destroys those 20 resources (36 with `deploy_labs`) and creates
+applied before that, the plan destroys those 20 resources (36 in a demo stack) and creates
 them again under `module.developer["<email>"].module.workshop_stack.…`. Statement names are
 fixed (D-077), so a new statement can fail with 409 if it starts before the old one is deleted.
-**Destroy and apply again rather than applying over the stack,** the `demo` workspace included
-(with `-var-file=demo.tfvars`). The developer then runs `uv run destroy` and `uv run deploy`
-again. Not checked live.
+**Destroy and apply again rather than applying over the stack.** The developer then runs `uv
+run destroy` and `uv run deploy` again. Not checked live.
 
 ## 8. Rehearse the developer flow
 
 Have an instructor run the whole developer flow in their own environment a few days
-ahead: the [pre-provisioned walkthrough](../docs/tracks/PRE-PROVISIONED.md)'s deploy,
+ahead: the [pre-provisioned walkthrough](../../docs/tracks/PRE-PROVISIONED.md)'s deploy,
 generator, pipeline and agents.
 
-For a team workshop in a [shared environment](shared-env/README.md), rehearse here too,
+For a team workshop in a [shared environment](../shared-env/README.md), rehearse here too,
 never in the shared environment.
 
 The agents call a Confluent-hosted model. **Confirm with your Confluent account team
@@ -375,7 +374,7 @@ john.smith@example.com  john-smith-c21e_env  env-d4e5f6      https://confluent.c
 ```
 
 **Send each developer their own row,** with a link to the
-[pre-provisioned walkthrough](../docs/tracks/PRE-PROVISIONED.md). They need the
+[pre-provisioned walkthrough](../../docs/tracks/PRE-PROVISIONED.md). They need the
 environment name and the Console URL; the deploy finds the environment by itself.
 
 ## When a developer comes to you
@@ -408,128 +407,9 @@ gone, but their Global key keeps any other roles they hold — have them delete 
 
 ## A demo environment
 
-To show the finished pipeline without typing the labs, build a demo environment where the
-labs' 16 statements are already running:
-- the `INSERT`s of labs 2.2 and 2.5;
-- the five agents of 4.2, 5.2, 5.3 and 6.3;
-- the two agent `INSERT`s of 4.3, one per use case (D-072);
-- the `INSERT`s of 5.1, 5.2, 5.3, 6.1 and 6.4;
-- lab 6.2's connection to the presenter's patch agent, and its tool.
-
-`deploy_labs = true` adds them, copied from the repository's `sql/` files (D-069). The one
-difference is lab 6.2's endpoint: `patch_agent_url`, the URL of the tunnel in front of the
-presenter's `uv run patch-agent` (D-070). A plan with `deploy_labs` and no `patch_agent_url`
-fails. The connection's username and password, `workshop`, are in its SQL text, as in the
-lab, so the state and the Console show them: `patch-agent` checks neither.
-
-**Never in the workshop's apply.** `deploy_labs` covers every environment in the apply, and
-attendees write these statements themselves. So the demo gets its own state, with one email:
-a `demo` workspace in this folder, with its own variables file.
-
-1. Start the patch agent and its tunnel on the presenter's laptop: `uv run patch-agent
-   --public-url <tunnel URL>`, as in lab 6.2. Keep both running while `ops-sim` runs: Flink
-   fetches the patch agent's card on every call to the security agent, so without them every
-   critical finding's decision fails, `DISMISS` ones included.
-2. Create `demo.tfvars` next to `terraform.tfvars` (gitignored, like it). The key and secret
-   still come from `terraform.tfvars`. `patch_agent_url` is the tunnel's URL, with its
-   scheme and no trailing slash.
-
-    ```hcl
-    developer_emails = ["presenter@example.com"]
-    deploy_labs      = true
-    patch_agent_url  = "https://example.trycloudflare.com"
-    ```
-
-3. Apply it in the `demo` workspace:
-
-    ```bash
-    terraform workspace new demo      # the first time; afterwards: terraform workspace select demo
-    terraform plan -var-file=demo.tfvars -out=terraform.tfplan
-    terraform apply terraform.tfplan
-    rm terraform.tfplan
-    terraform workspace select default
-    ```
-
-    The plan adds **39**: a developer's 23 resources (the list in
-    [step 7](#7-create-the-instructors-environments)), then one Flink statement for each of
-    the labs' 16 statements. In the `demo` workspace, always pass `-var-file=demo.tfvars`.
-    Without it, the plan reads the workshop's emails with `deploy_labs` off, so it would tear
-    the demo down and build everyone's stacks in the demo's state. Run `terraform workspace
-    show` before every plan.
-
-4. The presenter runs `uv run deploy`, `uv run ops-sim` and `uv run ops-wall`, as in the
-   walkthrough. If they also have a workshop environment, `uv run deploy` asks which one is
-   theirs: pick the demo's, which `terraform output -raw handout` lists in the `demo`
-   workspace, or skip the question with `uv run deploy --environment <the demo's name>`.
-
-`confluent flink statement list` then shows ten `INSERT`s `RUNNING`, the labs' nine and the
-progress `INSERT`, and the other 22 statements `COMPLETED`.
-
-**Only on empty output topics.** Turn `deploy_labs` on only in the apply that creates the
-demo environment, or right after `uv run reset` or `uv run reset-all`. Over output topics that
-already hold rows, every replayed row of the five append tables would be written a second time;
-the three decision tables are upsert tables, so a replayed decision overwrites the old one
-(D-076), but the agents are still called again for it. Every lab `INSERT` reads from the
-earliest offset (D-071):
-- 2.2, 2.5, 5.1 and 6.1 replay their sources, up to the 24 hours the topics keep;
-- the agents' `INSERT`s replay what those write, so the order Terraform starts them in (each
-  once the one before is running, not once it has caught up) doesn't matter.
-
-Over source data `ops-sim` has already written, the agents call the model for every replayed
-anomaly, P1 and critical finding, and the security agent calls the patch agent for the ones
-it patches, before they reach the live data and the wall catches up.
-
-### Starting the demo over
-
-1. Stop `ops-sim`, then run `uv run reset-all`. It stops every running statement, the
-   progress `INSERT` among them, drops the five agents, then lab 6.2's tool and connection,
-   and empties all fourteen topics, `progress` included.
-2. Check that the patch agent and its tunnel are still running. If the tunnel's URL has
-   changed, put the new one in `demo.tfvars` as `patch_agent_url`.
-3. Re-apply in the `demo` workspace, with the five agents, the connection and the tool
-   replaced. Terraform still holds their completed `CREATE` statements, so it wouldn't run
-   them again otherwise. The nine lab `INSERT`s and the progress `INSERT` are gone, so the
-   apply starts them again by itself: the progress `INSERT` needs no `-replace` (D-071's
-   assumption, that the provider drops a statement it can no longer find from the state; not
-   checked live for this statement). If it had gone `FAILED` instead, `reset-all` leaves it
-   alone and a plain apply won't restart it: add `-replace="$M.insert_progress"`.
-
-    ```bash
-    terraform workspace select demo
-    M='module.developer["presenter@example.com"].module.workshop_stack.confluent_flink_statement'
-    terraform plan -var-file=demo.tfvars -out=terraform.tfplan \
-      -replace="$M.create_release_agent[0]" -replace="$M.create_health_agent[0]" \
-      -replace="$M.create_ticket_classifier[0]" -replace="$M.create_ticket_responder[0]" \
-      -replace="$M.create_patch_agent_connection[0]" -replace="$M.create_patch_agent_tool[0]" \
-      -replace="$M.create_security_agent[0]"
-    terraform apply terraform.tfplan
-    rm terraform.tfplan
-    terraform workspace select default
-    ```
-
-    The plan says `17 to add, 0 to change, 7 to destroy`.
-4. Start `ops-sim` again.
-
-To keep the sources' history, and `ops-sim` running, use `uv run reset` in step 1 instead,
-and skip step 4. It drops the same agents, tool and connection, writes a tombstone for every
-decision in the three decision tables and empties the other five output topics (D-076). It
-leaves the progress `INSERT` running: the score falls to each use case's anomalies, with zeros
-elsewhere, and climbs again as the replay comes in. It deletes the completed `CREATE`
-statements too, so a plain `terraform apply -var-file=demo.tfvars` in the `demo` workspace
-starts all sixteen again, with no `-replace`. The agents then replay up to 24 hours of the
-sources through the model, and the patch agent, before the wall catches up.
-
-The same steps bring in a lab's changed SQL, or a new tunnel URL. A plain apply would replace
-the changed statements in place: a replaced `INSERT` writes its output topic's rows a second
-time (a decision table's are overwritten, but the agent is called again for every one), and a
-replaced `CREATE AGENT`, `CREATE TOOL` or `CREATE CONNECTION` fails while its agent, tool or
-connection exists. A new `patch_agent_url` changes the connection's statement,
-and `ALTER CONNECTION` can't change an endpoint.
-
-**Tearing it down:** `terraform destroy -var-file=demo.tfvars` in the `demo` workspace, then
-`terraform workspace select default` and `terraform workspace delete demo`. Until then, the
-demo's statements keep running, and its agents call the model, and the security agent the
-patch agent, while `ops-sim` runs.
+To show the finished pipeline without typing the labs, build a demo environment with the
+labs' statements already running. It has its own Terraform root, state and variables, apart
+from this one: [`../demo/`](../demo/README.md) (D-084).
 
 <details>
 <summary>Reference</summary>
@@ -558,12 +438,13 @@ or use an encrypted backend (add a `backend` block before the first `init`).
 | File | Purpose |
 |---|---|
 | `versions.tf` / `providers.tf` | Version pins; the Confluent provider configured with your Global key |
-| `variables.tf` | Key/secret, `developer_emails` + validations, `region`, `flink_max_cfu`, `csp_hosted_model`, `deploy_labs`, `patch_agent_url` |
-| `main.tf` | User + key-owner lookups, name suffixes, one `modules/developer` per email |
+| `variables.tf` | Key/secret, `developer_emails` + validations, `region`, `flink_max_cfu`, `csp_hosted_model` |
+| `main.tf` | User + key-owner lookups, name suffixes, one `../modules/developer` per email |
 | `outputs.tf` | The `handout` table and the `validation` links |
-| `modules/developer/` | One developer's stack: environment and binding, and `modules/workshop_stack` in that environment |
-| `modules/workshop_stack/` | The workshop in a given environment: cluster, pool, the five source tables, the eight output tables, `patch_decisions`' Real-Time Context Engine topic, `progress`, the model and the progress `INSERT` (`statements.tf`), and with `deploy_labs` the labs' 16 statements (with `create_patch_agent_connection`, which only `shared-env/` sets, lab 6.2's connection alone) |
-| `tests/` | Offline `terraform test` checks (every provider mocked) |
-| `shared-env/` | A second root, with its own state: one shared environment for a team workshop, calling `modules/workshop_stack` ([its guide](shared-env/README.md)) |
+| `terraform.tfvars.example` | The inputs, to copy to `terraform.tfvars` (gitignored) |
+| `tests/` | Offline `terraform test` checks of this root: environment names and the handout (every provider mocked) |
+| `../modules/developer/` | One developer's stack: environment and binding, and `../modules/workshop_stack` in that environment |
+| `../modules/workshop_stack/` | The workshop in a given environment: cluster, pool, the five source tables, the eight output tables, `patch_decisions`' Real-Time Context Engine topic, `progress`, the model and the progress `INSERT` (`statements.tf`), and with `deploy_labs`, which only `../demo/` sets, the labs' 16 statements |
+| `../modules/tests/` | The modules' own offline `terraform test` checks, run from `../modules/` |
 
 </details>

@@ -41,7 +41,7 @@
 -- Confluent Cloud accepts 'value.fields-include' and the key columns first, and what the
 -- Real-Time Context Engine serves from an upsert topic. IF NOT EXISTS never changes an
 -- existing table: a changed DDL needs a DROP TABLE first, and D-076 changed it
--- (platform-team/README.md).
+-- (platform-team/per-developer/README.md).
 
 CREATE TABLE IF NOT EXISTS `patch_decisions` (
   `event_time` TIMESTAMP(3) COMMENT 'When the scanner reported the finding, copied from critical_cves',

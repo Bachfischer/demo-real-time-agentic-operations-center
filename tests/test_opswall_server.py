@@ -72,13 +72,11 @@ def test_websocket_sends_a_snapshot_on_connect(client):
         snap = json.loads(payload)
         assert snap["chartSeconds"] == 120  # every row's time axis, checkout's timeline included
         assert isinstance(snap["services"], list) and len(snap["services"]) == 4  # three services, then security
-        assert "summary" not in snap  # each row has its own Issues panel (D-068)
+        assert "summary" not in snap
         assert snap["actionWords"]["ROLLBACK"] == "Roll back"
         for s in snap["services"]:
             assert ("blocks" in s and "groundTruth" in s) == (s["row"] not in ("tickets", "security"))
-            assert s["issues"] == {"injected": 0, "detected": 0, "missed": 0,
-                                   "medianTimeToDetect": None, "medianTimeToRemediate": None,
-                                   "medianTimeToDetectText": "—", "medianTimeToRemediateText": "—"}
+            assert "issues" not in s  # no Issues panel: the medians are on the score (D-081)
         # checkout's row is the ticket row (D-068), with its sources, list and timeline
         checkout = next(s for s in snap["services"] if s["row"] == "tickets")
         assert [src["name"] for src in checkout["sources"]] == ["Zendesk", "ServiceNow"]
@@ -93,11 +91,13 @@ def test_websocket_sends_a_snapshot_on_connect(client):
         assert (security["marks"], security["runs"], security["openCriticals"]) == ([], [], 0)
         assert [lane["name"] for lane in security["lanes"]] == ["Security agent", "External agent"]
         assert security["lanes"][1]["detail"] == "LangGraph · A2A"  # under its name in the gutter (issue 13)
-        # the score table under the rows (D-076): progress's four use cases, zeros before its first
-        # record, and their Total
+        # the score (D-076): progress's four use cases, zeros before its first record and no
+        # medians yet (D-081), and their Total, with no pooled medians yet either (D-083)
         zeros = {"anomalies": 0, "correct": 0, "wrongAction": 0, "falseAlarms": 0}
+        no_medians = {"medianTimeToDetect": None, "medianTimeToRemediate": None,
+                      "medianTimeToDetectText": "—", "medianTimeToRemediateText": "—"}
         assert snap["score"] == {
-            "rows": [{"name": name, **zeros}
+            "rows": [{"name": name, **zeros, **no_medians}
                      for name in ("web-gateway", "payments", "checkout", "Code security incidents")],
-            "total": zeros,
+            "total": {**zeros, **no_medians},
         }

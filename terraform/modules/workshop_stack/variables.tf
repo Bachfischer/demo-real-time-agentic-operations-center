@@ -28,13 +28,8 @@ variable "deploy_labs" {
   type        = bool
 }
 
-variable "create_patch_agent_connection" {
-  description = "Run lab 6.2's connection, to patch_agent_url, even without deploy_labs: a shared environment's connection to the presenter's patch-agent (D-079). The other lab statements stay behind deploy_labs."
-  type        = bool
-}
-
 variable "patch_agent_url" {
-  description = "With deploy_labs or create_patch_agent_connection, lab 6.2's connection endpoint: the tunnel's URL in front of the presenter's patch-agent (D-070, D-079)"
+  description = "With deploy_labs, lab 6.2's connection endpoint: the tunnel's URL in front of the presenter's patch-agent (D-070)"
   type        = string
 }
 

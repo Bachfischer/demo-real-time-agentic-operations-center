@@ -429,7 +429,7 @@ def test_an_anomaly_counts_once_and_its_decision_once_correct_or_wrong(kind, exp
 
 @pytest.mark.parametrize("expected", [PATCH, DISMISS])
 def test_a_failed_patch_is_wrong_whatever_was_expected(expected):
-    """The patch agent was unreachable: the wall's Issues panel counts that as missed too."""
+    """The patch agent was unreachable: nothing was patched, whatever was expected."""
     env = {"a.`expected_action`": expected, "p.`action`": PATCH, "p.`patch_status`": "FAILED"}
     _, correct, wrong, _ = (_Expression(item, env).value() for item in _items(_branches()[2])[1:])
     assert (correct, wrong) == (0, 1)

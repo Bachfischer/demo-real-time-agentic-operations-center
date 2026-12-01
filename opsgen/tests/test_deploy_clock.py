@@ -171,7 +171,8 @@ def test_a_bad_deploy_record_looks_like_a_good_one():
 
 
 def test_a_bad_deploy_fails_40_percent_and_leaves_traffic_and_latency_alone():
-    sim = Simulation(4, start=0.0)
+    # Without error blips (D-082, opsgen/tests/test_error_blips.py), so "outside" is the baseline.
+    sim = Simulation(4, start=0.0, config=Config(blip_share=0.0))
     during, outside = [], []
     for k in range(3600):
         metrics = sim.tick(float(k)).metrics

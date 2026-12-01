@@ -50,21 +50,3 @@ variable "csp_hosted_model" {
   type        = string
   default     = "anthropic.claude-sonnet-4-6"
 }
-
-variable "deploy_labs" {
-  description = "Also run the labs' 16 statements (the INSERTs and agents of labs 2.2 to 6.4, and lab 6.2's connection and tool) in every environment of this apply, for a demo environment (D-069). Never in the workshop's apply: attendees write these statements themselves. Turn it on only while the output topics are empty: in the apply that creates the environment, or right after `uv run reset` or `uv run reset-all` (README, \"A demo environment\"). Every lab INSERT reads from the earliest offset (D-071), so the agents replay the sources' history through the model. Needs patch_agent_url."
-  type        = bool
-  default     = false
-}
-
-variable "patch_agent_url" {
-  description = "With deploy_labs, the URL of the tunnel in front of the presenter's `uv run patch-agent`: lab 6.2's connection endpoint, in place of its placeholder (D-070). A deploy_labs plan fails without it. Unused without deploy_labs."
-  type        = string
-  default     = ""
-
-  # Flink adds the agent card's path (/.well-known/agent-card.json) to the endpoint.
-  validation {
-    condition     = var.patch_agent_url == "" || (can(regex("^https?://[^\\s']+$", var.patch_agent_url)) && !endswith(var.patch_agent_url, "/"))
-    error_message = "patch_agent_url must be a URL with its scheme and no trailing slash, as the tunnel prints it (e.g. https://example.trycloudflare.com)."
-  }
-}

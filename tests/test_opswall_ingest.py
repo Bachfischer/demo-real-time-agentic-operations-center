@@ -344,9 +344,9 @@ def test_a_record_from_each_ticket_topic_reaches_checkouts_row(registry):
     classifier, responder = row["runs"]
     assert (classifier["label"], classifier["reason"]) == ("High in 3s", "Everyone is affected.")
     assert responder["label"].endswith(" in 5s") and responder["reason"] == "It matches the cue."
-    assert row["issues"] == {"injected": 1, "detected": 1, "missed": 0,
-                             "medianTimeToDetect": pytest.approx(4.0), "medianTimeToRemediate": pytest.approx(9.0),
-                             "medianTimeToDetectText": "4s", "medianTimeToRemediateText": "9s"}
+    score = next(r for r in st.snapshot(now=created + 30)["score"]["rows"] if r["name"] == "checkout")
+    assert (score["medianTimeToDetect"], score["medianTimeToRemediate"]) == (pytest.approx(4.0), pytest.approx(9.0))
+    assert (score["medianTimeToDetectText"], score["medianTimeToRemediateText"]) == ("4s", "9s")
 
 
 # --- the code security incidents through the real Avro path (D-070) ------------------
@@ -423,9 +423,9 @@ def test_a_record_from_each_finding_topic_reaches_the_security_row(registry):
     assert (security["label"], security["commit"]) == ("Patched in 12s", commit_for(request))
     assert (external["label"], external["reply"]) == (f"{commit_for(request)} in 6s", reply)
     assert (external["startedAt"], external["finishedAt"]) == (pytest.approx(began), pytest.approx(ended))
-    assert row["issues"] == {"injected": 1, "detected": 1, "missed": 0,
-                             "medianTimeToDetect": pytest.approx(13.0), "medianTimeToRemediate": pytest.approx(10.0),
-                             "medianTimeToDetectText": "13s", "medianTimeToRemediateText": "10s"}
+    score = next(r for r in st.snapshot(now=reported + 30)["score"]["rows"] if r["name"] == row["name"])
+    assert (score["medianTimeToDetect"], score["medianTimeToRemediate"]) == (pytest.approx(13.0), pytest.approx(10.0))
+    assert (score["medianTimeToDetectText"], score["medianTimeToRemediateText"]) == ("13s", "10s")
 
 
 # --- the topics the consumer tails ---------------------------------------------------
@@ -765,4 +765,6 @@ def test_a_progress_record_and_its_tombstone_reach_the_score_through_the_thread(
     assert [(r["name"], r["anomalies"], r["correct"], r["wrongAction"], r["falseAlarms"]) for r in score["rows"]] == [
         ("web-gateway", 4, 3, 1, 0), ("payments", 0, 0, 0, 0), ("checkout", 0, 0, 0, 0),
         ("Code security incidents", 1, 1, 0, 0)]
-    assert score["total"] == {"anomalies": 5, "correct": 4, "wrongAction": 1, "falseAlarms": 0}
+    total = score["total"]
+    assert {k: total[k] for k in ("anomalies", "correct", "wrongAction", "falseAlarms")} == {
+        "anomalies": 5, "correct": 4, "wrongAction": 1, "falseAlarms": 0}

@@ -41,7 +41,7 @@
 -- only the statements that write the eight lab output tables or name a lab agent, tool or
 -- connection, and empties or tombstones only those tables. `uv run reset-all` deletes the
 -- INSERT with every other running statement and empties this topic too; the platform team's
--- next apply starts the INSERT again (platform-team/README.md).
+-- next apply starts the INSERT again (platform-team/per-developer/README.md).
 --
 -- Delete cleanup (not compaction) with 24h, as on the decision tables: the upsert comes from the
 -- changelog mode and the key, not from compaction, and `uv run reset-all` empties the topic with

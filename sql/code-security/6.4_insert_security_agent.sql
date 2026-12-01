@@ -48,8 +48,8 @@
 -- run overwrites each decision instead of writing it twice: patch_decisions is an upsert
 -- table keyed by the finding's event_time and finding_id (D-076). To start clean, run
 -- `uv run reset --use-case code-security`, which deletes every decision (a tombstone per
--- key) and drops the agent, the tool and the connection (in a shared environment the connection
--- stays, so run only 6.2's CREATE TOOL); then run 6.1, 6.2, 6.3 and this INSERT again.
+-- key) and drops the agent, the tool and the connection; then run 6.1, 6.2, 6.3 and this INSERT
+-- again.
 INSERT INTO `patch_decisions`
 SELECT
   f.`event_time`, f.`finding_id`, f.`repository`, f.`cve_id`, f.`cvss_score`,

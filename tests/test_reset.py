@@ -971,111 +971,31 @@ def test_the_code_security_next_steps_want_the_patch_agent_up_before_6_2(run, re
     assert "6.4 writes FAILED for every replayed finding" in " ".join(tail.split())
 
 
-# --- a shared environment: the platform team's connection stays (D-079) ----------------------------
-
-# Lab 6.2's connection as the shared root's Terraform runs it (statements.tf): its fixed name
-# (D-077), no comments, and the presenter's tunnel URL in place of the placeholder.
-TERRAFORM_CONNECTION = (
-    "create-patch-agent-connection",
-    "CREATE CONNECTION `patch_agent_connection`\nWITH (\n  'type' = 'a2a',\n"
-    "  'endpoint' = 'https://patch-agent.example.com',\n  'username' = 'workshop',\n  'password' = 'workshop'\n);\n",
-)
-LAB_CONNECTION = "6.2_patch_agent_tool.sql#1"  # the lab's own CREATE CONNECTION, as pasted
+# --- a shared environment: code-security's reset is the same as anywhere (D-085) -----------------
+# The team creates lab 6.2's connection there too, so the scoped reset deletes the statement that
+# created it and drops it, and the next steps say to run 6.2's connection and tool again.
 
 
-def test_a_shared_environment_changes_code_security_only_and_only_its_connection_and_next_steps():
-    for use_case, case in reset.USE_CASES.items():
-        assert reset.scope(use_case, shared=False) == case
-        shared = reset.scope(use_case, shared=True)
-        assert (shared.tables, shared.shares) == (case.tables, case.shares)
-        if use_case != "code-security":
-            assert shared == case
-    shared = reset.scope("code-security", shared=True)
-    assert shared.objects == ("security_agent", "patch_agent_tool")
-    assert shared.next_steps != reset.USE_CASES["code-security"].next_steps
-
-
-def test_in_a_shared_environment_code_security_targets_everything_of_its_own_but_the_connection():
-    # 6.2's CREATE TOOL names the connection too, but it is code-security's by the tool it creates.
-    # A statement whose only lab object is the connection, Terraform's or one a teammate pasted, stays.
-    every = [*EVERY_STATEMENT, TERRAFORM_CONNECTION]
-    targets = {name for name, sql in every if is_target(sql, "code-security", shared=True)}
-    assert targets == SCOPED_TARGETS["code-security"] - {LAB_CONNECTION}
-    assert "6.2_patch_agent_tool.sql#2" in targets
-
-
-def test_in_a_per_developer_environment_code_security_still_targets_the_connection():
-    every = [*EVERY_STATEMENT, TERRAFORM_CONNECTION]
-    for shared in ({}, {"shared": False}):
-        targets = {name for name, sql in every if is_target(sql, "code-security", **shared)}
-        assert targets == SCOPED_TARGETS["code-security"] | {TERRAFORM_CONNECTION[0]}
-
-
-@pytest.mark.parametrize("use_case", ["web-gateway", "payments", "checkout"])
-def test_a_shared_environment_targets_the_same_statements_for_every_other_use_case(use_case):
-    every = [*EVERY_STATEMENT, TERRAFORM_CONNECTION]
-    assert {name for name, sql in every if is_target(sql, use_case, shared=True)} == SCOPED_TARGETS[use_case]
-
-
-def _code_security_statements() -> list[dict]:
-    """Terraform's completed CREATE CONNECTION, then the team's 6.1 to 6.4 (6.2's CREATE TOOL only, as
-    the shared README says), and one statement of another use case."""
+@pytest.mark.parametrize("shared", [False, True])
+def test_code_security_reset_deletes_and_drops_the_connection_in_any_environment(run, registry, capsys, shared):
     mine = [statement(name, sql) for name, sql in EVERY_STATEMENT if name in SCOPED_TARGETS["code-security"]]
-    return [
-        statement(*TERRAFORM_CONNECTION, phase="COMPLETED"),
-        *(st for st in mine if st["name"] != LAB_CONNECTION),
-        statement("responder", RESPONDER),
-    ]
-
-
-def test_a_shared_code_security_reset_leaves_terraforms_connection_and_its_statement(run, registry, capsys):
-    h = run(statements=_code_security_statements(), use_case="code-security", shared=True, registry=registry)
-    assert deleted(h) == SCOPED_TARGETS["code-security"] - {LAB_CONNECTION}
-    assert set(h.session.statements) == {"create-patch-agent-connection", "responder"}
-    assert h.session.submitted == ["DROP AGENT IF EXISTS `security_agent`;", "DROP TOOL IF EXISTS `patch_agent_tool`;"]
-    out = capsys.readouterr().out
-    flat = " ".join(out.split())
-    assert (
-        "Deleting 4 code-security statement(s) that write critical_cves or patch_decisions, or use "
-        "security_agent or patch_agent_tool:" in flat
+    h = run(
+        statements=[*mine, statement("responder", RESPONDER)],
+        use_case="code-security",
+        shared=shared,
+        registry=registry,
     )
-    positions = [
-        out.index("Dropping lab 6.2's tool...\n"),
-        out.index("  patch_agent_tool: dropped"),
-        out.index("  patch_agent_connection: kept"),
-    ]
-    assert positions == sorted(positions)
-    assert "Terraform" in out[positions[-1] :].splitlines()[0]
-    # Everything else is the scoped reset's: its append topic emptied, its decisions tombstoned.
-    assert h.admin.emptied == ["critical_cves"]
-
-
-def test_a_per_developer_code_security_reset_still_deletes_the_connection_and_drops_it(run, registry):
-    h = run(statements=_code_security_statements(), use_case="code-security", registry=registry)
-    assert deleted(h) == (SCOPED_TARGETS["code-security"] - {LAB_CONNECTION}) | {"create-patch-agent-connection"}
+    assert deleted(h) == SCOPED_TARGETS["code-security"]
     assert set(h.session.statements) == {"responder"}
-    assert h.session.submitted[-1] == "DROP CONNECTION IF EXISTS `patch_agent_connection`;"
-
-
-def test_the_shared_code_security_next_steps_say_the_connection_stays_and_to_run_only_6_2s_tool(run, registry, capsys):
-    run(use_case="code-security", shared=True, registry=registry)
+    assert h.session.submitted == [
+        "DROP AGENT IF EXISTS `security_agent`;",
+        "DROP TOOL IF EXISTS `patch_agent_tool`;",
+        "DROP CONNECTION IF EXISTS `patch_agent_connection`;",
+    ]
     out = capsys.readouterr().out
-    tail = out[out.index("Next, run") :]
-    flat = " ".join(tail.split())
-    steps = [tail.index(f) for f in SCOPED_FILES["code-security"]]
-    assert steps == sorted(steps)
-    assert "patch_agent_connection stays" in flat and "CREATE TOOL" in flat
-    assert "6.2's connection and tool" not in flat
-    assert "presenter" in flat  # whose patch agent it is
-    # The rest is every scoped reset's.
-    assert "The code-security row in the score drops back" in flat
-
-
-def test_the_per_developer_code_security_next_steps_are_as_before(run, registry, capsys):
-    run(use_case="code-security", registry=registry)
-    flat = " ".join(capsys.readouterr().out.split())
+    assert "patch_agent_connection: dropped" in out and "patch_agent_connection: kept" not in out
+    flat = " ".join(out[out.index("Next, run") :].split())
     assert "6.2's connection and tool with its tunnel URL (6.2_patch_agent_tool.sql)" in flat
-    assert "patch_agent_connection stays" not in flat
 
 
 def test_help_lists_use_case_and_its_four_values(capsys):

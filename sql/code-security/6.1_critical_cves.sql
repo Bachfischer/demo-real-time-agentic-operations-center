@@ -18,8 +18,7 @@
 -- a model call, and a PATCH a call to the patch agent.
 -- Running it twice copies every finding twice. To start clean, run
 -- `uv run reset --use-case code-security`, then run this INSERT again. It also drops the
--- agent, the tool and the connection (in a shared environment the connection stays), so create
--- them again (6.2, 6.3) before 6.4's INSERT.
+-- agent, the tool and the connection, so create them again (6.2, 6.3) before 6.4's INSERT.
 INSERT INTO `critical_cves`
 SELECT `event_time`, `finding_id`, `repository`, `cve_id`, `package`, `installed_version`,
   `fixed_version`, `cvss_score`, `finding`

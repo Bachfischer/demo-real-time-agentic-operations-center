@@ -12,7 +12,7 @@ import json
 import sys
 from datetime import datetime, timezone
 
-from opsgen.engine import BAD_DEPLOY_TYPES, Event, Incident
+from opsgen.engine import BAD_DEPLOY_TYPES, ERROR_RATE_THRESHOLD, Event, Incident
 from opsgen.findings import NewFinding
 from opsgen.tickets import SOURCES_BY_CODE, NewTicket
 
@@ -51,6 +51,13 @@ def format_event(ev: Event, clock: str | None = None) -> str:
             tail.append(_how_it_ended(inc))
         itype = inc.type if inc else "?"
         return f"[{when}] INCIDENT END    {itype:<14} {ev.service_name:<12} {', '.join(tail)}".rstrip()
+    if ev.kind == "blip" and (b := ev.blip) is not None:  # D-082
+        windows = ", ".join(f"{100 * r:.1f} %" for r in b.window_rates())
+        return (
+            f"[{when}] ERROR BLIP      {b.kind:<14} {ev.service_name:<12} "
+            f"{100 * b.error_rate:.0f} % for {b.end - b.start:.0f} s, windows {windows}: "
+            f"under {100 * ERROR_RATE_THRESHOLD:.0f} %, no alert"
+        )
     return f"[{when}] {ev.kind} {ev.service_name}"
 
 
@@ -113,6 +120,10 @@ def event_json(ev: Event) -> dict:
         out["incident_type"] = ev.incident.type
         out["expected_trigger"] = ev.incident.expected_trigger
         out["expected_action"] = ev.incident.expected_action
+    if ev.blip is not None:
+        out["blip_kind"] = ev.blip.kind
+        out["blip_error_rate"] = round(ev.blip.error_rate, 4)
+        out["blip_seconds"] = round(ev.blip.end - ev.blip.start)
     return out
 
 

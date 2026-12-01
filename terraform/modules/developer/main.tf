@@ -39,8 +39,4 @@ module "workshop_stack" {
   principal_id               = var.principal_id
   confluent_cloud_api_key    = var.confluent_cloud_api_key
   confluent_cloud_api_secret = var.confluent_cloud_api_secret
-
-  # Here lab 6.2's connection comes only with deploy_labs, with the rest of the labs. Only the
-  # shared root creates it on its own (D-079).
-  create_patch_agent_connection = false
 }

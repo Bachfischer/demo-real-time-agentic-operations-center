@@ -8,10 +8,8 @@ come from D-070).
 This test keeps those copies in step with the single source of truth in sql/ (the tables
 with whitespace normalized, the INSERTs and agents character for character, apart from lab
 6.2's endpoint, which is patch_agent_url), the labs' statements behind deploy_labs and the
-progress INSERT not, lab 6.2's connection also behind create_patch_agent_connection, which the
-shared root sets for the presenter's patch agent (D-079), the statements chained in the order
-they are created in, and the Real-Time Context Engine on patch_decisions once its table exists
-(D-070)."""
+progress INSERT not, the statements chained in the order they are created in, and the
+Real-Time Context Engine on patch_decisions once its table exists (D-070)."""
 
 import re
 import textwrap
@@ -227,35 +225,25 @@ def test_no_copied_lab_file_holds_a_terraform_template_sequence(sql_path):
     assert "${" not in text and "%{" not in text
 
 
-# Lab 6.2's connection is the one lab statement a root can ask for on its own (D-079): the shared
-# root creates it, to the presenter's patch agent, with the labs off. The team writes the tool.
-CONNECTION = "create_patch_agent_connection"
 _COUNT = re.compile(r"^  count += (.*)$", re.MULTILINE)
 
 
-@pytest.mark.parametrize("resource", [r for r, _ in COPIED_LAB_STATEMENTS if r != CONNECTION])
+@pytest.mark.parametrize("resource", [r for r, _ in COPIED_LAB_STATEMENTS])
 def test_each_lab_statement_runs_only_with_deploy_labs(resource):
-    """D-069: attendees write these statements themselves, so a workshop apply creates none."""
+    """D-069: attendees write these statements themselves, so a workshop apply creates none, lab
+    6.2's connection included, in a shared environment too (D-085)."""
     assert _COUNT.findall(_resource_bodies()[resource]) == ["var.deploy_labs ? 1 : 0"]
 
 
-def test_lab_6_2s_connection_runs_with_deploy_labs_or_on_its_own():
-    """D-079: in a shared environment the platform team's Terraform creates the connection to the
-    presenter's patch agent, with no other lab statement; the code-security team runs 6.2's
-    CREATE TOOL. The precondition on patch_agent_url covers both ways in."""
-    body = _resource_bodies()[CONNECTION]
-    assert _COUNT.findall(body) == ["var.deploy_labs || var.create_patch_agent_connection ? 1 : 0"]
-    assert 'condition     = var.patch_agent_url != ""' in body
+def test_lab_6_2s_connection_needs_a_patch_agent_url():
+    """D-070: with deploy_labs the connection must point somewhere, so the plan fails without
+    patch_agent_url."""
+    assert 'condition     = var.patch_agent_url != ""' in _resource_bodies()["create_patch_agent_connection"]
 
 
 def test_only_the_lab_statements_are_behind_deploy_labs():
     behind = {name for name, body in _resource_bodies().items() if "var.deploy_labs" in body}
     assert behind == {r for r, _ in COPIED_LAB_STATEMENTS}
-
-
-def test_only_the_connection_can_be_created_without_deploy_labs():
-    asked_for = {name for name, body in _resource_bodies().items() if "var.create_patch_agent_connection" in body}
-    assert asked_for == {CONNECTION}
 
 
 def test_the_progress_insert_runs_in_every_environment():

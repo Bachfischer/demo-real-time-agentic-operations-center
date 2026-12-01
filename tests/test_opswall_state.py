@@ -82,13 +82,25 @@ def _pos(t, now=NOW):
     return t - (now - CHART_SECONDS)
 
 
+MEDIAN_KEYS = ("medianTimeToDetect", "medianTimeToRemediate", "medianTimeToDetectText", "medianTimeToRemediateText")
+NO_MEDIANS = {"medianTimeToDetect": None, "medianTimeToRemediate": None,
+              "medianTimeToDetectText": "—", "medianTimeToRemediateText": "—"}
+
+
+def _medians(st, name, now=NOW):
+    """A use case's two medians, from its row of the score (D-081), by the name the page shows."""
+    row = next(r for r in st.snapshot(now=now)["score"]["rows"] if r["name"] == name)
+    return {k: row[k] for k in MEDIAN_KEYS}
+
+
 # --- plumbing -----------------------------------------------------------------
 
 
 def test_services_are_preseeded():
     snap = OpsWallState().snapshot(now=NOW)
-    # the wall's order, then the "Code security incidents" row, which is no service (D-070)
-    assert [s["name"] for s in snap["services"]] == ["web-gateway", "checkout", "payments", "Code security incidents"]
+    # the metric services, then the ticket service, then the "Code security incidents" row, which is
+    # no service (D-070): the page's 2x2 grid, in the score's order (D-081)
+    assert [s["name"] for s in snap["services"]] == ["web-gateway", "payments", "checkout", "Code security incidents"]
     names = {s["name"]: s for s in snap["services"]}
     assert names["checkout"]["status"] == "healthy"
     assert "maxReplicas" not in names["payments"]  # D-043: no ceiling
@@ -127,7 +139,7 @@ def test_unknown_service_is_silently_ignored():
     st.apply_answer_key({"service_name": "nope", "trace_id": "X"})
     _sample(st, "nope", NOW - 1)
     assert [s["name"] for s in st.snapshot(now=NOW)["services"]] == [
-        "web-gateway", "checkout", "payments", "Code security incidents"]
+        "web-gateway", "payments", "checkout", "Code security incidents"]
 
 
 # --- service_metrics samples (D-061) -------------------------------------------
@@ -390,7 +402,7 @@ def test_a_block_with_no_incident_is_a_false_alarm():
     s = _svc(st, "web-gateway")
     [block] = s["blocks"]
     assert block["incidentId"] is None
-    assert (s["issues"]["injected"], s["issues"]["detected"]) == (0, 0)  # the Issues panel ignores it
+    assert _medians(st, "web-gateway") == NO_MEDIANS  # in no median
 
 
 @pytest.mark.parametrize(("first_window_end", "owned"), [
@@ -459,25 +471,21 @@ def test_an_observe_answer_leaves_the_tile_healthy():
     assert _svc(st, "web-gateway", T0 + 30)["status"] == "healthy"
 
 
-# --- the Issues panel (D-068) ------------------------------------------------------
+# --- the medians on the score (D-081) ---------------------------------------------
 
 
-def test_each_service_counts_its_own_issues_over_the_last_10_minutes():
+def test_each_use_case_takes_its_own_medians_over_the_last_10_minutes():
     st = OpsWallState()
     # payments: a bad deploy detected 16 s after it started, answered 8 s later
     _incident(st, "payments", T0, T0 + 40)
     _health(st, "payments", T0 + 10, lat="HIGH")
     _decide(st, "payments", T0 + 10, at=T0 + 24)
-    issues = {s["name"]: s["issues"] for s in st.snapshot(now=NOW)["services"]}
-    assert issues["payments"] == {
-        "injected": 1, "detected": 1, "missed": 0,
+    assert _medians(st, "payments") == {
         "medianTimeToDetect": pytest.approx(16.0), "medianTimeToRemediate": pytest.approx(24.0),
         "medianTimeToDetectText": "16s", "medianTimeToRemediateText": "24s",
     }
-    nothing = {"injected": 0, "detected": 0, "missed": 0, "medianTimeToDetect": None, "medianTimeToRemediate": None,
-               "medianTimeToDetectText": "—", "medianTimeToRemediateText": "—"}
-    assert issues["web-gateway"] == nothing
-    assert issues["checkout"] == nothing
+    assert _medians(st, "web-gateway") == NO_MEDIANS
+    assert _medians(st, "checkout") == NO_MEDIANS
 
 
 def test_time_to_remediate_runs_from_the_incidents_start_to_its_answer():
@@ -492,13 +500,12 @@ def test_time_to_remediate_runs_from_the_incidents_start_to_its_answer():
     _health(st, "payments", T0 + 70, trf="LOW")
     _decide(st, "payments", T0 + 70, at=T0 + 88, action="INVESTIGATE_UPSTREAM", trigger="TRAFFIC_LOW",
             target=None)
-    # detected, not answered yet: counted, but in neither median
+    # detected, not answered yet: in neither median
     _incident(st, "payments", NOW - 20, iid="INC-C")
     _health(st, "payments", NOW - 10, lat="HIGH")
-    issues = _svc(st, "payments")["issues"]
-    assert (issues["injected"], issues["detected"], issues["missed"]) == (3, 3, 0)
-    assert issues["medianTimeToDetect"] == pytest.approx(21.0)
-    assert issues["medianTimeToRemediate"] == pytest.approx(31.0)
+    medians = _medians(st, "payments")
+    assert medians["medianTimeToDetect"] == pytest.approx(21.0)
+    assert medians["medianTimeToRemediate"] == pytest.approx(31.0)
 
 
 def _two_runs_on_one_incident(st):
@@ -520,7 +527,7 @@ def test_time_to_remediate_is_the_first_blocks_time_to_detect_plus_its_time_to_a
     s = _svc(st, "payments")
     [gt] = s["groundTruth"]
     assert gt["timeToDetect"] + gt["timeToAnswer"] == pytest.approx(45.0)
-    assert s["issues"]["medianTimeToRemediate"] == pytest.approx(45.0)
+    assert _medians(st, "payments")["medianTimeToRemediate"] == pytest.approx(45.0)
 
 
 def test_while_the_first_block_waits_unanswered_time_to_remediate_runs_to_the_first_answer():
@@ -531,10 +538,10 @@ def test_while_the_first_block_waits_unanswered_time_to_remediate_runs_to_the_fi
     s = _svc(st, "payments", now=T0 + 40)
     [gt] = s["groundTruth"]
     assert (gt["verdict"], gt["timeToDetect"], gt["timeToAnswer"]) == ("answered", pytest.approx(16.0), None)
-    assert s["issues"]["medianTimeToRemediate"] == pytest.approx(38.0)
+    assert _medians(st, "payments", now=T0 + 40)["medianTimeToRemediate"] == pytest.approx(38.0)
 
 
-def test_a_missed_incident_counts_as_missed_and_not_detected():
+def test_a_missed_incident_is_in_no_median():
     st = OpsWallState()
     _incident(st, "payments", T0, T0 + 40)
     # Flagged from the first window on and never answered. The run outlasts the incident, so at
@@ -543,19 +550,10 @@ def test_a_missed_incident_counts_as_missed_and_not_detected():
         _health(st, "payments", T0 + w, lat="HIGH")
     s = _svc(st, "payments", now=T0 + 80)
     assert s["groundTruth"][0]["verdict"] == "missed" and s["blocks"][0]["incidentId"] == "INC0001"
-    assert s["issues"] == {"injected": 1, "detected": 0, "missed": 1,
-                           "medianTimeToDetect": None, "medianTimeToRemediate": None,
-                           "medianTimeToDetectText": "—", "medianTimeToRemediateText": "—"}
+    assert _medians(st, "payments", now=T0 + 80) == NO_MEDIANS
 
 
-def test_an_open_incident_counts_as_injected_but_neither_detected_nor_missed():
-    st = OpsWallState()
-    _incident(st, "web-gateway", NOW - 5, incident_type="BAD_DEPLOY_ERRORS")
-    issues = _svc(st, "web-gateway")["issues"]
-    assert (issues["injected"], issues["detected"], issues["missed"]) == (1, 0, 0)
-
-
-def test_only_incidents_that_started_in_the_last_10_minutes_count():
+def test_only_incidents_that_started_in_the_last_10_minutes_count_in_the_medians():
     st = OpsWallState()
     # ended before the window
     _incident(st, "payments", NOW - 700, NOW - 660, iid="OLD")
@@ -563,18 +561,16 @@ def test_only_incidents_that_started_in_the_last_10_minutes_count():
     _incident(st, "payments", NOW - 610, NOW - 575, iid="EDGE")
     _health(st, "payments", NOW - 590, lat="HIGH")
     _decide(st, "payments", NOW - 590, at=NOW - 580)
-    # started in the window: counted
+    # started in the window, but missed
     _incident(st, "payments", T0, T0 + 40, incident_type="UPSTREAM_DROP", iid="IN")
     s = _svc(st, "payments")
     assert [g["incidentId"] for g in s["groundTruth"]] == ["IN"]  # the one on the 2-minute chart
-    assert s["issues"] == {"injected": 1, "detected": 0, "missed": 1,
-                           "medianTimeToDetect": None, "medianTimeToRemediate": None,
-                           "medianTimeToDetectText": "—", "medianTimeToRemediateText": "—"}
+    assert _medians(st, "payments") == NO_MEDIANS  # EDGE was answered, but started too early
 
 
 def test_the_snapshot_has_no_global_summary():
-    # The Issues panels replace the summary table (D-068). The score under the rows, false alarms
-    # included, is progress's count, which Flink keeps, not the wall's (D-076).
+    # No summary table (D-068). The score under the rows, false alarms included, is progress's
+    # count, which Flink keeps, not the wall's (D-076); only its medians are the wall's (D-081).
     st = OpsWallState()
     _incident(st, "payments", T0, T0 + 40)
     _health(st, "payments", T0 + 10, lat="HIGH")
@@ -582,24 +578,38 @@ def test_the_snapshot_has_no_global_summary():
     assert "summary" not in st.snapshot(now=NOW)
 
 
-def test_checkouts_panel_counts_tickets_and_never_incidents():
+def test_checkouts_medians_come_from_tickets_and_never_incidents():
     st = OpsWallState()
     _incident(st, "checkout", T0, T0 + 40)  # never happens (D-068): checkout's numbers come from tickets
-    assert _svc(st, "checkout")["issues"] == {"injected": 0, "detected": 0, "missed": 0,
-                                              "medianTimeToDetect": None, "medianTimeToRemediate": None,
-                                              "medianTimeToDetectText": "—", "medianTimeToRemediateText": "—"}
+    assert _medians(st, "checkout") == NO_MEDIANS
 
 
-def test_the_issues_durations_come_in_words_as_the_design_writes_them():
+def test_the_medians_come_in_words_as_the_design_writes_them():
     st = OpsWallState()
     _story(st, "A", NOW - 300, verdict="HIGH", verdict_after=65, answer_after=130)
-    issues = _row(st)["issues"]
-    assert (issues["medianTimeToDetectText"], issues["medianTimeToRemediateText"]) == ("1m 05s", "2m 10s")
+    medians = _medians(st, "checkout")
+    assert (medians["medianTimeToDetectText"], medians["medianTimeToRemediateText"]) == ("1m 05s", "2m 10s")
     _story(st, "B", NOW - 200, verdict="HIGH", verdict_after=4, answer_after=10)
-    issues = _row(st)["issues"]  # medians of 65 and 4, 130 and 10: a half rounds up, as the page did
-    assert (issues["medianTimeToDetectText"], issues["medianTimeToRemediateText"]) == ("35s", "1m 10s")
+    medians = _medians(st, "checkout")  # medians of 65 and 4, 130 and 10: a half rounds up, as the page did
+    assert (medians["medianTimeToDetectText"], medians["medianTimeToRemediateText"]) == ("35s", "1m 10s")
     _story(st, "C", NOW - 100, verdict="HIGH", verdict_after=4.5)
-    assert _row(st)["issues"]["medianTimeToDetectText"] == "5s"  # 4.5, the middle of 4, 4.5 and 65
+    assert _medians(st, "checkout")["medianTimeToDetectText"] == "5s"  # 4.5, the middle of 4, 4.5 and 65
+
+
+def test_the_totals_medians_pool_every_use_cases_times():
+    # The scoreboard's headline tiles (D-083): one median over all the use cases' times, not a
+    # median of their medians.
+    st = OpsWallState()
+    _incident(st, "payments", T0, T0 + 40)  # detected after 16 s, remediated after 24 s
+    _health(st, "payments", T0 + 10, lat="HIGH")
+    _decide(st, "payments", T0 + 10, at=T0 + 24)
+    _story(st, "A", NOW - 300, verdict="HIGH", verdict_after=4, answer_after=10)
+    _story(st, "B", NOW - 200, verdict="HIGH", verdict_after=6, answer_after=90)
+    assert _medians(st, "checkout")["medianTimeToDetect"] == pytest.approx(5.0)
+    assert {k: _score(st)["total"][k] for k in MEDIAN_KEYS} == {
+        "medianTimeToDetect": pytest.approx(6.0), "medianTimeToRemediate": pytest.approx(24.0),  # of 16, 4, 6 and 24, 10, 90
+        "medianTimeToDetectText": "6s", "medianTimeToRemediateText": "24s",
+    }
 
 
 # --- trim --------------------------------------------------------------------
@@ -678,11 +688,11 @@ def test_each_metric_row_names_its_charts():
 
 def test_checkouts_row_carries_what_a_ticket_row_draws_and_nothing_of_a_metric_row():
     # D-068: checkout produces tickets, not metrics: no charts, samples, deploys, blocks or
-    # incidents, only its header, its Issues panel, the sources, the list and the timeline.
+    # incidents, only its header, the sources, the list and the timeline.
     st = OpsWallState()
     _health(st, "payments", NOW - 10, lat="HIGH")
     s = _svc(st, "checkout")
-    assert set(s) == {"name", "row", "status", "statusText", "issues", "sources", "tickets",
+    assert set(s) == {"name", "row", "status", "statusText", "sources", "tickets",
                       "marks", "runs", "lanes", "openP1"}
     assert (s["status"], s["statusText"]) == ("healthy", "Healthy")
 
@@ -794,14 +804,15 @@ def test_the_threshold_line_is_lab_2_2s_rule():
 # --- the 2-minute charts and web-gateway's Releases list (D-068) -----------------------
 
 
-def test_the_charts_show_the_last_2_minutes_and_the_issues_panel_the_last_10():
+def test_the_charts_show_the_last_2_minutes_and_the_medians_the_last_10():
     st = OpsWallState()
     assert st.snapshot(now=NOW)["chartSeconds"] == CHART_SECONDS == 120
-    for iid, start in (("OLD", NOW - 300), ("NEW", NOW - 60)):  # both answered, one off the chart
+    # both answered, one off the chart; NEW 10 s more slowly
+    for iid, start, answer in (("OLD", NOW - 300, ANSWER), ("NEW", NOW - 60, ANSWER + 10)):
         _incident(st, "payments", start, start + 35, incident_type="UPSTREAM_DROP", iid=iid)
         _health(st, "payments", start + 10, trf="LOW")
         _health(st, "payments", start + 20)  # back to normal: the run ends
-        _decide(st, "payments", start + 10, at=start + 10 + DETECT + ANSWER, action="INVESTIGATE_UPSTREAM",
+        _decide(st, "payments", start + 10, at=start + 10 + DETECT + answer, action="INVESTIGATE_UPSTREAM",
                 trigger="TRAFFIC_LOW")
     _sample(st, "payments", NOW - 130.001, traffic=1)
     _sample(st, "payments", NOW - 1.001, traffic=2)
@@ -813,7 +824,7 @@ def test_the_charts_show_the_last_2_minutes_and_the_issues_panel_the_last_10():
     assert [b["incidentId"] for b in s["blocks"]] == ["NEW"]
     assert s["groundTruth"][0]["start"] == pytest.approx(60)
     assert [m["traffic"] for m in s["metrics"]] == [2]
-    assert (s["issues"]["injected"], s["issues"]["detected"]) == (2, 2)
+    assert _medians(st, "payments")["medianTimeToRemediate"] == pytest.approx(29.0)  # 24 and 34: both count
     assert [(d["version"], d["t"]) for d in _svc(st, "web-gateway")["deploys"]] == [("3.4.4", pytest.approx(70))]
 
 
@@ -1186,21 +1197,20 @@ def _story(st, tid, t, truth="HIGH", priority="P1", verdict=None, verdict_after=
         _respond(st, tid, at=t + answer_after, t=t)
 
 
-def test_checkouts_issues_count_the_really_high_p1_tickets_of_the_last_10_minutes():
+def test_checkouts_medians_take_the_really_high_p1_tickets_of_the_last_10_minutes():
     st = OpsWallState()
     _story(st, "A", NOW - 300, verdict="HIGH", verdict_after=4, answer_after=10)
     _story(st, "B", NOW - 250, verdict="HIGH", verdict_after=6, answer_after=20)
     _story(st, "J", NOW - 200, verdict="HIGH", verdict_after=8)                 # detected, not answered yet
     _story(st, "K", NOW - 50, verdict="HIGH", verdict_after=40)                 # detected late: still detected
-    _story(st, "C", NOW - 150, verdict="LOW", verdict_after=3)                  # missed
-    _story(st, "D", NOW - 140, verdict="INVALID", verdict_after=3)              # missed
-    _story(st, "E", NOW - 31)                                                   # no verdict after 30 s: missed
-    _story(st, "F", NOW - 29)                                                   # no verdict yet: injected only
+    _story(st, "C", NOW - 150, verdict="LOW", verdict_after=3)                  # missed: in neither median
+    _story(st, "D", NOW - 140, verdict="INVALID", verdict_after=3)              # missed: in neither median
+    _story(st, "E", NOW - 31)                                                   # no verdict after 30 s
+    _story(st, "F", NOW - 29)                                                   # no verdict yet
     _story(st, "G", NOW - 100, truth="LOW", verdict="HIGH", verdict_after=3, answer_after=9)  # left to evaluate
     _story(st, "H", NOW - 90, truth="LOW", priority="P2")
     _story(st, "I", NOW - 601, verdict="HIGH", verdict_after=4, answer_after=10)  # created before the window
-    assert _row(st)["issues"] == {
-        "injected": 8, "detected": 4, "missed": 3,
+    assert _medians(st, "checkout") == {
         "medianTimeToDetect": pytest.approx(7.0),       # 4, 6, 8, 40: ticket -> HIGH verdict
         "medianTimeToRemediate": pytest.approx(15.0),   # 10, 20: ticket -> the responder's action
         "medianTimeToDetectText": "7s", "medianTimeToRemediateText": "15s",
@@ -1226,9 +1236,9 @@ def test_a_ticket_fills_in_from_its_five_records_in_any_order():
                                              "subject": "Subject of ZD-48215", "eventTime": pytest.approx(TK)}]
         assert [(r["label"], r["reason"]) for r in row["runs"]] == [
             ("High in 4s", "Many customers cannot pay."), ("Scale out in 6s", "Checkout times out under the sale.")]
-        assert row["issues"] == {"injected": 1, "detected": 1, "missed": 0,
-                                 "medianTimeToDetect": pytest.approx(5.0), "medianTimeToRemediate": pytest.approx(11.0),
-                                 "medianTimeToDetectText": "5s", "medianTimeToRemediateText": "11s"}
+        assert _medians(st, "checkout") == {
+            "medianTimeToDetect": pytest.approx(5.0), "medianTimeToRemediate": pytest.approx(11.0),
+            "medianTimeToDetectText": "5s", "medianTimeToRemediateText": "11s"}
 
 
 def test_p2_and_p3_tickets_are_listed_and_marked_but_get_no_runs():
@@ -1239,21 +1249,20 @@ def test_p2_and_p3_tickets_are_listed_and_marked_but_get_no_runs():
     row = _row(st)
     assert [t["priority"] for t in row["tickets"]["newest"]] == ["P3", "P2"]
     assert [m["priority"] for m in row["marks"]] == ["P2", "P3"]
-    assert row["runs"] == [] and row["issues"]["injected"] == 0
+    assert row["runs"] == []
 
 
 def test_a_p1_without_an_answer_key_record_is_low_until_its_record_comes():
     # D-076: only a truly HIGH ticket has an answer_key record, so the wall reads a ticket without
     # one as LOW at once. ops-sim writes the record on the ticket's own tick, and nothing on the
-    # page shows LOW, so the Issues panel simply counts the ticket once its record has come.
+    # page shows LOW, so the medians simply take the ticket once its record has come.
     st = OpsWallState()
     _ticket(st, "ZD-48215", TK)
     _p1(st, "ZD-48215", at=TK + 1)
     _triage(st, "ZD-48215", at=TK + 4)
-    assert _row(st)["issues"]["injected"] == 0
+    assert _medians(st, "checkout")["medianTimeToDetect"] is None
     _truth(st, "ZD-48215")
-    issues = _row(st)["issues"]
-    assert (issues["injected"], issues["detected"], issues["missed"]) == (1, 1, 0)
+    assert _medians(st, "checkout")["medianTimeToDetect"] == pytest.approx(4.0)
 
 
 def test_a_ticket_decision_stays_out_of_the_metric_rows():
@@ -1269,7 +1278,7 @@ def test_a_ticket_decision_stays_out_of_the_metric_rows():
     _respond(st, "INC0041872", at=T0 + 19, action="SCALE_OUT", t=T0 + 10)
     after = _svc(st, "payments", T0 + 20)
     assert after["blocks"] == before["blocks"] and after["blocks"][0]["open"] is True
-    assert (after["status"], after["issues"]) == ("anomaly", before["issues"])
+    assert after["status"] == "anomaly" and _medians(st, "payments", T0 + 20) == NO_MEDIANS
     assert _svc(st, "payments", T0 + 140)["status"] == "healthy"  # no fix shown, even once the block is gone
     checkout = _svc(st, "checkout", T0 + 20)
     assert "blocks" not in checkout and checkout["status"] == "healthy"  # a ticket row draws no metric block
@@ -1297,7 +1306,7 @@ def test_time_to_remediate_counts_any_action():
     st = OpsWallState()
     _story(st, "A", NOW - 100, verdict="HIGH", verdict_after=4)
     _respond(st, "A", at=NOW - 100 + 9, action="INVALID", t=NOW - 100)
-    assert _row(st)["issues"]["medianTimeToRemediate"] == pytest.approx(9.0)
+    assert _medians(st, "checkout")["medianTimeToRemediate"] == pytest.approx(9.0)
 
 
 # --- checkout's timeline on the security row's design (checkout's issue 13): each run says the
@@ -1351,7 +1360,7 @@ def test_an_open_run_has_no_tone_and_one_that_got_no_answer_is_bad():
 
 def test_the_tone_says_the_outcome_not_whether_it_was_right():
     # A really-LOW ticket the classifier called HIGH, and a wrong action: both still read green.
-    # Right and wrong are the Issues panel's and evaluate's (spec decision 36).
+    # Right and wrong are the score's and evaluate's (spec decision 36).
     st = OpsWallState()
     _story(st, "ZD-48215", TK, truth="LOW", verdict="HIGH", verdict_after=4)
     _respond(st, "ZD-48215", at=TK + 9, action="ROLLBACK")
@@ -1533,15 +1542,13 @@ def _sec(st, now=NOW):
 def test_the_security_row_comes_after_the_three_services_and_is_no_service():
     snap = OpsWallState().snapshot(now=NOW)
     assert [(s["name"], s["row"]) for s in snap["services"]] == [
-        ("web-gateway", "releases"), ("checkout", "tickets"), ("payments", "windows"), (SECURITY, "security")]
+        ("web-gateway", "releases"), ("payments", "windows"), ("checkout", "tickets"), (SECURITY, "security")]
     row = snap["services"][-1]
-    assert set(row) == {"name", "row", "status", "statusText", "issues", "findings", "marks", "runs", "lanes",
+    assert set(row) == {"name", "row", "status", "statusText", "findings", "marks", "runs", "lanes",
                         "openCriticals"}
     assert (row["status"], row["statusText"], row["openCriticals"]) == ("healthy", "Healthy", 0)
     assert (row["findings"], row["marks"], row["runs"]) == ({"scanned": 0, "newest": []}, [], [])
-    assert row["issues"] == {"injected": 0, "detected": 0, "missed": 0, "medianTimeToDetect": None,
-                             "medianTimeToRemediate": None, "medianTimeToDetectText": "—",
-                             "medianTimeToRemediateText": "—"}
+    assert {k: snap["score"]["rows"][-1][k] for k in MEDIAN_KEYS} == NO_MEDIANS  # its score row, last too
 
 
 def test_a_patch_is_our_closed_bar_hatched_while_it_waits_with_the_external_bar_inside_it():
@@ -1614,12 +1621,12 @@ def test_a_failed_patch_and_an_invalid_answer_read_their_words(action, status, r
 
 
 @pytest.mark.parametrize("truth", ["PATCH", "DISMISS"])
-def test_a_stopped_patch_agent_reads_patch_agent_unreachable_in_red_and_is_a_miss(truth):
+def test_a_stopped_patch_agent_reads_patch_agent_unreachable_in_red(truth):
     # Issue 02's step 5: Flink fetches the agent card on every call, so a stopped patch agent
     # fails the whole agent call before the model answers, and lab 6.4 writes INVALID and N/A,
     # not FAILED (issue 07), whatever the finding called for. The user's decision (the code
-    # review, S-c1): such an INVALID reads "Patch agent unreachable", red like FAILED, and is
-    # still a miss. It draws no external bar.
+    # review, S-c1): such an INVALID reads "Patch agent unreachable", red like FAILED. It draws no
+    # external bar, and nothing was patched, so it has no time to patch.
     st = OpsWallState()
     _scan(st, "SCAN-000126")
     _cve_truth(st, "SCAN-000126", truth)
@@ -1632,10 +1639,10 @@ def test_a_stopped_patch_agent_reads_patch_agent_unreachable_in_red_and_is_a_mis
     assert run["outcomeText"] == "The patch agent could not be reached, so no decision came back."
     assert run["tone"] == "bad"
     assert (run["commit"], run["waitFrom"], run["waitTo"]) == (None, None, None)
-    assert (row["issues"]["injected"], row["issues"]["detected"], row["issues"]["missed"]) == (1, 0, 1)
+    assert _medians(st, SECURITY)["medianTimeToRemediate"] is None
 
 
-def test_a_patch_agent_behind_a_dead_tunnel_reads_patch_agent_unreachable_and_is_a_miss():
+def test_a_patch_agent_behind_a_dead_tunnel_reads_patch_agent_unreachable():
     # Issue 12's live run (2026-11-27): with the tunnel gone, the running lab 6.4 INSERT did not
     # fail at the agent card as issue 02's one-off SELECT did. The model got the tool's error and
     # answered PATCH with no commit, so lab 6.4 wrote PATCH and FAILED. The decision was the one
@@ -1651,7 +1658,7 @@ def test_a_patch_agent_behind_a_dead_tunnel_reads_patch_agent_unreachable_and_is
     assert (run["label"], run["unreachable"], run["action"]) == ("Patch agent unreachable", True, "PATCH")
     assert run["outcomeText"] == "Action: Patch. No commit came back."
     assert run["tone"] == "bad"  # the action was PATCH, but nothing was patched
-    assert (row["issues"]["injected"], row["issues"]["detected"], row["issues"]["missed"]) == (1, 0, 1)
+    assert _medians(st, SECURITY)["medianTimeToRemediate"] is None  # so it has no time to patch
 
 
 def test_with_no_decision_our_bar_works_for_60_s_then_reads_no_answer():
@@ -1893,7 +1900,7 @@ def _cve_story(st, fid, t, truth="PATCH", score=9.6, action=None, decided_after=
                         started=started, finished=finished, t=t)
 
 
-def test_the_issues_panel_scores_the_critical_findings_of_the_last_10_minutes_against_the_answer_key():
+def test_the_security_medians_take_the_critical_findings_of_the_last_10_minutes_with_an_answer_key():
     st = OpsWallState()
     _cve_story(st, "A", NOW - 300, action="PATCH", decided_after=12, finished_after=9)      # right
     _cve_story(st, "B", NOW - 280, truth="DISMISS", action="DISMISS", decided_after=6)      # right
@@ -1908,18 +1915,16 @@ def test_the_issues_panel_scores_the_critical_findings_of_the_last_10_minutes_ag
     _cve_story(st, "K", NOW - 61, routed=False)         # never routed: missed 60 s after the finding
     _cve_story(st, "H", NOW - 100, truth=None, score=7.5)                                   # not critical
     _cve_story(st, "I", NOW - 601, action="PATCH", decided_after=12, finished_after=9)      # before the window
-    assert _sec(st)["issues"] == {
-        "injected": 10, "detected": 4, "missed": 5,
+    assert _medians(st, SECURITY) == {
         "medianTimeToDetect": pytest.approx(10.0),      # 2, 6, 8, 10, 12, 20, 40: the finding -> the decision
         "medianTimeToRemediate": pytest.approx(12.0),   # 9, 15: the finding -> the patch's finish, PATCHED only
         "medianTimeToDetectText": "10s", "medianTimeToRemediateText": "12s",
     }
 
 
-def test_a_right_decision_that_comes_after_60_s_is_a_miss():
-    # Spec 26: missed is wrong, INVALID, or none within 60 s. Our bar gives up 60 s after lab 6.1's
-    # record, so a decision after that is a miss however right it is; checkout's rule would have
-    # counted it as detected (the code review, S-c3).
+def test_the_security_medians_count_the_late_decisions_too():
+    # Our bar gives up 60 s after lab 6.1's record, but the medians still time a decision that
+    # comes after that: that is how long it took.
     st = OpsWallState()
     _cve_story(st, "A", NOW - 300, action="PATCH", decided_after=61, finished_after=9)    # 60 s after 6.1: in time
     _cve_story(st, "B", NOW - 280, truth="DISMISS", action="DISMISS", decided_after=61.5)  # 60.5 s after it: late
@@ -1927,11 +1932,9 @@ def test_a_right_decision_that_comes_after_60_s_is_a_miss():
     _cve_story(st, "D", NOW - 240, action="DISMISS", decided_after=70)                    # wrong and late: one miss
     # never routed: the 60 s run from the finding, as for one never decided
     _cve_story(st, "E", NOW - 220, truth="DISMISS", action="DISMISS", decided_after=60.5, routed=False)
-    issues = _sec(st)["issues"]
-    assert (issues["injected"], issues["detected"], issues["missed"]) == (5, 1, 4)
-    # The times still count the late decisions: that is how long they took.
-    assert issues["medianTimeToDetect"] == pytest.approx(61.5)     # 60.5, 61, 61.5, 70, 90
-    assert issues["medianTimeToRemediate"] == pytest.approx(9.0)   # A and C, both patched
+    medians = _medians(st, SECURITY)
+    assert medians["medianTimeToDetect"] == pytest.approx(61.5)     # 60.5, 61, 61.5, 70, 90
+    assert medians["medianTimeToRemediate"] == pytest.approx(9.0)   # A and C, both patched
 
 
 def test_a_finding_fills_in_from_its_four_records_in_any_order():
@@ -1951,8 +1954,9 @@ def test_a_finding_fills_in_from_its_four_records_in_any_order():
         assert [f["id"] for f in row["findings"]["newest"]] == ["SCAN-000180"]
         assert [(r["lane"], r["label"]) for r in row["runs"]] == [("security-agent", "Patched in 11s"),
                                                                   ("external", f"{COMMIT} in 6s")]
-        assert (row["issues"]["detected"], row["issues"]["medianTimeToDetect"],
-                row["issues"]["medianTimeToRemediate"]) == (1, pytest.approx(12.0), pytest.approx(9.0))
+        medians = _medians(st, SECURITY)
+        assert (medians["medianTimeToDetect"], medians["medianTimeToRemediate"]) == (
+            pytest.approx(12.0), pytest.approx(9.0))
 
 
 def test_a_record_written_twice_keeps_its_first_kafka_timestamp_and_the_scan_its_first_fields():
@@ -2044,7 +2048,9 @@ def test_the_security_row_leaves_the_three_service_rows_as_they_were():
     _cve_story(st, "SCAN-000201", NOW - 40)
     after = st.snapshot(now=NOW)
     assert after["services"][:3] == before["services"][:3]
-    assert {k: v for k, v in after.items() if k != "services"} == {k: v for k, v in before.items() if k != "services"}
+    assert after["score"]["rows"][:3] == before["score"]["rows"][:3]  # only the security row's medians move
+    rest = ("services", "score")
+    assert {k: v for k, v in after.items() if k not in rest} == {k: v for k, v in before.items() if k not in rest}
 
 
 def test_checkouts_new_fields_leave_the_security_row_and_the_service_rows_as_they_were():
@@ -2080,15 +2086,17 @@ def test_each_answer_key_record_reaches_its_incident_ticket_or_finding_by_its_se
     _incident(st, "payments", T0, T0 + 40, incident_type="UPSTREAM_DROP", iid="INC0041872")
     _ticket(st, "INC0041872", TK, source=SN)
     _truth(st, "INC0041872")
+    _triage(st, "INC0041872", at=TK + 4)
     _scan(st, "SCAN-000001")
     _cve_truth(st, "SCAN-000001", "DISMISS")
+    _dismissed(st, "SCAN-000001", at=FT + 8)
     payments = _svc(st, "payments")
     [gt] = payments["groundTruth"]
     assert (gt["incidentId"], gt["type"], gt["metric"], gt["open"]) == ("INC0041872", "UPSTREAM_DROP", "traffic", False)
-    assert payments["issues"]["injected"] == 1
     assert _svc(st, "web-gateway")["groundTruth"] == []
-    assert _row(st)["issues"]["injected"] == 1  # the ticket is truly HIGH
-    assert _sec(st)["issues"]["injected"] == 1  # and the finding is scored against its DISMISS
+    # the ticket is truly HIGH, so its verdict is timed, and so is the decision on the finding
+    assert _medians(st, "checkout")["medianTimeToDetect"] == pytest.approx(4.0)
+    assert _medians(st, SECURITY)["medianTimeToDetect"] == pytest.approx(8.0)
 
 
 # --- a reset deletes decisions: the three decision tables are upsert tables (D-076) -----------
@@ -2107,13 +2115,15 @@ def test_a_deleted_decision_reopens_its_block_and_the_replay_closes_it_like_a_fi
     s = _svc(st, "payments", T0 + 30)
     [block] = s["blocks"]
     assert (block["open"], block["end"], s["status"]) == (False, pytest.approx(_pos(T0 + 24, T0 + 30)), "remediated")
-    assert s["groundTruth"][0]["verdict"] == "answered" and s["issues"]["medianTimeToRemediate"] == pytest.approx(24)
+    assert s["groundTruth"][0]["verdict"] == "answered"
+    assert _medians(st, "payments", T0 + 30)["medianTimeToRemediate"] == pytest.approx(24)
 
     st.delete_decision({"window_end": _dt(T0 + 10), "service_name": "payments"})  # a decoded key
     s = _svc(st, "payments", T0 + 30)
     [block] = s["blocks"]
     assert (block["open"], block["action"], block["decisionCount"], s["status"]) == (True, None, 0, "anomaly")
-    assert s["groundTruth"][0]["verdict"] == "pending" and s["issues"]["medianTimeToRemediate"] is None
+    assert s["groundTruth"][0]["verdict"] == "pending"
+    assert _medians(st, "payments", T0 + 30)["medianTimeToRemediate"] is None
 
     _decide(st, "payments", T0 + 10, at=T0 + 45, action="OBSERVE", target=None)  # the replay
     s = _svc(st, "payments", T0 + 50)
@@ -2157,21 +2167,23 @@ def test_a_deleted_ticket_answer_reopens_the_responder_run_and_the_replay_counts
     _story(st, "ZD-48215", TK, verdict="HIGH", verdict_after=5, answer_after=11)
     row = _row(st, now=TK + 20)
     assert [r["label"] for r in row["runs"]] == ["High in 4s", "Scale out in 6s"]  # lab 5.1's record at TK + 1
-    assert row["issues"]["medianTimeToRemediate"] == pytest.approx(11.0)
+    assert _medians(st, "checkout", TK + 20)["medianTimeToRemediate"] == pytest.approx(11.0)
 
     st.delete_ticket_decision({"event_time": _dt(TK), "ticket_id": "ZD-48215"})  # a decoded key
     row = _row(st, now=TK + 20)
     classifier, responder = row["runs"]
     assert classifier["label"] == "High in 4s" and [t["id"] for t in row["tickets"]["newest"]] == ["ZD-48215"]
     assert (responder["open"], responder["label"], responder["reason"]) == (True, "Working 15s", None)
-    assert row["openP1"] == 1 and row["issues"]["detected"] == 1 and row["issues"]["medianTimeToRemediate"] is None
+    assert row["openP1"] == 1
+    medians = _medians(st, "checkout", TK + 20)
+    assert (medians["medianTimeToDetect"], medians["medianTimeToRemediate"]) == (pytest.approx(5.0), None)
     assert _row(st, now=TK + 36)["runs"][1]["label"] == "No answer"  # 30 s after the verdict
 
     _respond(st, "ZD-48215", at=TK + 40, action="ROLLBACK", reason="A release went out.")  # the replay
     responder = _row(st, now=TK + 50)["runs"][1]
     assert (responder["open"], responder["label"], responder["reason"]) == (False, "Roll back in 35s",
                                                                             "A release went out.")
-    assert _row(st, now=TK + 50)["issues"]["medianTimeToRemediate"] == pytest.approx(40.0)
+    assert _medians(st, "checkout", TK + 50)["medianTimeToRemediate"] == pytest.approx(40.0)
 
 
 def test_a_deleted_patch_decision_reopens_our_run_drops_the_external_bar_and_the_replay_counts_afresh():
@@ -2190,13 +2202,13 @@ def test_a_deleted_patch_decision_reopens_our_run_drops_the_external_bar_and_the
     [ours] = row["runs"]  # the external bar is gone with the patch it came from
     assert (ours["open"], ours["label"], ours["commit"], ours["patchStatus"]) == (True, "Working 19s", None, None)
     assert (row["status"], row["openCriticals"]) == ("working", 1)
-    assert row["issues"]["detected"] == 0 and row["issues"]["missed"] == 0  # waiting again, within its 60 s
+    assert _medians(st, SECURITY, FT + 20) == NO_MEDIANS  # waiting again, within its 60 s
     assert [f["id"] for f in row["findings"]["newest"]] == ["SCAN-000180"]
 
     _patched(st, "SCAN-000180", at=FT + 30, started=FT + 20, finished=FT + 27)  # the replay
     row = _sec(st, now=FT + 40)
     assert [r["label"] for r in row["runs"]] == ["Patched in 29s", f"{COMMIT} in 7s"]
-    assert (row["issues"]["detected"], row["issues"]["medianTimeToDetect"]) == (1, pytest.approx(30.0))
+    assert _medians(st, SECURITY, FT + 40)["medianTimeToDetect"] == pytest.approx(30.0)
 
 
 def test_a_tombstone_for_a_decision_the_wall_never_had_changes_nothing():
@@ -2233,9 +2245,9 @@ def test_the_score_has_a_row_per_use_case_in_order_with_its_name_and_zeros_befor
     st = OpsWallState()
     snap = st.snapshot(now=NOW)
     score = snap["score"]
-    assert score["rows"] == [{"name": name, **ZEROS}
+    assert score["rows"] == [{"name": name, **ZEROS, **NO_MEDIANS}
                              for name in ("web-gateway", "payments", "checkout", "Code security incidents")]
-    assert score["total"] == ZEROS
+    assert score["total"] == {**ZEROS, **NO_MEDIANS}
     # The rows' own names: the page holds none (D-068), and code-security is the security row.
     assert {r["name"] for r in score["rows"]} == {s["name"] for s in snap["services"]}
 
@@ -2247,12 +2259,13 @@ def test_a_progress_record_sets_its_use_cases_counts_and_the_latest_record_wins(
     _progress(st, "web-gateway", 213, 210, 1, 0)  # the INSERT rewrote the row: no first record kept
     rows = {r["name"]: r for r in _score(st)["rows"]}
     assert rows["web-gateway"] == {"name": "web-gateway", "anomalies": 213, "correct": 210, "wrongAction": 1,
-                                   "falseAlarms": 0}
+                                   "falseAlarms": 0, **NO_MEDIANS}
     assert rows["Code security incidents"] == {"name": "Code security incidents", "anomalies": 7, "correct": 5,
-                                               "wrongAction": 1, "falseAlarms": 2}
-    assert (rows["payments"], rows["checkout"]) == ({"name": "payments", **ZEROS}, {"name": "checkout", **ZEROS})
+                                               "wrongAction": 1, "falseAlarms": 2, **NO_MEDIANS}
+    assert (rows["payments"], rows["checkout"]) == ({"name": "payments", **ZEROS, **NO_MEDIANS},
+                                                    {"name": "checkout", **ZEROS, **NO_MEDIANS})
     _progress(st, "web-gateway", 213)  # a reset's tombstones took the decisions back out
-    assert _score(st)["rows"][0] == {"name": "web-gateway", **ZEROS, "anomalies": 213}
+    assert _score(st)["rows"][0] == {"name": "web-gateway", **ZEROS, "anomalies": 213, **NO_MEDIANS}
 
 
 def test_the_total_adds_up_the_four_rows():
@@ -2261,7 +2274,8 @@ def test_the_total_adds_up_the_four_rows():
     _progress(st, "payments", 40, 36, 3, 4)
     _progress(st, "checkout", 25, 24, 1, 2)
     _progress(st, "code-security", 7, 5, 1, 2)
-    assert _score(st)["total"] == {"anomalies": 284, "correct": 274, "wrongAction": 6, "falseAlarms": 8}
+    assert _score(st)["total"] == {"anomalies": 284, "correct": 274, "wrongAction": 6, "falseAlarms": 8,
+                                   **NO_MEDIANS}
 
 
 def test_a_progress_tombstone_zeroes_its_use_case_and_a_later_record_counts_again():
@@ -2270,11 +2284,11 @@ def test_a_progress_tombstone_zeroes_its_use_case_and_a_later_record_counts_agai
     _progress(st, "checkout", 25, 24, 1, 2)
     st.delete_progress({"service_name": "payments"})  # a decoded key
     score = _score(st)
-    assert score["rows"][1] == {"name": "payments", **ZEROS}
+    assert score["rows"][1] == {"name": "payments", **ZEROS, **NO_MEDIANS}
     assert score["rows"][2]["anomalies"] == 25 and score["total"]["anomalies"] == 25
     _progress(st, "payments", 1, 1)
     assert _score(st)["rows"][1] == {"name": "payments", "anomalies": 1, "correct": 1, "wrongAction": 0,
-                                     "falseAlarms": 0}
+                                     "falseAlarms": 0, **NO_MEDIANS}
 
 
 def test_progress_for_no_use_case_of_the_table_changes_nothing():
@@ -2293,6 +2307,6 @@ def test_trim_leaves_the_score_alone_and_the_score_leaves_the_rows_alone():
     st = OpsWallState()
     rows_before = st.snapshot(now=NOW)["services"]
     _progress(st, "web-gateway", 212, 209, 1, 0)
-    assert st.snapshot(now=NOW)["services"] == rows_before  # the Issues panels are their own count
+    assert st.snapshot(now=NOW)["services"] == rows_before  # progress reaches the score alone
     st.trim(NOW + HISTORY_SECONDS * 10)
     assert _score(st, now=NOW + HISTORY_SECONDS * 10)["rows"][0]["anomalies"] == 212

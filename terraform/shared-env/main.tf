@@ -8,7 +8,7 @@
 # team gets its own pool, RIVER-OOPS-DEMO-<team>-pool, for its own statements, and every
 # participant gets EnvironmentAdmin on the environment.
 #
-# The per-developer root (../main.tf) gives each person their own environment, named after
+# The per-developer root (../per-developer) gives each person their own environment, named after
 # their email. This root makes one, named as given, and has its own state and tfvars. Each
 # team takes a use case, and each use case has its own output tables and its own row in
 # progress, so one set of tables serves every team. Every participant can see and change every
