@@ -73,16 +73,3 @@ variable "csp_hosted_model" {
   type        = string
   default     = "anthropic.claude-sonnet-4-6"
 }
-
-variable "patch_agent_url" {
-  description = "The URL of the tunnel in front of the presenter's `uv run patch-agent`, started before the apply (README, step 2). Set, it adds lab 6.2's connection, patch_agent_connection, pointing at it: the code-security team then runs only 6.2's CREATE TOOL (D-079). Empty, there is no connection, and a later apply with the URL adds it."
-  type        = string
-  default     = ""
-
-  # The per-developer root's validation (../variables.tf): Flink adds the agent card's path
-  # (/.well-known/agent-card.json) to the endpoint.
-  validation {
-    condition     = var.patch_agent_url == "" || (can(regex("^https?://[^\\s']+$", var.patch_agent_url)) && !endswith(var.patch_agent_url, "/"))
-    error_message = "patch_agent_url must be a URL with its scheme and no trailing slash, as the tunnel prints it (e.g. https://example.trycloudflare.com)."
-  }
-}

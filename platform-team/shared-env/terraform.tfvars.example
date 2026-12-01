@@ -31,15 +31,6 @@ teams = [
   "team-3",
 ]
 
-# Lab 6.2's connection: the URL of the tunnel in front of the presenter's patch
-# agent. Start the tunnel first: the presenter runs
-# `uv run patch-agent --public-url <tunnel URL>` behind its tunnel before the
-# apply, and keeps both up for the whole workshop (README, step 2). Paste the URL
-# as the tunnel prints it, with its scheme and no trailing slash, such as
-# https://example.trycloudflare.com. Delete the line for no connection yet: a
-# later apply with it set adds the connection (1 to add).
-patch_agent_url = "<tunnel URL>"
-
 # Optional; these are the defaults. The cluster and every pool go in the one
 # region, so check the CSP Hosted model AND the Real-Time Context Engine /
 # Lightning Tables are available there (AWS only, ~11 regions). flink_max_cfu is

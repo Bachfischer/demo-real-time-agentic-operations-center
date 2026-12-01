@@ -3,9 +3,8 @@
 # workshop (../modules/workshop_stack) in it, built once by the platform team: the Kafka
 # cluster, the platform's Flink compute pool, the fourteen tables, the model, the INSERT that
 # keeps the running score in progress (D-076), and the Real-Time Context Engine on
-# patch_decisions. Never the labs' statements, which participants write, with one exception:
-# with patch_agent_url, lab 6.2's connection to the presenter's patch agent, which the
-# presenter starts, behind its tunnel, before the apply (D-079). Beside the platform pool, each
+# patch_decisions. Never the labs' statements, which participants write, lab 6.2's connection
+# to a patch agent included (D-085). Beside the platform pool, each
 # team gets its own pool, RIVER-OOPS-DEMO-<team>-pool, for its own statements, and every
 # participant gets EnvironmentAdmin on the environment.
 #
@@ -66,23 +65,20 @@ resource "confluent_environment" "main" {
 }
 
 # The cluster, the platform pool and the platform's statements, the same as in every
-# per-developer environment, minus the labs. With patch_agent_url, also lab 6.2's connection,
-# on the platform pool like the rest: one connection for the whole code-security team, since the
-# patch agent keeps no per-user state. Set later, the next apply adds it (1 to add).
+# per-developer environment. No lab statement: the teams write them all (D-085).
 module "workshop_stack" {
   source = "../modules/workshop_stack"
 
-  environment_id                = confluent_environment.main.id
-  environment_name              = confluent_environment.main.display_name
-  region                        = var.region
-  flink_max_cfu                 = var.flink_max_cfu
-  csp_hosted_model              = var.csp_hosted_model
-  deploy_labs                   = false
-  create_patch_agent_connection = var.patch_agent_url != ""
-  patch_agent_url               = var.patch_agent_url
-  principal_id                  = local.principal_id
-  confluent_cloud_api_key       = var.confluent_cloud_api_key
-  confluent_cloud_api_secret    = var.confluent_cloud_api_secret
+  environment_id             = confluent_environment.main.id
+  environment_name           = confluent_environment.main.display_name
+  region                     = var.region
+  flink_max_cfu              = var.flink_max_cfu
+  csp_hosted_model           = var.csp_hosted_model
+  deploy_labs                = false
+  patch_agent_url            = ""
+  principal_id               = local.principal_id
+  confluent_cloud_api_key    = var.confluent_cloud_api_key
+  confluent_cloud_api_secret = var.confluent_cloud_api_secret
 }
 
 # A team picks its pool by hand, in the Console or VS Code. The deploy tells a shared

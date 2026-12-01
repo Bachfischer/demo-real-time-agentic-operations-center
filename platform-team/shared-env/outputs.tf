@@ -19,16 +19,12 @@ locals {
 # `terraform output -raw workshop`. There is no per-person row: everyone gets the same
 # environment and picks their team's pool by hand.
 output "workshop" {
-  description = "The environment's name, ID and Console URL, the cluster ID, the patch agent's endpoint, every pool's name and ID, and the participants bound"
+  description = "The environment's name, ID and Console URL, the cluster ID, every pool's name and ID, and the participants bound"
   value = join("", concat(
     [
       format("Environment:   %s (%s)\n", confluent_environment.main.display_name, confluent_environment.main.id),
       format("Console:       %s\n", local.environment_url),
       format("Cluster:       %s\n", module.workshop_stack.cluster_id),
-      (var.patch_agent_url != ""
-        ? format("Patch agent:   %s (lab 6.2's patch_agent_connection points here)\n", var.patch_agent_url)
-        : "Patch agent:   none (no patch_agent_url, so no lab 6.2 connection yet)\n"
-      ),
       "\nFlink compute pools, the platform's first, then one per team:\n",
     ],
     [for p in local.pools : format("  %-${local.pool_width}s  %s\n", p.name, p.id)],

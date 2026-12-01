@@ -162,8 +162,8 @@ run "every_participant_is_a_direct_environment_admin" {
   }
 }
 
-# Without patch_agent_url the apply runs no lab statement: participants write those themselves.
-# The RTCE topic on patch_decisions is a platform resource, so it is there.
+# The apply runs no lab statement, not even lab 6.2's connection: participants write them all
+# (D-085). The RTCE topic on patch_decisions is a platform resource, so it is there.
 run "no_lab_statement_and_the_rtce_topic" {
   command = plan
 
@@ -260,8 +260,8 @@ run "the_workshop_output_lists_every_team_pool_and_participant" {
   }
 
   assert {
-    condition     = strcontains(output.workshop, "Patch agent:   none")
-    error_message = "without patch_agent_url, the workshop output must say there is no patch agent connection yet"
+    condition     = !strcontains(output.workshop, "Patch agent")
+    error_message = "the workshop output must not mention a patch agent: the shared environment has no connection to one"
   }
 
   assert {
@@ -271,89 +271,6 @@ run "the_workshop_output_lists_every_team_pool_and_participant" {
     )
     error_message = "the validation output must be one link to this cluster's service_metrics schema"
   }
-}
-
-# With patch_agent_url, the platform's Terraform also creates lab 6.2's connection to the
-# presenter's patch agent (D-079), as the platform team: on the platform pool, as the key's
-# owner. The code-security team writes the tool, so there is none. Applied, so the pool IDs are
-# known.
-run "a_patch_agent_url_adds_lab_6_2s_connection_and_no_tool" {
-  variables {
-    patch_agent_url = "https://patch-agent.example.com"
-  }
-
-  assert {
-    condition = sort(keys(module.workshop_stack.flink_statements)) == sort([
-      "service_metrics",
-      "service_deployments",
-      "answer_key",
-      "support_tickets",
-      "cve_scans",
-      "service_error_rate",
-      "service_health",
-      "remediation_decisions",
-      "p1_tickets",
-      "ticket_triage",
-      "ticket_decisions",
-      "critical_cves",
-      "patch_decisions",
-      "progress",
-      "llm_textgen_model",
-      "insert_progress",
-      "create_patch_agent_connection",
-    ])
-    error_message = "with patch_agent_url, the shared environment must run the 16 platform statements and lab 6.2's connection, and no other lab statement"
-  }
-
-  assert {
-    condition     = !contains(keys(module.workshop_stack.flink_statements), "create_patch_agent_tool")
-    error_message = "the code-security team creates lab 6.2's tool: Terraform must not"
-  }
-
-  assert {
-    condition = (
-      module.workshop_stack.flink_statements.create_patch_agent_connection.name == "create-patch-agent-connection" &&
-      module.workshop_stack.flink_statements.create_patch_agent_connection.compute_pool == "lfcp-platform" &&
-      module.workshop_stack.flink_statements.create_patch_agent_connection.principal == "u-abc123" &&
-      module.workshop_stack.flink_statements.create_patch_agent_connection.catalog == "river-oops-hackathon"
-    )
-    error_message = "the connection's statement must be create-patch-agent-connection, on the platform pool, as the key's owner, in this environment"
-  }
-
-  assert {
-    condition = (
-      startswith(module.workshop_stack.flink_statements.create_patch_agent_connection.statement, "CREATE CONNECTION `patch_agent_connection`\n") &&
-      strcontains(module.workshop_stack.flink_statements.create_patch_agent_connection.statement, "'endpoint' = 'https://patch-agent.example.com',\n")
-    )
-    error_message = "the connection must point at patch_agent_url"
-  }
-
-  assert {
-    condition     = strcontains(output.workshop, "Patch agent:   https://patch-agent.example.com")
-    error_message = "the workshop output must show the patch agent's endpoint"
-  }
-}
-
-# patch_agent_url is lab 6.2's endpoint, validated as in the per-developer root: a URL with its
-# scheme, which Flink adds the agent card's path to, so without a trailing slash.
-run "rejects_a_patch_agent_url_without_its_scheme" {
-  command = plan
-
-  variables {
-    patch_agent_url = "patch-agent.example.com"
-  }
-
-  expect_failures = [var.patch_agent_url]
-}
-
-run "rejects_a_patch_agent_url_with_a_trailing_slash" {
-  command = plan
-
-  variables {
-    patch_agent_url = "https://patch-agent.example.com/"
-  }
-
-  expect_failures = [var.patch_agent_url]
 }
 
 run "rejects_duplicate_emails" {

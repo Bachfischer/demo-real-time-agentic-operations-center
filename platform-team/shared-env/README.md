@@ -19,15 +19,16 @@ on the environment. Each team takes one use case and writes that use case's labs
 | Flink compute pools | `RIVER-OOPS-DEMO-pool` per person | The platform pool, `RIVER-OOPS-DEMO-pool`, and one team pool per team, `RIVER-OOPS-DEMO-<team>-pool` |
 | Tables, model, progress `INSERT`, RTCE topic | One set per person | One set for everyone; the statements run on the platform pool |
 | Role bindings | Each person on their own environment | Every participant on the one environment |
-| `deploy_labs` (a demo) | Yes, in the `demo` workspace | No |
-| Lab 6.2's connection to the patch agent | Each developer creates it (or `deploy_labs`) | Terraform creates it, with `patch_agent_url`, to the presenter's patch agent |
+| The labs' statements, started by Terraform (a demo) | No: that is [`../demo/`](../demo/README.md) | No |
+| Lab 6.2's connection to the patch agent | Each developer creates it | The code-security team creates it, one for the team (D-085) |
 | Who runs `ops-sim` | Each developer | The presenter only (`--presenter`) |
 | Starting over | `uv run reset` | `uv run reset --use-case <service>` |
 | Outputs | `handout`, `validation` | `workshop`, `validation` |
 
 **Use the per-developer root** when everyone does every use case and runs their own
-generator, for the instructors' rehearsal, and for the presenter's demo environment. **Use
-this one** for a team workshop, such as the hackathon on 2026-12-08 with three teams.
+generator, and for the instructors' rehearsal. The presenter's demo environment has its own
+root, [`../demo/`](../demo/README.md). **Use this one** for a team workshop, such as the
+hackathon on 2026-12-08 with three teams.
 
 **Why one set of tables is enough.** The use cases already have their own output tables and
 their own row in `progress`, keyed by service. The only table two use cases share is
@@ -60,7 +61,7 @@ nothing shared, and `ops-sim --dry-run` needs no card.
 | When | Step |
 |---|---|
 | A week or more before | [1. Check the prerequisites](#1-check-the-prerequisites) |
-| | [2. Write `terraform.tfvars`](#2-write-terraformtfvars), with the patch agent's URL once its tunnel is up |
+| | [2. Write `terraform.tfvars`](#2-write-terraformtfvars) |
 | | [3. Run the offline checks](#3-run-the-offline-checks) |
 | A few days before | [Rehearse elsewhere](#rehearse-elsewhere) |
 | Shortly before | [4. Apply](#4-apply) |
@@ -93,19 +94,10 @@ The per-developer guide's checks apply here, with a few differences:
 - **Region:** its [step 5](../README.md#5-check-the-region). Participants skip sections 7–9 (the
   Real-Time Context Engine and Lightning), but the apply still turns the Real-Time Context Engine
   on for `patch_decisions`, so the region must support it.
-- **Networking:** its [step 6](../README.md#6-check-networking-and-access). The generator and
-  the patch agent's tunnel run on the presenter's laptop only, so outbound 9092 and the tunnel
-  matter there first. Participants' bindings must still be direct, never through an SSO group
-  mapping: API keys don't carry group-mapped permissions.
-- **The presenter's patch agent and its tunnel, up before the apply** (D-079). This root
-  creates lab 6.2's connection, `patch_agent_connection`, to the tunnel's URL, so the presenter
-  starts `uv run patch-agent --public-url <tunnel URL>` and its tunnel first, the same way as
-  for the demo environment: the per-developer guide's
-  [A demo environment](../README.md#a-demo-environment), step 1. No tunnel product is required.
-  If you use a cloudflared quick tunnel, read the `--protocol http2` note in its
-  [step 6](../README.md#6-check-networking-and-access): on a network that blocks outbound UDP,
-  cloudflared's default QUIC never connects. The presenter keeps both running for the whole
-  workshop ([The presenter's runbook](#the-presenters-runbook)).
+- **Networking:** its [step 6](../README.md#6-check-networking-and-access). The generator runs
+  on the presenter's laptop only, and the patch agent's tunnel on whoever's laptop runs it, so
+  outbound 9092 and the tunnel matter there first. Participants' bindings must still be direct,
+  never through an SSO group mapping: API keys don't carry group-mapped permissions.
 
 ### 2. Write `terraform.tfvars`
 
@@ -130,20 +122,11 @@ Edit `terraform.tfvars`:
 - `participant_emails`: everyone, instructors and the presenter included, as `confluent iam user
   list` shows them. Emails are compared case-insensitively, so list each person once. Nothing is
   named after an email here, so there is no name to sanitize.
-- `patch_agent_url`: the URL of the tunnel in front of the presenter's patch agent. **Start the
-  patch agent and its tunnel first** ([step 1](#1-check-the-prerequisites)), then paste the URL
-  as the tunnel prints it, with its scheme and no trailing slash, such as
-  `https://example.trycloudflare.com`. The example file's `<tunnel URL>` fails the plan until
-  you do. With it, the apply creates lab 6.2's connection, `patch_agent_connection`, as the
-  platform team, and the code-security team runs only 6.2's `CREATE TOOL`. It is optional:
-  delete the line, and there is no connection, so a later apply with the URL set adds it
-  (`1 to add, 0 to change, 0 to destroy`).
 - Optionally `region`, `flink_max_cfu` and `csp_hosted_model`, with the per-developer defaults.
   `flink_max_cfu` is the ceiling for each pool, the platform pool included.
 
-There is no `deploy_labs`: the participants write the labs. Lab 6.2's connection is the one
-exception, so that the whole code-security team shares the presenter's patch agent without
-needing its URL.
+There is no `deploy_labs` and no patch agent URL: the participants write every lab statement,
+lab 6.2's connection included (D-085).
 
 ### 3. Run the offline checks
 
@@ -157,21 +140,19 @@ terraform test
 They touch nothing in Confluent Cloud: `terraform test` runs `tests/shared_env.tftest.hcl` with
 every provider mocked, and needs Terraform 1.7 or later. It checks one environment and one
 cluster, `len(teams) + 1` pools with the agreed names, one EnvironmentAdmin binding per
-participant, every platform statement on the platform pool, no lab statement without
-`patch_agent_url` and only lab 6.2's connection with it, the `workshop` output, and the input
-validations.
+participant, every platform statement on the platform pool, no lab statement, the `workshop`
+output, and the input validations.
 
 ### Rehearse elsewhere
 
-Instructors rehearse in the per-developer root, in their own environments or in its `demo`
-workspace ([A demo environment](../README.md#a-demo-environment)), **never in the shared
-environment.** A rehearsal's source data, decisions and score would sit in the shared topics
-from the start. Only `reset-all` empties the sources, and it stops the progress `INSERT` until
+Instructors rehearse in their own per-developer environments or in a demo environment
+([`../demo/`](../demo/README.md)), **never in the shared environment.** A rehearsal's source
+data, decisions and score would sit in the shared topics from the start. Only `reset-all` empties the sources, and it stops the progress `INSERT` until
 the next apply.
 
 **The per-developer stacks need recreating.** The workshop's resources moved into
 `modules/workshop_stack` (D-079), and no `moved` blocks were added. So an existing
-per-developer stack, the `demo` workspace included, is recreated under new addresses on its
+per-developer stack is recreated under new addresses on its
 next apply. Destroy it and apply again rather than applying over it
 ([Updating stacks you built earlier](../README.md#updating-stacks-you-built-earlier)).
 
@@ -187,7 +168,7 @@ rm terraform.tfplan
 ```
 
 **`terraform plan`** ends with `Plan: N to add, 0 to change, 0 to destroy.`, where **N is 21,
-plus one per team and one per participant, plus one with `patch_agent_url`**:
+plus one per team and one per participant**:
 
 1. One environment, with the Stream Governance Essentials package
 2. The 20 resources of `modules/workshop_stack`: the cluster, the platform pool, the 60-second
@@ -195,17 +176,13 @@ plus one per team and one per participant, plus one with `patch_agent_url`**:
    of the per-developer [list](../README.md#7-create-the-instructors-environments))
 3. One Flink compute pool per team, `RIVER-OOPS-DEMO-<team>-pool`
 4. One `EnvironmentAdmin` role binding per participant, on their user directly
-5. With `patch_agent_url`, one more Flink statement: lab 6.2's `CREATE CONNECTION`,
-   `create-patch-agent-connection`, on the platform pool
 
-With `terraform.tfvars.example`'s three teams and two emails, that is 27 with its
-`patch_agent_url` filled in, 26 without it. The count is worked out from the code, not from a
+With `terraform.tfvars.example`'s three teams and two emails, that is 26. The count is worked out from the code, not from a
 live plan.
 
 It fails before creating anything if your key or secret is wrong, an email isn't a user, the
 same person or team appears twice, a team name doesn't fit in a pool name,
-`environment_name` isn't a valid display name, or `patch_agent_url` has no scheme or ends in
-`/`.
+or `environment_name` isn't a valid display name.
 
 **`rm terraform.tfplan`:** the saved plan contains your API secret in plain text. So does the
 state, `terraform.tfstate` in this folder: protect it as the per-developer guide says
@@ -232,7 +209,6 @@ the same environment and picks their team's pool by hand.
 Environment:   river-oops-workshop (env-a1b2c3)
 Console:       https://confluent.cloud/environments/env-a1b2c3
 Cluster:       lkc-x1y2z3
-Patch agent:   https://example.trycloudflare.com (lab 6.2's patch_agent_connection points here)
 
 Flink compute pools, the platform's first, then one per team:
   RIVER-OOPS-DEMO-pool         lfcp-p0p0p0
@@ -249,10 +225,8 @@ Participants, each EnvironmentAdmin on the environment (2):
 must exist and have a registered schema: the topics stay empty until the presenter starts
 `ops-sim`, so a registered schema, not messages, is what proves the `CREATE TABLE` ran.
 
-Of the seventeen statements, sixteen should be `COMPLETED` and `insert-progress` `RUNNING`, all
-on the platform pool. The `COMPLETED` ones include `create-patch-agent-connection`, lab 6.2's
-connection. Without `patch_agent_url` there are sixteen, no connection, and `workshop` says
-`Patch agent:   none`.
+Of the sixteen statements, fifteen should be `COMPLETED` and `insert-progress` `RUNNING`, all
+on the platform pool.
 
 Then tell everyone the environment's name and Console URL, and tell each team its pool's name
 and the use case it takes ([the use cases](#the-use-cases)).
@@ -266,13 +240,10 @@ and the use case it takes ([the use cases](#the-use-cases)).
   email string, so changing an entry replaces its binding.
 - **Removing a team destroys its pool, and whatever runs on it.** Renaming a team does the same
   and creates a new, empty pool. Don't do either during the workshop.
-- **The patch agent's URL, later:** set `patch_agent_url` and re-run the same commands. The plan
-  says `1 to add`: the connection. A *changed* URL is different, because `CREATE CONNECTION`
-  fails while the connection exists: see [If the tunnel URL changes](#if-the-tunnel-url-changes).
 
 ### 6. Tear down
 
-1. The presenter stops `ops-sim`, the patch agent and its tunnel.
+1. The presenter stops `ops-sim`. Whoever runs the patch agent stops it and its tunnel.
 2. **Each participant runs `uv run destroy`.** It deletes the three API keys their deploy minted
    and their local card; the environment stays.
 3. **You run, from this folder,** `terraform destroy`. It lists everything it will delete and
@@ -324,13 +295,15 @@ wall, and in `--use-case`.
 | `web-gateway` | 2.2, 4.2's release agent, its 4.3 `INSERT` | `service_error_rate`; its own keys in `remediation_decisions` | `release_agent` |
 | `payments` (the joker) | 2.3 to 2.5, 4.2's health agent, its 4.3 `INSERT` | `service_health`; its own keys in `remediation_decisions` | `health_agent` |
 | `checkout` | 5.1 to 5.3 | `p1_tickets`, `ticket_triage`, `ticket_decisions` | `ticket_classifier`, `ticket_responder` |
-| `code-security` | 6.1, 6.2's `CREATE TOOL`, 6.3, 6.4 | `critical_cves`, `patch_decisions` | `patch_agent_tool`, `security_agent` (the platform's `patch_agent_connection` stays) |
+| `code-security` | 6.1 to 6.4 | `critical_cves`, `patch_decisions` | `patch_agent_connection`, `patch_agent_tool`, `security_agent` |
 
-**code-security uses the presenter's patch agent.** The platform team's apply has already
-created lab 6.2's connection, `patch_agent_connection`, to the presenter's patch agent, which is
-already running. So the team runs only 6.2's `CREATE TOOL` (one person: the environment holds
-one tool), then 6.3's agent and 6.4's `INSERT`. 6.2's `CREATE CONNECTION` would fail, because the
-connection exists. One patch agent serves the whole team: it keeps no per-user state.
+**code-security creates lab 6.2's connection itself** (D-085). One person runs 6.2, both
+statements, once for the team: the environment holds one connection and one tool. Its endpoint
+is the tunnel URL of a running `uv run patch-agent`: the presenter's, or one of the team's own,
+started as lab 6.2 says. One patch agent serves the whole team: it keeps no per-user state.
+Whoever runs it keeps it and its tunnel up for the whole workshop: Flink fetches the patch
+agent's card on every call to the security agent, so without them every critical finding's
+decision fails.
 
 ### The scoped reset
 
@@ -345,18 +318,13 @@ It does what the plain reset does, for one use case only:
 | `web-gateway` | `INSERT INTO service_error_rate`; the `INSERT INTO remediation_decisions` that names `release_agent`; `CREATE AGENT release_agent` | `release_agent` | empties `service_error_rate`; tombstones web-gateway's keys in `remediation_decisions` |
 | `payments` | `INSERT INTO service_health`; the `INSERT INTO remediation_decisions` that names `health_agent`; `CREATE AGENT health_agent` | `health_agent` | empties `service_health`; tombstones payments' keys in `remediation_decisions` |
 | `checkout` | the `INSERT`s into `p1_tickets`, `ticket_triage` and `ticket_decisions`; both `CREATE AGENT`s | `ticket_classifier`, `ticket_responder` | empties `p1_tickets` and `ticket_triage`; tombstones all of `ticket_decisions` |
-| `code-security` | the `INSERT`s into `critical_cves` and `patch_decisions`; `CREATE TOOL` and `CREATE AGENT` | `security_agent`, `patch_agent_tool` | empties `critical_cves`; tombstones all of `patch_decisions` |
+| `code-security` | the `INSERT`s into `critical_cves` and `patch_decisions`; `CREATE CONNECTION`, `CREATE TOOL` and `CREATE AGENT` | `security_agent`, `patch_agent_tool`, `patch_agent_connection` | empties `critical_cves`; tombstones all of `patch_decisions` |
 
 - **It cleans up your team's work on that use case, and your teammates' too,** by design:
   statements are matched by their SQL, whoever started them. It prints each statement's SQL
   before it deletes it, then the statements to run again, in lab order.
 - **Everything else stays:** the other use cases' statements, objects and topics, the sources,
   `answer_key`, `progress`, the progress `INSERT` and the presenter's `ops-sim`.
-- **code-security's connection stays too.** In a shared environment (`AIOPS_SHARED_ENV=1` in the
-  card) no reset drops `patch_agent_connection` or deletes Terraform's
-  `create-patch-agent-connection` statement: the platform team's apply created it. The reset
-  prints `patch_agent_connection: kept`, and its next steps say to run 6.2's `CREATE TOOL`, then
-  6.3 and 6.4. In a per-developer environment, it drops the connection as before.
 - **The score:** that service's row drops back. `correct`, `wrong_action` and `false_alarms` go
   to 0, and `anomalies` keeps counting. They climb again as your re-run statements replay from
   the earliest offset, over the up to 24 hours the source topics keep.
@@ -366,10 +334,8 @@ It does what the plain reset does, for one use case only:
 
 ## The presenter's runbook
 
-You run the only live `ops-sim`, the ops wall on the shared screen, and the patch agent behind
-its tunnel. Your email must be in `participant_emails`. The patch agent and its tunnel come
-first, before the platform team's apply, because the apply points lab 6.2's connection at the
-tunnel's URL.
+You run the only live `ops-sim` and the ops wall on the shared screen, and, if the code-security
+team uses yours, the patch agent behind its tunnel. Your email must be in `participant_emails`.
 
 1. **Keep the laptop awake,** from before the apply to the end of the workshop. Plug it in and
    keep the lid open. In a terminal of its own:
@@ -379,14 +345,13 @@ tunnel's URL.
     ```
 
    `pmset -g assertions` lists its assertions while it runs. When the Mac sleeps, `ops-sim` runs
-   only in short dark wakes and fills the gaps with past event times, and the tunnel dies, so
+   only in short dark wakes and fills the gaps with past event times, and a tunnel on it dies, so
    every patch fails. On a long run on 2026-11-29 the Mac idle-slept on battery and most `PATCH`
    decisions came back `FAILED`. After a stall, check `pmset -g log | grep -E 'Sleep|DarkWake'`
    before you blame Flink: lag measured against event time can't tell a sleeping generator from
    a slow statement.
-2. **Before the apply, start the patch agent and its tunnel,** as for the demo environment (the
-   per-developer guide's [A demo environment](../README.md#a-demo-environment), step 1). Open a
-   tunnel in front of port 8001, then, in a terminal of its own:
+2. **If the code-security team uses your patch agent, start it and its tunnel** before they
+   reach lab 6.2. Open a tunnel in front of port 8001, then, in a terminal of its own:
 
     ```bash
     uv run patch-agent --public-url <tunnel URL>
@@ -394,11 +359,8 @@ tunnel's URL.
 
    No tunnel product is required. If you use a cloudflared quick tunnel, read the
    `--protocol http2` note in the per-developer guide's
-   [step 6](../README.md#6-check-networking-and-access). Hand the URL to the platform team for
-   `patch_agent_url`. **Keep both running for the whole workshop:** Flink fetches the patch
-   agent's card on every call to the security agent, so without them every critical finding's
-   decision fails. The code-security team needs nothing from you: the connection is in place
-   after the apply.
+   [step 6](../README.md#6-check-networking-and-access). Hand the URL to the code-security team
+   for 6.2's `CREATE CONNECTION`, and keep both running for the whole workshop.
 3. **Deploy into the shared environment by name:**
 
     ```bash
@@ -406,7 +368,7 @@ tunnel's URL.
     ```
 
    As an OrganizationAdmin you see every environment. Without `--environment`, the deploy would
-   pick your own `<name>-xxxx_env` demo environment by its name. If you still have a card for
+   pick your own `<name>-xxxx_env` environment by its name, if you have one. If you still have a card for
    another environment, such as the demo's, the deploy stops with "run `uv run destroy` first":
    run `uv run destroy`, then deploy again. Check that the deploy prints `Shared: yes`.
 4. **Start the generator** after the apply, and leave it running for the whole workshop:
@@ -419,10 +381,8 @@ tunnel's URL.
 5. **Open the ops wall on the shared screen:** `uv run ops-wall`. Add `--host 0.0.0.0` to show it
    on a second device.
 6. **Never run `reset-all` during the workshop.** It stops every running statement in the
-   environment, every team's and the progress `INSERT`, drops every agent and the tool, and
-   empties all fourteen topics. It keeps lab 6.2's connection and says so
-   (`patch_agent_connection: kept`), and the connection's `COMPLETED` statement survives too.
-   `uv run reset-all --presenter` is for afterwards only. The platform team then re-applies,
+   environment, every team's and the progress `INSERT`, drops every agent, the tool and the
+   connection, and empties all fourteen topics. `uv run reset-all --presenter` is for afterwards only. The platform team then re-applies,
    which starts the progress `INSERT` again. If it had gone `FAILED`, add
    `-replace='module.workshop_stack.confluent_flink_statement.insert_progress'` to the plan.
    Your own plain `uv run reset` refuses too: it has no `--presenter`.
@@ -431,34 +391,12 @@ tunnel's URL.
 
 A quick tunnel gets a new URL each time it starts, for example after the laptop slept. `ALTER
 CONNECTION` can't change an endpoint, and `CREATE CONNECTION` fails while the connection exists,
-so the connection is dropped and created again, and the tool and the agent with it, since each
-uses the next:
+so the code-security team starts its use case over with the new URL:
 
-1. **Drop them, in this order,** in a Flink workspace on the platform pool, or the team's:
-
-    ```sql
-    DROP AGENT `security_agent`;
-    DROP TOOL `patch_agent_tool`;
-    DROP CONNECTION `patch_agent_connection`;
-    ```
-
-   No reset does the last one in a shared environment. Not checked live: whether `DROP AGENT`
-   succeeds while 6.4's `INSERT` is running. If it fails, stop that `INSERT` first.
-2. **The platform team puts the new URL in `patch_agent_url`,** then, from this folder:
-
-    ```bash
-    terraform plan -out=terraform.tfplan \
-      -replace='module.workshop_stack.confluent_flink_statement.create_patch_agent_connection[0]'
-    terraform apply terraform.tfplan
-    rm terraform.tfplan
-    ```
-
-   The new URL changes the statement, so Terraform would replace it anyway; `-replace` says so
-   explicitly. The plan says `1 to add, 0 to change, 1 to destroy`.
-3. **The code-security team creates the tool and the agent again** (6.2's `CREATE TOOL`, then
-   6.3), and restarts 6.4's `INSERT`: stop it, then run it again. It replays from the earliest
-   offset, and a second run overwrites each decision (D-076). Findings decided while the tunnel
-   was down were written unpatched; the replay decides them again.
+1. `uv run reset --use-case code-security`. It deletes the team's statements, drops the agent,
+   the tool and the connection, empties `critical_cves` and tombstones `patch_decisions`.
+2. Run 6.1 to 6.4 again, 6.2's `CREATE CONNECTION` with the new URL. Each `INSERT` replays from
+   the earliest offset, so findings decided while the tunnel was down are decided again.
 
 ## Troubleshooting
 
@@ -474,8 +412,8 @@ The three guards print their reason on the first line and the way out on the sec
 | `<n> environments you can see are named '<name>'` | Pass the environment's ID to `--environment` instead. `terraform output -raw workshop` shows it. |
 | `Your Global key sees no environment you're directly bound to.` | Your email is missing from `participant_emails`, the apply hasn't run, or you signed in with another account. |
 | The deploy prints no `Shared: yes` line, and the card has no "Shared environment" section | You landed in another environment, most likely your own per-developer one. Run `uv run destroy`, then `uv run deploy --track pre-provisioned --environment <name>`. |
-| Lab 6.2's `CREATE CONNECTION` fails: the connection already exists | In a shared environment the platform team's apply created it. Run only 6.2's `CREATE TOOL`. |
-| 6.4 writes `INVALID` decisions whose answer starts "Exception while initializing A2A client" | Flink can't reach the presenter's patch agent: it or its tunnel is down, or the tunnel's URL changed ([If the tunnel URL changes](#if-the-tunnel-url-changes)). |
+| Lab 6.2's `CREATE CONNECTION` fails: the connection already exists | Someone in the team already created it: the environment holds one. Run only 6.2's `CREATE TOOL`, or, to point it elsewhere, see [If the tunnel URL changes](#if-the-tunnel-url-changes). |
+| 6.4 writes `INVALID` decisions whose answer starts "Exception while initializing A2A client" | Flink can't reach the patch agent: it or its tunnel is down, or the tunnel's URL changed ([If the tunnel URL changes](#if-the-tunnel-url-changes)). |
 | `✗ table <name> is missing — ask your platform team to re-run their apply` | A statement didn't complete. The platform team re-runs the apply ([If the apply stops](../README.md#if-the-apply-stops)). |
 | The ops wall's score table shows 0 anomalies while `ops-sim` runs | The progress `INSERT` isn't running: someone ran `reset-all --presenter`, or it went `FAILED`. The platform team re-applies, with the `-replace` above if it `FAILED`. |
 
@@ -498,9 +436,9 @@ the time. The agents' model calls follow the one generator: each running copy of
 | File | Purpose |
 |---|---|
 | `versions.tf` / `providers.tf` | The per-developer root's version pins, minus `random`; the Confluent provider configured with your Global key |
-| `variables.tf` | Key/secret, `environment_name`, `participant_emails`, `teams` and their validations, `region`, `flink_max_cfu`, `csp_hosted_model`, `patch_agent_url` |
-| `main.tf` | Key-owner and user lookups, the environment, `../modules/workshop_stack` (with lab 6.2's connection when `patch_agent_url` is set), one pool per team, one binding per participant |
-| `outputs.tf` | The `workshop` block, with the patch agent's endpoint, and the `validation` link |
+| `variables.tf` | Key/secret, `environment_name`, `participant_emails`, `teams` and their validations, `region`, `flink_max_cfu`, `csp_hosted_model` |
+| `main.tf` | Key-owner and user lookups, the environment, `../modules/workshop_stack`, one pool per team, one binding per participant |
+| `outputs.tf` | The `workshop` block and the `validation` link |
 | `terraform.tfvars.example` | The inputs, to copy to `terraform.tfvars` (gitignored) |
 | `tests/` | Offline `terraform test` checks (every provider mocked) |
 
