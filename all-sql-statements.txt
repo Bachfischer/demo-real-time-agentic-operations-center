@@ -1,0 +1,2096 @@
+-- ============================================================
+-- sql/checkout/5.1_p1_tickets.sql
+-- ============================================================
+-- 5.1 Section 5, "A second architecture: support tickets": route the P1 tickets.
+-- checkout produces support tickets rather than metrics: about 4 a minute, from Zendesk and
+-- ServiceNow, into `support_tickets`. The reporter sets each ticket's priority, and Flink
+-- routes on it: this INSERT copies the P1 tickets into `p1_tickets`, so only P1s reach the
+-- agents of 5.2 and 5.3 and their model calls. P2 and P3 tickets stay in support_tickets,
+-- and nothing further is done with them.
+-- `p1_tickets` already exists: the platform team's Terraform created it with the same seven
+-- columns (sql/checkout/sink_p1_tickets.sql), so this one statement is all you write. The
+-- columns are named rather than `SELECT *`, to show that a ticket moves as it is (the INSERT is
+-- positional). Reporters over-prioritise, so a P1 is not always a real outage: the
+-- classifier (5.2) recovers the real severity.
+-- Reads support_tickets from the earliest offset, the table's default, so it replays the
+-- tickets ops-sim has written (up to 24 hours). The filter is cheap; the agents downstream
+-- read from the earliest offset too (D-071), so every replayed P1 costs a classifier call.
+-- Running it twice copies every P1 twice. To start clean, run
+-- `uv run reset --use-case checkout`, then run this INSERT again. It also drops both agents,
+-- so create them again (5.2, 5.3) before their INSERTs.
+INSERT INTO `p1_tickets`
+SELECT `event_time`, `ticket_id`, `source`, `service_name`, `priority`, `subject`, `description`
+FROM `support_tickets`
+WHERE `priority` = 'P1';
+
+-- ============================================================
+-- sql/checkout/5.2_insert_ticket_classifier.sql
+-- ============================================================
+-- 5.2 Every P1 ticket to the ticket classifier, and its verdict into ticket_triage.
+--
+-- It reads p1_tickets, lab 5.1's output, from the earliest offset (D-071), so every P1 in the
+-- table gets a verdict, those from before this INSERT started too: a start replays up to 24
+-- hours of P1s through the model, and so does starting it again after a stop. There is no
+-- filter here, because 5.1 already kept only the P1s: every row is one agent call, about 1.2 a
+-- minute once it has caught up.
+--
+-- Every P1 is written, LOW ones included, so the ops wall and `uv run evaluate` see each
+-- verdict, not only the tickets that go on. Lab 5.3 reads the HIGH rows and hands each one to
+-- the responder. The seven ticket columns are copied as they came, so 5.3 reads one table
+-- without a join.
+--
+-- The answer is parsed as in the 4.3 INSERTs (see 4.3_insert_release_agent.sql): severity is
+-- the Severity line when the call succeeded and that line says HIGH or LOW, and INVALID
+-- otherwise, so it is never null. raw_response always keeps the full answer.
+-- CONCAT returns null when any argument is null, and the agent would get no ticket to read,
+-- so the subject and the description fall back to N/A, as Last Change does in 4.3. The
+-- generator always sets both, and the id, the source and the priority (always P1) too.
+INSERT INTO `ticket_triage`
+SELECT
+  t.`event_time`, t.`ticket_id`, t.`source`, t.`service_name`, t.`priority`, t.`subject`, t.`description`,
+  CASE
+    WHEN a.`agent_status` = 'SUCCESS'
+      AND UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Severity:\*{0,2}\s*([^\n]+)', 1)))
+          IN ('HIGH', 'LOW')
+      THEN UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Severity:\*{0,2}\s*([^\n]+)', 1)))
+    ELSE 'INVALID'
+  END,
+  TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Reason:\*{0,2}\s*([\s\S]+?)$', 1)),
+  a.`agent_response`
+FROM (
+  SELECT *
+  FROM `p1_tickets` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
+) t,
+LATERAL TABLE(AI_RUN_AGENT(
+  'ticket_classifier',
+  CONCAT(
+    'TICKET ', t.`ticket_id`, ' from ', t.`source`, '\n',
+    'Priority: ', t.`priority`, '\n',
+    'Subject: ', COALESCE(t.`subject`, 'N/A'), '\n',
+    'Description: ', COALESCE(t.`description`, 'N/A')
+  )
+)) AS a(`agent_status`, `agent_response`);
+
+-- ============================================================
+-- sql/checkout/5.2_ticket_classifier.sql
+-- ============================================================
+-- 5.2 The ticket classifier: decides how severe a P1 ticket really is.
+-- Input: one p1_tickets row, as text built by 5.2_insert_ticket_classifier.sql: the ticket
+-- id, source, priority, subject and description.
+-- Output: the two labeled lines that INSERT parses, Severity (HIGH or LOW) and Reason.
+--
+-- Every ticket it reads was marked P1 by whoever filed it, and reporters over-prioritise: a
+-- customer shouting about a discount code files a P1 as readily as a shop that cannot take an
+-- order. The classifier recovers the real severity, and only the HIGH tickets go on to the
+-- responder (5.3) and its model call.
+--
+-- llm_textgen_model is pre-deployed by the platform team's Terraform, so there is no
+-- CREATE CONNECTION and no CREATE MODEL here. The agent calls no tools: it reasons over
+-- the ticket it is given, which keeps this file a single statement an attendee can paste
+-- and run on its own.
+--
+-- The prompt is one single-quoted SQL string: it must not contain an apostrophe
+-- (doubling them works, but it is easy to get wrong when editing).
+CREATE AGENT `ticket_classifier`
+USING MODEL `llm_textgen_model`
+USING PROMPT 'OUTPUT FORMAT — respond with exactly these 2 labeled lines, in this order. Plain text only: no markdown, no bold, no bullet points, no blank lines, nothing before or after.
+
+Severity: [HIGH | LOW]
+Reason: [one or two sentences]
+
+Correct HIGH example:
+TICKET INC0041861 from SERVICENOW
+Priority: P1
+Subject: Checkout crawling since the campaign email went out
+Description: Since the campaign email went out at 18:35, checkout takes over a minute to load for all customers, and most of them give up before the order goes through. We have 80 complaints about the slowness already.
+Answer:
+Severity: HIGH
+Reason: All customers have waited over a minute for checkout since 18:35 and most give up before the order goes through, so many customers cannot buy right now.
+
+Correct LOW example:
+TICKET ZD-48203 from ZENDESK
+Priority: P1
+Subject: Saved cards not loading for me
+Description: My saved cards do not show up at checkout, so I have to type my card number in every time. Is something wrong with my account?
+Answer:
+Severity: LOW
+Reason: One customer does not see their saved cards and can still pay by typing the card number, so checkout works.
+
+Correct LOW example:
+TICKET ZD-48209 from ZENDESK
+Priority: P1
+Subject: URGENT!!! DISCOUNT CODE NOT WORKING
+Description: My code SPRING10 does not apply on order RS-484018. I am losing money on every minute of this, fix it NOW.
+Answer:
+Severity: LOW
+Reason: One customer cannot apply a discount code to one order, and checkout works: they can still buy. The capitals and the urgent wording do not make it HIGH.
+
+---
+
+You are the service desk triage engineer for River Shop, an online store, and you look after its checkout service. Each input below is one support ticket about checkout, from Zendesk or ServiceNow: its id and source, its priority, its subject and its description. Every ticket below was marked P1 by whoever filed it, and reporters over-prioritise: a customer who cannot use a discount code files a P1 as readily as a shop where nobody can pay. Decide how severe each ticket really is.
+
+DECISION FRAMEWORK — apply the rules in this order and stop at the first one that matches:
+1. HIGH — the ticket reports that many customers cannot complete checkout or pay, right now. It speaks for many customers (everyone, every order, every payment, a queue of callers), not only for the person who filed it.
+2. LOW — everything else: one customer, a question, a request, something cosmetic. A problem only the reporter has is LOW, even when they cannot buy. Capitals, exclamation marks, the word "urgent" or the P1 itself never make a ticket HIGH.
+
+STRICT VALUES — the Severity line must be exactly HIGH or LOW, with no extra words. Use only what the ticket says; never invent customers, numbers or causes.'
+WITH (
+  'handle_exception' = 'continue',
+  'max_consecutive_failures' = '3',
+  'request_timeout' = '60'
+);
+
+-- ============================================================
+-- sql/checkout/5.3_insert_ticket_responder.sql
+-- ============================================================
+-- 5.3 Every HIGH verdict to the ticket responder, and its recommendation into
+-- ticket_decisions.
+--
+-- The filter on HIGH lives here, in a derived table below the LATERAL join, the way
+-- 4.3_insert_release_agent.sql reads error_status = 'HIGH'. Lab 5.2 writes every
+-- verdict to ticket_triage, LOW and INVALID ones included, and there is no high-severity
+-- topic. So the responder is called once per HIGH ticket, about 0.6 a minute, and a customer
+-- shouting about a discount code stops at the classifier.
+--
+-- It reads ticket_triage from the earliest offset (D-071), so the HIGH verdicts written before
+-- it started get a decision too: a start replays up to 24 hours of verdicts, one model call per
+-- HIGH one, and so does starting it again after a stop.
+--
+-- ticket_decisions is the responder's own table (D-073): one decisions table per use case,
+-- shaped by its input. Each row is the ticket as ticket_triage has it, its event_time, id,
+-- source and subject, then the decision. D-068 had this INSERT write remediation_decisions,
+-- next to the two 4.3 INSERTs, where a ticket decision had to fake their shape: the ticket's
+-- time as a window end, an agent and a trigger that never changed, and a target that was
+-- always null, because there is never a version or a replica count to give.
+--
+-- The ops wall and `uv run evaluate` read it; ops-sim never does. A correct metric decision
+-- resolves its incident (D-065), but a ticket is about checkout, which never has an incident,
+-- so nothing the responder answers changes the simulation.
+--
+-- The answer is parsed as in the 4.3 INSERTs (see 4.3_insert_release_agent.sql): action is the
+-- Action line when the call succeeded and that line is one of the three actions, and INVALID
+-- otherwise, so it is never null. raw_response always keeps the full answer.
+-- The input ends with the classifier's reason, so the responder starts from why the ticket
+-- was called HIGH. Its label, "Classifier said:", holds no "Reason:": the Reason regex takes
+-- the first match, so if the model echoed its input, a label with "Reason:" in it would be
+-- parsed instead of its own Reason line. That reason is null when the classifier's answer had
+-- no Reason line, and CONCAT returns null when any argument is null, so it falls back to N/A,
+-- as the subject and the description do in 5.2.
+INSERT INTO `ticket_decisions`
+SELECT
+  tr.`event_time`,
+  tr.`ticket_id`,
+  tr.`source`,
+  tr.`subject`,
+  CASE
+    WHEN a.`agent_status` = 'SUCCESS'
+      AND UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
+          IN ('ROLLBACK', 'SCALE_OUT', 'INVESTIGATE_UPSTREAM')
+      THEN UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
+    ELSE 'INVALID'
+  END,
+  TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Reason:\*{0,2}\s*([\s\S]+?)$', 1)),
+  a.`agent_response`
+FROM (
+  SELECT *
+  FROM `ticket_triage` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
+  WHERE `severity` = 'HIGH'
+) tr,
+LATERAL TABLE(AI_RUN_AGENT(
+  'ticket_responder',
+  CONCAT(
+    'TICKET ', tr.`ticket_id`, ' from ', tr.`source`, '\n',
+    'Priority: ', tr.`priority`, '\n',
+    'Subject: ', COALESCE(tr.`subject`, 'N/A'), '\n',
+    'Description: ', COALESCE(tr.`description`, 'N/A'), '\n',
+    'Classifier said: ', COALESCE(tr.`reason`, 'N/A')
+  )
+)) AS a(`agent_status`, `agent_response`);
+
+-- ============================================================
+-- sql/checkout/5.3_ticket_responder.sql
+-- ============================================================
+-- 5.3 The ticket responder: recommends what to do about a high-severity ticket.
+-- Input: one HIGH ticket_triage row, as text built by 5.3_insert_ticket_responder.sql: the
+-- ticket id, source, priority, subject and description, and the classifier's reason, labelled
+-- "Classifier said" (that INSERT says why the label never names a reason).
+-- Output: the two labeled lines that INSERT parses, Action (ROLLBACK, SCALE_OUT or
+-- INVESTIGATE_UPSTREAM) and Reason. There is no Target line: a ticket never comes with a
+-- version to roll back to or a replica count.
+--
+-- It is the second agent in the chain. The classifier (5.2) has already decided that the
+-- ticket is real, and its reason is part of the input, so the responder starts from why
+-- the ticket was called HIGH and only has to pick the fix.
+--
+-- llm_textgen_model is pre-deployed by the platform team's Terraform, so there is no
+-- CREATE CONNECTION and no CREATE MODEL here. The agent calls no tools: it reasons over
+-- the ticket it is given, which keeps this file a single statement an attendee can paste
+-- and run on its own.
+--
+-- The prompt is one single-quoted SQL string: it must not contain an apostrophe
+-- (doubling them works, but it is easy to get wrong when editing).
+CREATE AGENT `ticket_responder`
+USING MODEL `llm_textgen_model`
+USING PROMPT 'OUTPUT FORMAT — respond with exactly these 2 labeled lines, in this order. Plain text only: no markdown, no bold, no bullet points, no blank lines, nothing before or after.
+
+Action: [ROLLBACK | SCALE_OUT | INVESTIGATE_UPSTREAM]
+Reason: [one or two sentences]
+
+There is no Target line: there is never a version or a replica count to give.
+
+Correct ROLLBACK example:
+TICKET ZD-48211 from ZENDESK
+Priority: P1
+Subject: Blank checkout page after the release
+Description: Since the release at 09:15, the checkout page goes blank after the address step for everyone we have asked. 45 customers have called in the last half hour and none of them could place an order.
+Classifier said: Since 09:15 the checkout page goes blank for everyone, and none of the 45 customers who called could place an order, so many customers cannot buy right now.
+Answer:
+Action: ROLLBACK
+Reason: Checkout has gone blank for everyone since the release at 09:15, so the release is the cause. Rolling it back is the fastest fix.
+
+Correct SCALE_OUT example:
+TICKET INC0041864 from SERVICENOW
+Priority: P1
+Subject: Checkout times out during the flash sale
+Description: Since the sale started at 14:10, checkout spins for a minute and then times out, for every customer we have talked to.
+Classifier said: Checkout has timed out for every customer since 14:10, so many customers cannot buy right now.
+Answer:
+Action: SCALE_OUT
+Reason: Checkout has been timing out for every customer since the flash sale started at 14:10, so it cannot keep up with the load. More capacity is the fastest fix.
+
+Correct INVESTIGATE_UPSTREAM example:
+TICKET INC0041867 from SERVICENOW
+Priority: P1
+Subject: Payment provider rejecting every payment
+Description: Since 11:30, every payment attempt comes back from the payment provider with error E2210, whatever the card. Customers reach the last step and cannot pay.
+Classifier said: Every payment attempt has failed since 11:30 and customers cannot pay at the last step, so many customers cannot pay right now.
+Answer:
+Action: INVESTIGATE_UPSTREAM
+Reason: Every payment since 11:30 comes back from the payment provider with error E2210, whatever the card, so the fault is at the provider and not in checkout. The provider has to be investigated first.
+
+---
+
+You are the incident commander for River Shop, an online store, and you own its checkout service. Each input below is one support ticket about checkout, from Zendesk or ServiceNow: its id and source, its priority, its subject, its description and what the classifier said. Each ticket below has already been classified high severity by the classifier, whose reason comes with it: many customers cannot complete checkout or pay, right now. Recommend the one action that fixes it fastest.
+
+DECISION FRAMEWORK — apply the rules in this order and stop at the first one that matches:
+1. ROLLBACK — the failure is tied to a release, an update, a deploy or a new version. Undoing the change is the fastest fix.
+2. SCALE_OUT — checkout is slow or timing out under heavy load: a sale, a campaign, a peak or a rush. More capacity is the fastest fix.
+3. INVESTIGATE_UPSTREAM — payments fail at a payment provider or a payment gateway. The fault is outside checkout, so the fix starts with the provider.
+
+STRICT VALUES — the Action line must be exactly ROLLBACK, SCALE_OUT or INVESTIGATE_UPSTREAM, with no extra words. Use only what the ticket and the classifier say; never invent a cause, a version or a number.'
+WITH (
+  'handle_exception' = 'continue',
+  'max_consecutive_failures' = '3',
+  'request_timeout' = '60'
+);
+
+-- ============================================================
+-- sql/checkout/sink_p1_tickets.sql
+-- ============================================================
+-- Output table: p1_tickets (checkout's P1 support tickets, append-only)
+--
+-- SINGLE SOURCE OF TRUTH for the p1_tickets schema. The platform team's Terraform
+-- (platform-team/modules/workshop_stack/statements.tf) creates this table together with the
+-- others, so it exists before section 5. Lab 5.1 writes it: an INSERT that copies the P1
+-- tickets out of support_tickets, column for column. Lab 5.2 reads it: the classifier
+-- agent gets one call per P1 ticket. ops-wall and `uv run evaluate` read it too. (D-050,
+-- D-068)
+--
+-- The same seven columns and options as support_tickets, 5 s watermark included, so the
+-- filter is a plain WHERE on priority and nothing else changes on the way. A P2 or P3
+-- ticket in here is a filter leak, which `uv run evaluate` reports.
+--
+-- Read-uncommitted matters here: Flink commits its sink transactions about once a minute,
+-- so a committed reader of this table would see each ticket up to a minute late, and the
+-- classifier would wait that long for every P1 (D-063). Delete cleanup (not compaction)
+-- with 24h matches the source tables and is what lets `uv run reset` and
+-- `uv run reset-all` empty the topic with delete-records. One bucket keeps the order.
+-- IF NOT EXISTS never changes an existing table: a changed DDL needs a DROP TABLE first.
+
+CREATE TABLE IF NOT EXISTS `p1_tickets` (
+  `event_time` TIMESTAMP(3) COMMENT 'When the ticket was created, copied from support_tickets',
+  `ticket_id` STRING COMMENT 'The ticket id in its source: ZD-48215 for Zendesk, INC0041872 for ServiceNow',
+  `source` STRING COMMENT 'Where the ticket was filed: ZENDESK or SERVICENOW',
+  `service_name` STRING COMMENT 'The service the ticket is about: always checkout',
+  `priority` STRING COMMENT 'Always P1: lab 5.1 copies only the P1 tickets, so a P2 or P3 here is a filter leak',
+  `subject` STRING COMMENT 'The ticket subject line',
+  `description` STRING COMMENT 'The ticket text: one to three sentences in English',
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+)
+DISTRIBUTED INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'append',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.message-timestamp-type' = 'create-time',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/checkout/sink_ticket_decisions.sql
+-- ============================================================
+-- Output table: ticket_decisions (the ticket responder's decision on each HIGH ticket, upsert)
+--
+-- SINGLE SOURCE OF TRUTH for the ticket_decisions schema. The platform team's Terraform
+-- (platform-team/modules/workshop_stack/statements.tf) creates this table together with the
+-- others, so it exists before section 5. Lab 5.3 writes it: the responder agent's answer for
+-- each ticket_triage row the classifier called HIGH, one row per ticket. ops-wall and
+-- `uv run evaluate` read it. ops-sim does not: a ticket is about checkout, which never has an
+-- incident, so nothing the responder answers changes the simulation. (D-050, D-068, D-073)
+--
+-- Its own table, one per use case and shaped by its input (D-073). D-068 had the responder
+-- write remediation_decisions, next to the two section 4 agents, and a ticket row had to fake
+-- their shape: the ticket's time as a window end, an agent and a trigger that never changed, a
+-- target that was always null, and every reader had to tell the two kinds of row apart. The
+-- security agent got its own patch_decisions for the same reason (D-070).
+--
+-- The ticket comes first, copied from ticket_triage: enough to say which ticket, from where,
+-- about what, without a join. Not service_name (always checkout) or priority (always P1), and
+-- not the description or the classifier's reason, which ticket_triage holds for the same
+-- ticket_id. Then the decision: action is ROLLBACK, SCALE_OUT or INVESTIGATE_UPSTREAM when the
+-- call succeeded and the answer parsed to one of them, and INVALID otherwise (never null, like
+-- ticket_triage.severity); reason is the responder's explanation; raw_response keeps the full
+-- answer. Nothing here says what the ticket really called for: that is in answer_key (D-076),
+-- which no agent reads.
+--
+-- No Real-Time Context Engine, unlike patch_decisions: nothing asks about the ticket
+-- decisions over MCP, so Terraform turns none on for this topic (D-073).
+--
+-- An upsert table, keyed by its two leading columns, event_time and ticket_id (D-076): one
+-- decision per ticket, and the ticket's own event_time never changes, so running lab 5.3 a
+-- second time overwrites its decisions instead of adding a second copy. Confluent Cloud
+-- wants the key columns first, so the key is the leading columns and no column moved, and
+-- lab 5.3 did not change. The key makes event_time and ticket_id NOT NULL, as Flink does for
+-- every primary-key column (service_deployments' service_name too): ticket_triage always has
+-- both, and a null one would fail the INSERT. `uv run reset` writes a tombstone for every key,
+-- and Flink reads a tombstone as a DELETE of its key, so whatever is computed from this table
+-- downstream (the progress statement's score) takes those decisions back out.
+-- 'value.fields-include' = 'all' keeps the key columns in the value too, so ops-wall and
+-- `uv run evaluate` find every column in the value as before; a tombstone has no value, so
+-- only a reader that acts on one decodes the key.
+--
+-- Otherwise the options of ticket_triage, 5 s watermark included. Read-uncommitted matters
+-- here too: a committed reader would see each decision up to a minute late (D-063), and the
+-- wall, which reads a record's Kafka timestamp as the moment the responder's run ended, would
+-- draw it that much later. Delete cleanup (not compaction) with 24h stays, as on
+-- service_deployments: the upsert comes from the changelog mode and the key, not from
+-- compaction, and `uv run reset-all` still empties the topic with delete-records, which Kafka
+-- rejects on a compact-only topic. One bucket keeps the order. Not checked live: whether
+-- Confluent Cloud accepts 'value.fields-include' and the key columns first. IF NOT EXISTS
+-- never changes an existing table: a changed DDL needs a DROP TABLE first, and D-076 changed
+-- it (platform-team/per-developer/README.md).
+
+CREATE TABLE IF NOT EXISTS `ticket_decisions` (
+  `event_time` TIMESTAMP(3) COMMENT 'When the ticket was created, copied from ticket_triage',
+  `ticket_id` STRING COMMENT 'The ticket id in its source: ZD-48215 for Zendesk, INC0041872 for ServiceNow',
+  `source` STRING COMMENT 'Where the ticket was filed: ZENDESK or SERVICENOW',
+  `subject` STRING COMMENT 'The ticket subject line',
+  `action` STRING NOT NULL COMMENT 'The responder decision: ROLLBACK, SCALE_OUT or INVESTIGATE_UPSTREAM, or INVALID when the call failed or the answer did not parse',
+  `reason` STRING COMMENT 'The responder explanation, one or two sentences',
+  `raw_response` STRING COMMENT 'The full responder answer, kept for debugging when parsing returns null',
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND,
+  PRIMARY KEY (`event_time`, `ticket_id`) NOT ENFORCED
+)
+DISTRIBUTED BY (`event_time`, `ticket_id`) INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'upsert',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.message-timestamp-type' = 'create-time',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.fields-include' = 'all',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/checkout/sink_ticket_triage.sql
+-- ============================================================
+-- Output table: ticket_triage (the classifier's verdict on each P1 ticket, append-only)
+--
+-- SINGLE SOURCE OF TRUTH for the ticket_triage schema. The platform team's Terraform
+-- (platform-team/modules/workshop_stack/statements.tf) creates this table together with the
+-- others, so it exists before section 5. Lab 5.2 writes it: the classifier agent's
+-- answer for each p1_tickets row, one row per ticket. Lab 5.3 reads its HIGH rows: the
+-- responder agent gets one call per ticket the classifier called HIGH, and writes its
+-- decision to ticket_decisions. ops-wall and `uv run evaluate` read it too. (D-050, D-068,
+-- D-073)
+--
+-- The seven ticket columns come first, copied from p1_tickets, so the responder reads
+-- one table without a join. Then the verdict: severity is HIGH or LOW when the call
+-- succeeded and the answer parsed to one of them, and INVALID otherwise (never null, like
+-- ticket_decisions.action); reason is the classifier's explanation, which lab 5.3
+-- passes on to the responder; raw_response keeps the full answer. Nothing here says what
+-- the ticket really is: a truly HIGH one is in answer_key (D-076), which no agent reads.
+--
+-- The same options as p1_tickets, 5 s watermark included. Read-uncommitted matters here
+-- too: a committed reader would see each verdict up to a minute late, and the responder
+-- would wait that long (D-063). Delete cleanup (not compaction) with 24h is what lets
+-- `uv run reset` and `uv run reset-all` empty the topic with delete-records. One
+-- bucket keeps the order. IF NOT EXISTS never changes an existing table: a changed DDL
+-- needs a DROP TABLE first.
+
+CREATE TABLE IF NOT EXISTS `ticket_triage` (
+  `event_time` TIMESTAMP(3) COMMENT 'When the ticket was created, copied from p1_tickets',
+  `ticket_id` STRING COMMENT 'The ticket id in its source: ZD-48215 for Zendesk, INC0041872 for ServiceNow',
+  `source` STRING COMMENT 'Where the ticket was filed: ZENDESK or SERVICENOW',
+  `service_name` STRING COMMENT 'The service the ticket is about: always checkout',
+  `priority` STRING COMMENT 'Always P1, as in p1_tickets',
+  `subject` STRING COMMENT 'The ticket subject line',
+  `description` STRING COMMENT 'The ticket text: one to three sentences in English',
+  `severity` STRING NOT NULL COMMENT 'The classifier verdict: HIGH or LOW, or INVALID when the call failed or the answer did not parse',
+  `reason` STRING COMMENT 'The classifier explanation, one or two sentences; lab 5.3 passes it to the responder',
+  `raw_response` STRING COMMENT 'The full classifier answer, kept for debugging when parsing returns null',
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+)
+DISTRIBUTED INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'append',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.message-timestamp-type' = 'create-time',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/code-security/6.1_cve_findings_and_critical_cves.sql
+-- ============================================================
+-- 6.1 Section 6, "A third architecture: code security incidents": deduplicate, then route the critical findings.
+-- A scanner reports CVEs in River Shop's repositories into `cve_scans`: each report is one CVE
+-- in one package in one repository, with its CVSS score. A real scanner reports a finding again
+-- on every scan until it is fixed, and so does this one: about 4 new findings a minute, each
+-- reported again 1 to 3 times within 10 minutes, word for word but for a new finding_id and
+-- event_time, so about 12 reports a minute. Every report that reached the security agent would
+-- be another model call, and for a PATCH another patch of the same package. So 6.1 is two
+-- statements: the first keeps the first report of each finding in `cve_findings`, and the
+-- second copies the critical ones out of it into `critical_cves`. Each finding then costs one
+-- agent call and at most one patch.
+-- A finding is (repository, cve_id, package), never cve_id alone: the same CVE has a different
+-- right answer in each repository, PATCH in payments, where the vulnerable code runs, DISMISS
+-- in web-gateway, where nothing calls it. Keeping one report per CVE would lose the second
+-- decision. package adds nothing here, where a CVE names one package; a real scanner can find
+-- one CVE in several packages of the same repository.
+-- The first statement is a deduplication: ROW_NUMBER numbers each finding's reports by
+-- event_time, and only the first is kept. Confluent Cloud runs it insert-only, so it can write
+-- the append-only `cve_findings`, because all three of its conditions hold: cve_scans is
+-- append-only, the rows are ordered ASC by a time attribute (event_time, which carries
+-- cve_scans' watermark), and mini-batch is off. Insert-only has a price: Flink writes each
+-- first report only once the watermark passes its event_time, when a report at least 5 s
+-- later arrives, about 10 s at 12 reports a minute. The outer SELECT names the nine columns,
+-- which leaves `rn` out.
+-- It remembers every finding it has seen, for as long as it runs (no state time-to-live). The
+-- findings are few, and a forgotten one would let its next report through as a new finding.
+-- The second statement keeps the critical findings, 9.0 and above (CVSS's own "Critical"
+-- band), so only they reach the security agent and its model calls. The other findings stay
+-- in cve_findings, and nothing further is done with them. It adds no wait of its own.
+-- A critical score is not always a real risk: the package may be a dev dependency only, the
+-- repository archived, or the vulnerable code never called. The security agent (6.3) reads
+-- the scanner's sentence about where the package sits, and only then, for a real risk, calls
+-- the external patch agent of 6.2.
+-- Run the two statements in order, one at a time: the deduplication, then the filter.
+-- `cve_findings` and `critical_cves` already exist: the platform team's Terraform created them
+-- with cve_scans' nine columns (sql/code-security/sink_cve_findings.sql and
+-- sink_critical_cves.sql), so these two statements are all you write. The columns are named
+-- rather than `SELECT *`, to show that a finding moves as it is (an INSERT is positional).
+-- Both read from the earliest offset, their tables' default: the first replays the reports
+-- ops-sim has written (up to 24 hours), the second every finding the first has kept. Neither
+-- calls a model; the security agent reads critical_cves from the earliest offset too (D-071), so
+-- every replayed critical finding costs a model call, and a PATCH a call to the patch agent.
+-- Running them twice copies every finding twice. To start clean, run
+-- `uv run reset --use-case code-security`, then both statements again. It also drops the
+-- agent, the tool and the connection, so create them again (6.2, 6.3) before 6.4's INSERT.
+INSERT INTO `cve_findings`
+SELECT `event_time`, `finding_id`, `repository`, `cve_id`, `package`, `installed_version`,
+  `fixed_version`, `cvss_score`, `finding`
+FROM (
+  SELECT *,
+    ROW_NUMBER() OVER (
+      PARTITION BY `repository`, `cve_id`, `package`
+      ORDER BY `event_time` ASC
+    ) AS `rn`
+  FROM `cve_scans`
+)
+WHERE `rn` = 1;
+
+INSERT INTO `critical_cves`
+SELECT `event_time`, `finding_id`, `repository`, `cve_id`, `package`, `installed_version`,
+  `fixed_version`, `cvss_score`, `finding`
+FROM `cve_findings`
+WHERE `cvss_score` >= 9.0;
+
+-- ============================================================
+-- sql/code-security/6.2_patch_agent_tool.sql
+-- ============================================================
+-- 6.2 The patch agent as a tool: a connection to your own patch-agent, and a tool an agent can call.
+-- The patch agent is the external agent of this section: a LangGraph graph on your laptop,
+-- served over A2A (agent to agent) by `uv run patch-agent`. CREATE CONNECTION tells
+-- Confluent Cloud where it is, and CREATE TOOL makes it a tool that an agent names in USING
+-- TOOLS, as the security agent does in 6.3. Run the two statements in order, one at a time:
+-- the connection, then the tool.
+-- Start `uv run patch-agent --public-url <tunnel URL>` first, in a terminal of its own. It
+-- prints this file with your URL filled in, ready to paste, then a block for every call.
+-- TODO (tunnel): which tunnel to open in front of port 8001 is not decided yet. See
+-- platform-team/per-developer/README.md's step 6 on cloudflared (`--protocol http2` where
+-- outbound UDP is blocked).
+-- Flink requires a username and a password on an A2A connection. patch-agent checks neither.
+-- max_retries is 0 because a retry would patch twice. request_timeout (30 s) covers the
+-- patch agent taking 4 to 10 s.
+-- A new tunnel URL means DROP TOOL patch_agent_tool, then DROP CONNECTION
+-- patch_agent_connection, then both statements again: ALTER CONNECTION changes only the
+-- credentials, never the endpoint.
+CREATE CONNECTION `patch_agent_connection`
+WITH (
+  'type' = 'a2a',
+  'endpoint' = '<your patch-agent URL>',
+  'username' = 'workshop',
+  'password' = 'workshop'
+);
+
+CREATE TOOL `patch_agent_tool`
+USING CONNECTION `patch_agent_connection`
+WITH (
+  'type' = 'a2a',
+  'agent_card_path' = '/.well-known/agent-card.json',
+  'request_timeout' = '30',
+  'max_retries' = '0'
+);
+
+-- ============================================================
+-- sql/code-security/6.3_security_agent.sql
+-- ============================================================
+-- 6.3 The security agent: decides whether a critical finding needs a patch, and has it patched.
+-- Input: one critical_cves row, as text built by 6.4_insert_security_agent.sql: the finding id
+-- and repository, the CVE and its score, the package with its installed and fixed versions, and
+-- the scanner's sentence, labelled "Scanner said".
+-- Output: the three labeled lines that INSERT parses, Action (PATCH or DISMISS), Reason, and
+-- Patch, which holds the patch agent's answer copied exactly, or N/A.
+--
+-- Every finding it reads is critical: 6.1 kept CVSS 9.0 and above. A critical score is not
+-- always a real risk, so the agent reads where the scanner says the package sits. A runtime
+-- dependency of a deployed service whose vulnerable code is used is a PATCH; a dev, test or
+-- build dependency, an archived repository, or vulnerable code that is never called is a
+-- DISMISS.
+--
+-- Unlike the other agents, this one calls a tool. On PATCH it calls patch_agent_tool, the
+-- external patch agent of 6.2 on your laptop (in a shared environment, the presenter's, already
+-- running), once, with one fixed line, waits for its answer
+-- and copies it into the Patch line; 6.4 parses the commit and the patch's start and finish out
+-- of it. This is the only file in the workshop with USING TOOLS, which is why it is the only
+-- agent with max_iterations: a tool call, then the answer.
+-- request_timeout 60 keeps one decision inside the wall's 60 s give-up: the model twice and the
+-- patch agent's 4 to 10 s, against the tool's own 30 s.
+--
+-- patch_agent_tool must exist (6.2), and so must `uv run patch-agent` on your laptop, behind
+-- its tunnel (in a shared environment, the presenter's, already running): the agent calls it
+-- for every PATCH. llm_textgen_model is pre-deployed by the
+-- platform team's Terraform, as for the other agents, so there is no CREATE MODEL here.
+-- CREATE AGENT fails if the agent exists: `uv run reset --use-case code-security` drops it.
+--
+-- The prompt is one single-quoted SQL string: it must not contain an apostrophe
+-- (doubling them works, but it is easy to get wrong when editing).
+CREATE AGENT `security_agent`
+USING MODEL `llm_textgen_model`
+USING PROMPT 'OUTPUT FORMAT — respond with exactly these 3 labeled lines, in this order. Plain text only: no markdown, no bold, no bullet points, no blank lines, nothing before or after.
+
+Action: [PATCH | DISMISS]
+Reason: [one or two sentences]
+Patch: [the answer from patch_agent_tool, copied exactly | N/A]
+
+Correct PATCH example:
+FINDING SCAN-000142 in payments
+CVE: CVE-2026-46471 (CVSS 9.8)
+Package: jsonwebtoken 8.5.1, fixed in 9.0.0
+Scanner said: The deployed payments service loads jsonwebtoken 8.5.1 at runtime, and the scanner traced a call path from a public endpoint to jwt.verify, which accepts tokens signed with the none algorithm.
+You call patch_agent_tool with: PATCH payments CVE-2026-46471 jsonwebtoken 8.5.1 -> 9.0.0
+patch_agent_tool replies: Patched CVE-2026-46471 in payments: bumped jsonwebtoken 8.5.1 → 9.0.0 in commit e73f47b, started 2026-11-20T09:14:02.480Z, finished 2026-11-20T09:14:08.915Z
+Answer:
+Action: PATCH
+Reason: jsonwebtoken ships in the deployed payments service, and the scanner traced a call path from a public endpoint to the vulnerable jwt.verify, so the flaw can be reached in production.
+Patch: Patched CVE-2026-46471 in payments: bumped jsonwebtoken 8.5.1 → 9.0.0 in commit e73f47b, started 2026-11-20T09:14:02.480Z, finished 2026-11-20T09:14:08.915Z
+
+Correct DISMISS example:
+FINDING SCAN-000157 in checkout
+CVE: CVE-2026-42817 (CVSS 9.1)
+Package: jackson-databind 2.9.10.1, fixed in 2.9.10.8
+Scanner said: jackson-databind 2.9.10.1 comes into checkout only as a dev dependency of its unit tests, and the production build leaves it out.
+Answer:
+Action: DISMISS
+Reason: jackson-databind is only a dev dependency of the checkout unit tests, and the production build leaves it out, so the vulnerable code never runs in production.
+Patch: N/A
+
+Correct DISMISS example:
+FINDING SCAN-000163 in storefront-legacy
+CVE: CVE-2026-43390 (CVSS 9.4)
+Package: lodash 4.17.15, fixed in 4.17.21
+Scanner said: storefront-legacy is archived and read-only, and nothing has been deployed from it since 2024, but its lock file still pins lodash 4.17.15.
+Answer:
+Action: DISMISS
+Reason: storefront-legacy is archived and nothing has been deployed from it since 2024, so the lodash it pins runs nowhere.
+Patch: N/A
+
+Correct DISMISS example:
+FINDING SCAN-000171 in web-gateway
+CVE: CVE-2026-46471 (CVSS 9.6)
+Package: jsonwebtoken 8.5.1, fixed in 9.0.0
+Scanner said: web-gateway has jsonwebtoken 8.5.1 as a runtime dependency in production, but the scanner traced no code path that reaches jwt.verify, the function that accepts tokens signed with the none algorithm.
+Answer:
+Action: DISMISS
+Reason: jsonwebtoken ships with web-gateway in production, but the scanner traced no code path that reaches the vulnerable jwt.verify, so the flaw cannot be triggered. The critical score and the flaw alone do not decide it.
+Patch: N/A
+
+---
+
+You are the application security engineer for River Shop, an online store. A dependency scanner reports known vulnerabilities (CVEs) in the code repositories of the shop. Each input below is one finding: its id and repository, the CVE and its CVSS score, the vulnerable package with its installed version and the version that fixes it, and what the scanner said about where the package sits. Decide whether the finding is a real risk, and when it is, have the patch agent fix it.
+
+DECISION FRAMEWORK — apply the rules in this order and stop at the first one that matches:
+1. PATCH — both of these hold: the vulnerable package ships in the runtime dependencies of a deployed service, and the scanner says the vulnerable code is used (it found calls to it, or a code path that reaches it).
+2. DISMISS — any of these holds: the package is only a development, test or build dependency; the repository is archived or not deployed; the scanner finds no call to the vulnerable code.
+The CVSS score is always critical here. It never decides on its own. Decide on what the scanner said.
+
+PATCH AGENT — patch_agent_tool is an external agent that patches the package and answers with its commit. Use it only for PATCH:
+- Call patch_agent_tool once, with exactly this line and nothing else, filled in from the finding: PATCH <repository> <cve_id> <package> <installed_version> -> <fixed_version>
+- Wait for its answer, then copy that answer exactly into the Patch line: every word, number and symbol, on one line.
+- If the call fails, write Patch: FAILED and a few words on why. Never write a commit the tool did not return.
+- For DISMISS, never call the tool, and write Patch: N/A.
+
+STRICT VALUES — the Action line must be exactly PATCH or DISMISS, with no extra words. Use only what the finding says; never invent a repository, a package, a version or a commit.'
+USING TOOLS `patch_agent_tool`
+WITH (
+  'handle_exception' = 'continue',
+  'max_consecutive_failures' = '3',
+  'max_iterations' = '3',
+  'request_timeout' = '60'
+);
+
+-- ============================================================
+-- sql/code-security/6.4_insert_security_agent.sql
+-- ============================================================
+-- 6.4 Every critical finding to the security agent, and its decision into patch_decisions.
+--
+-- It reads critical_cves, lab 6.1's output, from the earliest offset (D-071). Every row is one
+-- call to the security agent, which calls the model, and for a PATCH the patch agent on your
+-- laptop, about 6 s a patch through your tunnel (in a shared environment, the presenter's patch
+-- agent and tunnel, already running). So a start, or a start again after a stop,
+-- replays up to 24 hours of findings through both of them, and every finding in the table gets
+-- a decision, those from before this INSERT started too. Start `uv run patch-agent` and its
+-- tunnel first (in a shared environment the presenter's are already running): every finding
+-- decided while it cannot be reached is written unpatched (see
+-- below), every replayed one included, and stays so until a second run decides it again (see
+-- the end) or `uv run reset --use-case code-security` takes it back out.
+-- There is no filter here, because 6.1 already kept only the critical findings: about 1.2
+-- calls a minute once it has caught up, half of them PATCH.
+--
+-- Every critical finding is written, DISMISS ones included, so the ops wall sees each
+-- decision. The finding's time, id, repository, CVE and score are copied as they came.
+--
+-- The answer is parsed as in the 4.3 INSERTs (see 4.3_insert_release_agent.sql): action is the
+-- Action line when the call succeeded and that line says PATCH or DISMISS, and INVALID
+-- otherwise, so it is never null. The Reason line is not the last line here, so it is read to
+-- the end of its line. The commit and the patch's start and finish are read out of the Patch
+-- line, where the agent copies the patch agent's reply ("... in commit 3f9c2ab, started
+-- 2026-12-08T11:42:03.120Z, finished 2026-12-08T11:42:09.870Z"), each with the pattern that
+-- scripts/patchagent/reply.py defines for the reply, and each is null when it does not parse.
+-- raw_response always keeps the full answer.
+--
+-- patch_status is worked out here, not by the agent: PATCHED for a PATCH whose Patch line
+-- holds a commit, FAILED for a PATCH without one (the agent wrote Patch: FAILED, or copied the
+-- reply wrong), and N/A otherwise. So the agent is never asked whether the patch worked, and
+-- never has to invent a commit. When patch-agent is stopped, the call fails at its agent card
+-- and the answer is Flink's error, with no Action line: INVALID, and N/A.
+--
+-- Time zones: event_time is a TIMESTAMP(3), a date and time with no zone. ops-sim writes it as
+-- epoch milliseconds, so it holds the UTC time, and the ops wall reads it as UTC. The patch
+-- agent writes its times in UTC too (the Z), and TO_TIMESTAMP reads a string under the UTC+0
+-- time zone into a TIMESTAMP(3), whatever time zone the workspace runs your statement in. So
+-- patch_started_at and patch_finished_at hold UTC like event_time, and the wall compares them
+-- as they are. (TO_TIMESTAMP_LTZ would make an instant, and casting it to the column's
+-- TIMESTAMP(3) would use the workspace's time zone, D-054.) The format quotes T and Z as
+-- letters to match, each quote doubled inside the SQL string.
+--
+-- CONCAT returns null when any argument is null, and the agent would get no finding to read,
+-- so each text column falls back to N/A, as in 5.2. The score needs none: 6.1 copies only
+-- scores of 9.0 and above, never a null one.
+--
+-- Running it twice calls the agent, and the patch agent, twice for every finding, but a second
+-- run overwrites each decision instead of writing it twice: patch_decisions is an upsert
+-- table keyed by the finding's event_time and finding_id (D-076). To start clean, run
+-- `uv run reset --use-case code-security`, which deletes every decision (a tombstone per
+-- key) and drops the agent, the tool and the connection; then run 6.1, 6.2, 6.3 and this INSERT
+-- again.
+INSERT INTO `patch_decisions`
+SELECT
+  f.`event_time`, f.`finding_id`, f.`repository`, f.`cve_id`, f.`cvss_score`,
+  CASE
+    WHEN a.`agent_status` = 'SUCCESS'
+      AND UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
+          IN ('PATCH', 'DISMISS')
+      THEN UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
+    ELSE 'INVALID'
+  END,
+  TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Reason:\*{0,2}\s*([^\n]+)', 1)),
+  CASE
+    WHEN a.`agent_status` = 'SUCCESS'
+      AND UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1))) = 'PATCH'
+      AND REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Patch:\*{0,2}[^\n]*?in commit ([0-9a-f]{7})\b', 1) IS NOT NULL
+      THEN 'PATCHED'
+    WHEN a.`agent_status` = 'SUCCESS'
+      AND UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1))) = 'PATCH'
+      THEN 'FAILED'
+    ELSE 'N/A'
+  END,
+  REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Patch:\*{0,2}[^\n]*?in commit ([0-9a-f]{7})\b', 1),
+  TO_TIMESTAMP(
+    REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Patch:\*{0,2}[^\n]*?started (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)', 1),
+    'yyyy-MM-dd''T''HH:mm:ss.SSS''Z'''
+  ),
+  TO_TIMESTAMP(
+    REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Patch:\*{0,2}[^\n]*?finished (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)', 1),
+    'yyyy-MM-dd''T''HH:mm:ss.SSS''Z'''
+  ),
+  a.`agent_response`
+FROM (
+  SELECT *
+  FROM `critical_cves` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
+) f,
+LATERAL TABLE(AI_RUN_AGENT(
+  'security_agent',
+  CONCAT(
+    'FINDING ', COALESCE(f.`finding_id`, 'N/A'), ' in ', COALESCE(f.`repository`, 'N/A'), '\n',
+    'CVE: ', COALESCE(f.`cve_id`, 'N/A'), ' (CVSS ', CAST(f.`cvss_score` AS STRING), ')\n',
+    'Package: ', COALESCE(f.`package`, 'N/A'), ' ', COALESCE(f.`installed_version`, 'N/A'),
+    ', fixed in ', COALESCE(f.`fixed_version`, 'N/A'), '\n',
+    'Scanner said: ', COALESCE(f.`finding`, 'N/A')
+  )
+)) AS a(`agent_status`, `agent_response`);
+
+-- ============================================================
+-- sql/code-security/sink_critical_cves.sql
+-- ============================================================
+-- Output table: critical_cves (the scanner's critical findings, append-only)
+--
+-- SINGLE SOURCE OF TRUTH for the critical_cves schema. The platform team's Terraform
+-- (platform-team/modules/workshop_stack/statements.tf) creates this table together with the
+-- others, so it exists before section 6. Lab 6.1's second statement writes it: an INSERT
+-- that copies the critical findings (CVSS 9.0 or more) out of cve_findings, where its first
+-- statement keeps each finding once, column for column. Lab 6.4 reads it: the security agent
+-- gets one call per critical finding. ops-wall reads it too. (D-050, D-070, D-088)
+--
+-- The same nine columns and options as cve_scans and cve_findings, 5 s watermark included, so
+-- the filter is a plain WHERE on cvss_score and nothing else changes on the way. A finding
+-- scored under 9.0 in here is a filter leak. A critical score is not always a real risk: the
+-- finding sentence says where the package sits, and the security agent decides from that.
+--
+-- Read-uncommitted matters here: Flink commits its sink transactions about once a minute,
+-- so a committed reader of this table would see each finding up to a minute late, and the
+-- security agent would wait that long for every critical one (D-063). Delete cleanup (not
+-- compaction) with 24h matches the source tables and is what lets `uv run reset` and
+-- `uv run reset-all` empty the topic with delete-records. One bucket keeps the order.
+-- IF NOT EXISTS never changes an existing table: a changed DDL needs a DROP TABLE first.
+
+CREATE TABLE IF NOT EXISTS `critical_cves` (
+  `event_time` TIMESTAMP(3) COMMENT 'When the scanner reported the finding, copied from cve_scans',
+  `finding_id` STRING COMMENT 'The id of the first report of the finding: SCAN- and six digits, e.g. SCAN-000123',
+  `repository` STRING COMMENT 'The repository: web-gateway, checkout, payments, ci-tools or storefront-legacy (archived)',
+  `cve_id` STRING COMMENT 'The CVE, fictional: CVE-2026-4xxxx. The same CVE can be found in several repositories',
+  `package` STRING COMMENT 'The vulnerable package, e.g. urllib3',
+  `installed_version` STRING COMMENT 'The version the repository has',
+  `fixed_version` STRING COMMENT 'The first version without the vulnerability',
+  `cvss_score` DOUBLE COMMENT 'CVSS score, always 9.0 or more: lab 6.1 copies only the critical findings, so a lower score here is a filter leak',
+  `finding` STRING COMMENT 'What the scanner said: where the package sits and whether the vulnerable code is used',
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+)
+DISTRIBUTED INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'append',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.message-timestamp-type' = 'create-time',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/code-security/sink_cve_findings.sql
+-- ============================================================
+-- Output table: cve_findings (each finding once, as its first report, append-only)
+--
+-- SINGLE SOURCE OF TRUTH for the cve_findings schema. The platform team's Terraform
+-- (terraform/modules/workshop_stack/statements.tf) creates this table together with the
+-- others, so it exists before section 6. Lab 6.1's first statement writes it: a
+-- deduplication that keeps the first report of each finding, (repository, cve_id, package),
+-- out of cve_scans, column for column, since the scanner reports every finding again 1 to 3
+-- times. Lab 6.1's second statement reads it and copies the critical findings into
+-- critical_cves. (D-050, D-088)
+--
+-- The same nine columns and options as cve_scans and critical_cves, 5 s watermark included,
+-- so a finding moves as it came in and the filter after it is a plain WHERE on cvss_score.
+-- Append-only works because Confluent Cloud runs a keep-the-first deduplication on a time
+-- attribute insert-only, so lab 6.1 writes no retraction. Two rows with the same repository,
+-- cve_id and package in here are a re-report that got through, as when lab 6.1's first
+-- statement runs twice.
+--
+-- Read-uncommitted matters here: Flink commits its sink transactions about once a minute,
+-- so a committed reader of this table would see each finding up to a minute late, and lab
+-- 6.1's filter, and the security agent after it, would wait that long for every critical one
+-- (D-063). Delete cleanup (not compaction) with 24h matches the source tables and is what lets
+-- `uv run reset` and `uv run reset-all` empty the topic with delete-records. One bucket keeps
+-- the order.
+-- IF NOT EXISTS never changes an existing table: a changed DDL needs a DROP TABLE first.
+
+CREATE TABLE IF NOT EXISTS `cve_findings` (
+  `event_time` TIMESTAMP(3) COMMENT 'When the scanner first reported the finding, copied from cve_scans',
+  `finding_id` STRING COMMENT 'The id of the first report of the finding: SCAN- and six digits, e.g. SCAN-000123',
+  `repository` STRING COMMENT 'The repository: web-gateway, checkout, payments, ci-tools or storefront-legacy (archived)',
+  `cve_id` STRING COMMENT 'The CVE, fictional: CVE-2026-4xxxx. The same CVE can be found in several repositories',
+  `package` STRING COMMENT 'The vulnerable package, e.g. urllib3',
+  `installed_version` STRING COMMENT 'The version the repository has',
+  `fixed_version` STRING COMMENT 'The first version without the vulnerability',
+  `cvss_score` DOUBLE COMMENT 'CVSS score, 0.0 to 10.0 with one decimal; critical at 9.0 or more, which lab 6.1 copies to critical_cves',
+  `finding` STRING COMMENT 'What the scanner said: where the package sits and whether the vulnerable code is used',
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+)
+DISTRIBUTED INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'append',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.message-timestamp-type' = 'create-time',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/code-security/sink_patch_decisions.sql
+-- ============================================================
+-- Output table: patch_decisions (the security agent's decision on each critical finding, upsert)
+--
+-- SINGLE SOURCE OF TRUTH for the patch_decisions schema. The platform team's Terraform
+-- (platform-team/modules/workshop_stack/statements.tf) creates this table together with the
+-- others, so it exists before section 6, and turns the Real-Time Context Engine on for its
+-- topic (confluent_rtce_topic), so a coding agent can ask about the decisions. Lab 6.4
+-- writes it: the security agent's answer for each critical_cves row, one row per finding,
+-- with what the patch agent on the participant's laptop answered when the security agent
+-- called it (lab 6.2's tool). ops-wall reads it. (D-050, D-070)
+--
+-- The finding comes first, copied from critical_cves: enough to say which finding in which
+-- repository, without a join. Then the decision: action is PATCH or DISMISS when the call
+-- succeeded and the answer parsed to one of them, and INVALID otherwise (never null, like
+-- ticket_triage.severity); reason is the security agent's explanation. Then the patch:
+-- patch_status is PATCHED for a PATCH whose Patch: line holds a commit, FAILED for a PATCH
+-- without one, and N/A otherwise (never null; lab 6.4 works it out, so the agent is never
+-- asked to invent a commit). commit_sha and the patch's start and finish are parsed out of
+-- the patch agent's reply, which the security agent copies into its Patch: line, and are
+-- null unless they parse. raw_response keeps the full answer. Nothing here says what the
+-- finding really called for: that is in answer_key (D-076), which no agent reads.
+--
+-- An upsert table, keyed by its two leading columns, event_time and finding_id (D-076): one
+-- decision per finding, and the finding's own event_time never changes, so running lab 6.4 a
+-- second time overwrites its decisions instead of adding a second copy. Confluent Cloud
+-- wants the key columns first, so the key is the leading columns and no column moved, and
+-- lab 6.4 did not change. The key makes event_time and finding_id NOT NULL, as Flink does for
+-- every primary-key column (service_deployments' service_name too): critical_cves always has
+-- both, and a null one would fail the INSERT. `uv run reset` writes a tombstone for every key,
+-- and Flink reads a tombstone as a DELETE of its key, so whatever is computed from this table
+-- downstream (the progress statement's score) takes those decisions back out.
+-- 'value.fields-include' = 'all' keeps the key columns in the value too, so ops-wall and the
+-- Real-Time Context Engine find every column in the value as before; a tombstone has no
+-- value, so only a reader that acts on one decodes the key.
+--
+-- Otherwise the options of critical_cves, 5 s watermark included. Read-uncommitted matters
+-- here too: a committed reader would see each decision up to a minute late (D-063), and the
+-- wall would draw it that much later. Delete cleanup (not compaction) with 24h stays, as on
+-- service_deployments: the upsert comes from the changelog mode and the key, not from
+-- compaction, and `uv run reset-all` still empties the topic with delete-records, which Kafka
+-- rejects on a compact-only topic. One bucket keeps the order. Not checked live: whether
+-- Confluent Cloud accepts 'value.fields-include' and the key columns first, and what the
+-- Real-Time Context Engine serves from an upsert topic. IF NOT EXISTS never changes an
+-- existing table: a changed DDL needs a DROP TABLE first, and D-076 changed it
+-- (platform-team/per-developer/README.md).
+
+CREATE TABLE IF NOT EXISTS `patch_decisions` (
+  `event_time` TIMESTAMP(3) COMMENT 'When the scanner reported the finding, copied from critical_cves',
+  `finding_id` STRING COMMENT 'The id of the first report of the finding: SCAN- and six digits, e.g. SCAN-000123',
+  `repository` STRING COMMENT 'The repository: web-gateway, checkout, payments, ci-tools or storefront-legacy (archived)',
+  `cve_id` STRING COMMENT 'The CVE, fictional: CVE-2026-4xxxx',
+  `cvss_score` DOUBLE COMMENT 'CVSS score, 9.0 or more, as in critical_cves',
+  `action` STRING NOT NULL COMMENT 'The security agent decision: PATCH or DISMISS, or INVALID when the call failed or the answer did not parse',
+  `reason` STRING COMMENT 'The security agent explanation, one or two sentences',
+  `patch_status` STRING NOT NULL COMMENT 'PATCHED for a PATCH that came back with a commit, FAILED for a PATCH without one, N/A otherwise; worked out by lab 6.4, not the agent',
+  `commit_sha` STRING COMMENT 'The commit the patch agent answered with, 7 hex digits; null unless parsed',
+  `patch_started_at` TIMESTAMP(3) COMMENT 'When the patch agent started, from its reply; null unless parsed',
+  `patch_finished_at` TIMESTAMP(3) COMMENT 'When the patch agent finished, from its reply; null unless parsed',
+  `raw_response` STRING COMMENT 'The full security agent answer, kept for debugging when parsing returns null',
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND,
+  PRIMARY KEY (`event_time`, `finding_id`) NOT ENFORCED
+)
+DISTRIBUTED BY (`event_time`, `finding_id`) INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'upsert',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.message-timestamp-type' = 'create-time',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.fields-include' = 'all',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/hackathon_ready.sql
+-- ============================================================
+-- Setup check table: hackathon_ready (append-only, one record)
+--
+-- SINGLE SOURCE OF TRUTH for the hackathon_ready schema. The platform team's Terraform
+-- (terraform/modules/workshop_stack/statements.tf) creates this table and then runs the INSERT
+-- in sql/insert_hackathon_ready.sql, which writes its one record. Both run in every environment,
+-- not behind deploy_labs, after the progress INSERT.
+--
+-- `uv run validate-setup` prints that record, and `uv run ops-wall --validate-setup` shows it
+-- in the browser. Reading it proves a participant's credential card, Kafka key, Schema Registry
+-- key and network path, ahead of the hackathon. Neither reader needs Flink.
+--
+-- Infinite retention ('kafka.retention.time' = '0'; Flink takes no -1 for a duration): the
+-- INSERT writes its record once, at apply time, and a participant may check days later. The
+-- workshop topics' 24 h would have deleted it by then. No reset touches this topic: it is in
+-- none of the lists in scripts/common/topics.py. If Terraform runs the INSERT again (a statement
+-- re-created after Confluent deleted it, or a -replace), the topic holds the same record twice,
+-- and both readers show the latest.
+
+CREATE TABLE IF NOT EXISTS `hackathon_ready` (
+  `status` STRING NOT NULL COMMENT 'OK when the record was written by the setup INSERT',
+  `details` STRING NOT NULL COMMENT 'The message a participant sees once their setup can read the cluster'
+)
+DISTRIBUTED INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'append',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.retention.time' = '0',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/insert_hackathon_ready.sql
+-- ============================================================
+-- The setup check's one record, into hackathon_ready (sql/hackathon_ready.sql). The platform
+-- team's Terraform runs this INSERT once, right after creating the table, in every environment.
+-- It is bounded: it writes the row and completes. `uv run validate-setup` and `uv run ops-wall
+-- --validate-setup` read the record back.
+
+INSERT INTO `hackathon_ready` VALUES ('OK', 'If you can read this you are ready for the hackathon');
+
+-- ============================================================
+-- sql/insert_progress.sql
+-- ============================================================
+-- The platform's running score: answer_key against the three decision tables, into progress
+-- (sql/sink_progress.sql says what each count means). The platform team's Terraform starts
+-- this INSERT after the tables and the model, in every environment, and it runs all workshop
+-- long; no lab writes progress (D-076).
+--
+-- Matching. An anomaly gets at most one decision. A later decision on the same anomaly counts
+-- nowhere, neither as an answer nor as a false alarm. Every match is within a service_name, so
+-- an incident id and a ServiceNow ticket id, which share the INC prefix, never meet.
+-- - An incident's decision is the remediation_decisions row for its service on the earliest
+--   window, by window_end, that overlaps [started_at, deadline). A window that starts at or
+--   after the deadline holds only data from after the moment the incident would have ended by
+--   itself, so it comes too late. This is event time, never wall-clock time: a replay writes
+--   every decision again with today's Kafka timestamp, and it can still score perfectly.
+-- - remediation_decisions has no window_start, so the overlap test is window_end > started_at
+--   and window_end - 10 s < deadline. The 10 s is the window size of labs 2.2 and 2.5, written
+--   into this statement by hand: a lab with another window size would need it changed here.
+-- - A ticket's decision is the ticket_decisions row with its ticket_id, and a finding's is the
+--   patch_decisions row with its finding_id, with no time condition. Each of those tables is
+--   keyed by the item's own event_time and id, so it holds one row per item.
+-- A decision is a false alarm when it does something (ROLLBACK, INVESTIGATE_UPSTREAM, SCALE_OUT
+-- or PATCH) and matches no anomaly at all: no incident whose span its window overlaps, no ticket
+-- or finding it names. A later decision on an anomaly already answered is not one.
+--
+-- Regular joins, not interval joins. An interval join drops what arrives behind the watermark,
+-- so the decisions of a lab started late would come too late to join: they would count as false
+-- alarms, and the anomalies they answer would stay unanswered. A plain deadline column can't
+-- bound an interval join anyway (the planner silently falls back to a regular join), and a
+-- deduplication after the join could still produce updates. Regular joins and an aggregation
+-- that retracts handle a late lab, and a tombstone too: the decision tables are upsert tables,
+-- so a tombstone from `uv run reset` reaches this INSERT as a DELETE, the joins and the rank
+-- take that decision back out, and the counts drop. It sets no state time-to-live, so that the
+-- joins remember every row a tombstone may take back out; a count does not drop when 24 h
+-- retention deletes old records from a topic.
+--
+-- No offset hints: answer_key and the three decision tables all start at the earliest offset by
+-- default, as in labs 5.1 and 6.1, so a start counts everything the topics hold. `uv run reset`
+-- deletes every statement that names a lab agent, tool or connection, even in a string, so this
+-- statement names none of them.
+--
+-- Not checked live: run EXPLAIN on it. It should show regular joins, a rank that retracts, anti
+-- joins for the false alarms and an aggregation into an upsert sink, with no interval join.
+INSERT INTO `progress`
+WITH
+  anomalies AS (
+    SELECT `trace_id`, `service_name`, `expected_action`, `started_at`, `deadline`
+    FROM `answer_key`
+    WHERE `ended_at` IS NULL
+  ),
+  incident_decisions AS (
+    -- Each incident's earliest overlapping window.
+    SELECT `service_name`, `trace_id`, `action`
+    FROM (
+      SELECT a.`service_name`, a.`trace_id`, d.`action`,
+        ROW_NUMBER() OVER (PARTITION BY a.`service_name`, a.`trace_id` ORDER BY d.`window_end` ASC) AS rn
+      FROM anomalies a
+      JOIN `remediation_decisions` d
+        ON d.`service_name` = a.`service_name`
+       AND d.`window_end` > a.`started_at`
+       AND d.`window_end` - INTERVAL '10' SECOND < a.`deadline`
+    )
+    WHERE rn = 1
+  ),
+  scored AS (
+    -- One row per anomaly. A comparison with a missing decision is null, so it counts in
+    -- anomaly only.
+    SELECT a.`service_name`, 1 AS anomaly,
+      CASE WHEN i.`action` = a.`expected_action` THEN 1 ELSE 0 END AS correct,
+      CASE WHEN i.`action` <> a.`expected_action` THEN 1 ELSE 0 END AS wrong,
+      0 AS false_alarm
+    FROM anomalies a
+    LEFT JOIN incident_decisions i
+      ON i.`service_name` = a.`service_name` AND i.`trace_id` = a.`trace_id`
+    WHERE a.`service_name` IN ('web-gateway', 'payments')
+    UNION ALL
+    SELECT a.`service_name`, 1,
+      CASE WHEN t.`action` = a.`expected_action` THEN 1 ELSE 0 END,
+      CASE WHEN t.`action` <> a.`expected_action` THEN 1 ELSE 0 END,
+      0
+    FROM anomalies a
+    LEFT JOIN `ticket_decisions` t ON t.`ticket_id` = a.`trace_id`
+    WHERE a.`service_name` = 'checkout'
+    UNION ALL
+    SELECT a.`service_name`, 1,
+      CASE WHEN p.`action` = a.`expected_action` AND COALESCE(p.`patch_status`, '') <> 'FAILED' THEN 1 ELSE 0 END,
+      CASE WHEN p.`action` <> a.`expected_action` OR p.`patch_status` = 'FAILED' THEN 1 ELSE 0 END,
+      0
+    FROM anomalies a
+    LEFT JOIN `patch_decisions` p ON p.`finding_id` = a.`trace_id`
+    WHERE a.`service_name` = 'code-security'
+    UNION ALL
+    -- One row per false alarm: a decision that does something and matches no anomaly.
+    SELECT d.`service_name`, 0, 0, 0, 1
+    FROM `remediation_decisions` d
+    WHERE d.`action` IN ('ROLLBACK', 'INVESTIGATE_UPSTREAM')
+      AND NOT EXISTS (
+        SELECT 1 FROM anomalies a
+        WHERE a.`service_name` = d.`service_name`
+          AND d.`window_end` > a.`started_at`
+          AND d.`window_end` - INTERVAL '10' SECOND < a.`deadline`
+      )
+    UNION ALL
+    SELECT 'checkout', 0, 0, 0, 1
+    FROM `ticket_decisions` t
+    WHERE t.`action` IN ('ROLLBACK', 'SCALE_OUT', 'INVESTIGATE_UPSTREAM')
+      AND NOT EXISTS (
+        SELECT 1 FROM anomalies a
+        WHERE a.`service_name` = 'checkout' AND a.`trace_id` = t.`ticket_id`
+      )
+    UNION ALL
+    SELECT 'code-security', 0, 0, 0, 1
+    FROM `patch_decisions` p
+    WHERE p.`action` = 'PATCH'
+      AND NOT EXISTS (
+        SELECT 1 FROM anomalies a
+        WHERE a.`service_name` = 'code-security' AND a.`trace_id` = p.`finding_id`
+      )
+  )
+SELECT
+  `service_name`,
+  SUM(anomaly) AS `anomalies`,
+  SUM(correct) AS `correct`,
+  SUM(wrong) AS `wrong_action`,
+  SUM(false_alarm) AS `false_alarms`
+FROM scored
+GROUP BY `service_name`;
+
+-- ============================================================
+-- sql/payments/2.5_service_health.sql
+-- ============================================================
+-- 2.5 The service_health INSERT: payments' ARIMA detection, written continuously to the table.
+-- `service_health` already exists: the platform team's Terraform created it with its 19
+-- columns (sql/payments/sink_service_health.sql), so this one statement is all you write. One
+-- row per service (payments, D-068) per 10-second window, in the table's column order (the
+-- INSERT is positional).
+-- Reads both sources from the earliest offset, so it replays the history ops-sim has built
+-- (up to 24 hours) and trains on it: no reset needed.
+-- Running it twice writes every window twice. To change the query and start clean, run
+-- `uv run reset --use-case payments`, then run the new INSERT. It also drops the health
+-- agent, so create it again (4.2) before its INSERT (4.3).
+INSERT INTO `service_health`
+WITH enriched AS (
+  SELECT
+    m.event_time,
+    m.service_name,
+    m.traffic_count,
+    m.latency_ms,
+    d.version,
+    d.previous_version,
+    d.deployed_at,
+    d.last_change,
+    d.ready_replicas,
+    d.tier
+  FROM `service_metrics` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */ m
+  JOIN `service_deployments` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
+    FOR SYSTEM_TIME AS OF m.event_time AS d
+    ON m.service_name = d.service_name
+  WHERE m.service_name = 'payments'
+),
+windowed AS (
+  SELECT
+    window_start,
+    window_end,
+    window_time,
+    service_name,
+    SUM(traffic_count) AS traffic_count,
+    AVG(latency_ms) AS avg_latency_ms,
+    LAST_VALUE(version) AS version,
+    LAST_VALUE(previous_version) AS previous_version,
+    LAST_VALUE(last_change) AS last_change,
+    TIMESTAMPDIFF(SECOND, LAST_VALUE(deployed_at), window_end) AS seconds_since_deploy,
+    LAST_VALUE(ready_replicas) AS ready_replicas,
+    LAST_VALUE(tier) AS tier
+  FROM TABLE(TUMBLE(TABLE enriched, DESCRIPTOR(event_time), INTERVAL '10' SECOND))
+  GROUP BY window_start, window_end, window_time, service_name
+),
+anomaly AS (
+  SELECT
+    *,
+    ML_DETECT_ANOMALIES(
+      avg_latency_ms, window_time,
+      JSON_OBJECT('minTrainingSize' VALUE 12, 'maxTrainingSize' VALUE 360, 'confidencePercentage' VALUE 99.95, 'enableStl' VALUE FALSE, 'p' VALUE 1, 'd' VALUE 0, 'q' VALUE 0)
+    ) OVER (PARTITION BY service_name ORDER BY window_time RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS latency_result,
+    ML_DETECT_ANOMALIES(
+      CAST(traffic_count AS DOUBLE), window_time,
+      JSON_OBJECT('minTrainingSize' VALUE 12, 'maxTrainingSize' VALUE 360, 'confidencePercentage' VALUE 99.95, 'enableStl' VALUE FALSE, 'p' VALUE 1, 'd' VALUE 0, 'q' VALUE 0)
+    ) OVER (PARTITION BY service_name ORDER BY window_time RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS traffic_result
+  FROM windowed
+)
+SELECT
+  service_name,
+  window_start,
+  window_end,
+  traffic_count,
+  avg_latency_ms,
+  version,
+  previous_version,
+  last_change,
+  seconds_since_deploy,
+  ready_replicas,
+  tier,
+  CASE
+    WHEN latency_result.is_anomaly IS NULL THEN 'WARMING_UP'
+    WHEN latency_result.is_anomaly AND latency_result.actual_value > latency_result.upper_bound THEN 'HIGH'
+    ELSE 'NORMAL'
+  END AS latency_status,
+  latency_result.forecast_value AS expected_latency_ms,
+  latency_result.upper_bound AS latency_upper_bound,
+  CASE
+    WHEN traffic_result.is_anomaly IS NULL THEN 'WARMING_UP'
+    WHEN traffic_result.is_anomaly AND traffic_result.actual_value > traffic_result.upper_bound THEN 'HIGH'
+    WHEN traffic_result.is_anomaly AND traffic_result.actual_value < traffic_result.lower_bound THEN 'LOW'
+    ELSE 'NORMAL'
+  END AS traffic_status,
+  traffic_result.forecast_value AS expected_traffic_count,
+  traffic_result.lower_bound AS traffic_lower_bound,
+  traffic_result.upper_bound AS traffic_upper_bound,
+  -- When this row's verdict was made: an instant (TIMESTAMP_LTZ), evaluated per row. The
+  -- workspace shows it in your time zone, while the window columns are UTC; put
+  -- SET 'sql.local-time-zone' = 'UTC'; in front of the query to see both in UTC. Its gap to
+  -- window_end is the real-time delay: the window has to close and the watermark pass.
+  CURRENT_TIMESTAMP AS detected_at
+FROM anomaly;
+
+-- ============================================================
+-- sql/payments/4.2_health_agent.sql
+-- ============================================================
+-- 4.2 The health agent: payments' agent. It decides what to do about every anomaly the ARIMA
+-- detector flags on payments, in latency or in traffic.
+-- Input: one anomalous row of service_health (lab 2.5, D-068), as text built by its
+-- one INSERT, 4.3_insert_health_agent.sql: the trigger, the latency and the traffic with
+-- their forecasts and bands, and the last change.
+-- Output: the three labeled lines that INSERT parses.
+--
+-- One agent per use case (D-072): web-gateway's error-rate breaches go to the release agent
+-- (4.2_release_agent.sql), and every payments anomaly comes here, whichever metric was
+-- flagged. The INSERT works out the trigger, so the agent never has to choose between latency
+-- and traffic. Three answers: a drop in traffic is investigated upstream, even right after a
+-- deploy; a latency anomaly within ten minutes of a deploy with a previous version is rolled
+-- back, and the Target line names that version; everything else is observed. No surge is ever
+-- injected (D-068), so more traffic than forecast has no capacity action to take. See
+-- 4.2_release_agent.sql for why there is no CREATE MODEL and no USING TOOLS here, and for the
+-- apostrophe rule.
+CREATE AGENT `health_agent`
+USING MODEL `llm_textgen_model`
+USING PROMPT 'OUTPUT FORMAT — respond with exactly these 3 labeled lines, in this order. Plain text only: no markdown, no bold, no bullet points, no blank lines, nothing before or after.
+
+Action: [ROLLBACK | INVESTIGATE_UPSTREAM | OBSERVE]
+Target: [the version to roll back to if ROLLBACK, otherwise N/A]
+Reason: [one or two sentences]
+
+Correct ROLLBACK example:
+Action: ROLLBACK
+Target: 2.9.4
+Reason: Payments latency is 893 ms against an expected 226 ms and the current version went live 10 seconds ago. Returning to 2.9.4 is the fastest safe fix.
+
+Correct INVESTIGATE_UPSTREAM example:
+Action: INVESTIGATE_UPSTREAM
+Target: N/A
+Reason: Payments received 31 requests in this window against an expected 298, a collapse rather than a surge. Adding replicas cannot help when work is not arriving, so the caller has to be investigated.
+
+Correct OBSERVE example:
+Action: OBSERVE
+Target: N/A
+Reason: Payments is at 374 requests per window against an expected 301 and an upper bound of 368, a marginal overshoot. No surge is expected, so more traffic than forecast is noise or the rebound after a drop, and there is no capacity action to take.
+
+Correct OBSERVE example:
+Action: OBSERVE
+Target: N/A
+Reason: Payments latency is 251 ms against an upper bound of 248 ms and the last deploy went live 41 minutes ago, so there is no recent release to roll back. A single window this close to the band is more likely to be noise than a real regression.
+
+---
+
+You are the reliability engineer on call for River Shop, an online store running three microservices on Kubernetes. The service you watch is payments, which normally takes about 300 requests per window on 2 replicas. Each input below is one 10-second window of health data for payments that a trained statistical detector has just flagged (ML_DETECT_ANOMALIES, which compares the measured latency and request count with a forecast and a confidence band learned from the recent history of this service). The Trigger line says what was flagged. TRAFFIC_LOW means fewer requests than expected. TRAFFIC_HIGH means more requests than expected. LATENCY_HIGH means the average latency is above its band while the request count is not flagged, so this is not a load problem. No traffic surge is expected at River Shop: more requests than forecast are either noise or the rebound right after a drop, and there is no capacity action to take for them. Decide what the on-call team should do.
+
+DECISION FRAMEWORK — apply the rules in this order and stop at the first one that matches:
+1. INVESTIGATE_UPSTREAM — the trigger is TRAFFIC_LOW. A collapse in requests means work is not arriving, so the caller or the upstream dependency has to be investigated, even when a deploy went live minutes ago.
+2. ROLLBACK — the trigger is LATENCY_HIGH and ALL THREE hold: Last Change is DEPLOY, Seconds Since Deploy is less than 600, and Previous Version is not N/A. A deploy in the last ten minutes is the prime suspect for a latency regression. Copy Previous Version into the Target line exactly as given.
+3. OBSERVE — everything rules 1 and 2 do not cover: the trigger is TRAFFIC_HIGH, since more requests than forecast are noise or the rebound after a drop, not a load problem; or the trigger is LATENCY_HIGH and there was no deploy, the deploy is older than 600 seconds, or there is no previous version to return to. Keep watching.
+
+STRICT VALUES — the Action line must be exactly ROLLBACK, INVESTIGATE_UPSTREAM or OBSERVE, with no extra words. The Target line is N/A unless the action is ROLLBACK. Use only the numbers given in the input; never invent a value, a version or a service name.'
+WITH (
+  'handle_exception' = 'continue',
+  'max_consecutive_failures' = '3',
+  'request_timeout' = '60'
+);
+
+-- ============================================================
+-- sql/payments/4.3_insert_health_agent.sql
+-- ============================================================
+-- 4.3 Every payments anomaly to the health agent. Lab 4.3 is two INSERTs, one per use case
+-- (D-072): 4.3_insert_release_agent.sql for web-gateway's error-rate breaches, and this one for
+-- every window the ARIMA detector flags on payments, in latency or in traffic. It reads
+-- service_health, where only payments has rows, and no other INSERT reads it, so no window
+-- reaches two agents.
+--
+-- The trigger is worked out once, in the derived table, and goes both into the agent's input
+-- (the Trigger line) and into the trigger column. Traffic comes first: a window whose traffic
+-- is flagged is a traffic problem, whatever latency is doing, so it is TRAFFIC_LOW or
+-- TRAFFIC_HIGH, and a window is LATENCY_HIGH only when its traffic is not flagged. The derived
+-- table names the columns the agent reads, then the trigger, rather than adding it to a
+-- SELECT *.
+--
+-- The input has one shape for every trigger: the latency with its forecast and upper bound,
+-- the request count with its forecast and band, and the last change. The two detectors share
+-- their configuration and their windows (lab 2.5), so they warm up together, and a flagged row
+-- has every forecast and bound set. The Target line is N/A unless the agent rolls back, which
+-- NULLIF turns into a null target.
+--
+-- Same shape as 4.3_insert_release_agent.sql, which explains the rest: the filter sits below
+-- the LATERAL join (one agent call per anomalous row), the table is read from the earliest
+-- offset (a start replays up to 24 hours of anomalies through the model, D-071), and a failed
+-- or out-of-set answer becomes INVALID.
+INSERT INTO `remediation_decisions`
+SELECT
+  h.`window_end`,
+  h.`service_name`,
+  'health_agent',
+  h.`trigger`,
+  CASE
+    WHEN a.`agent_status` = 'SUCCESS'
+      AND UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
+          IN ('ROLLBACK', 'INVESTIGATE_UPSTREAM', 'OBSERVE')
+      THEN UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
+    ELSE 'INVALID'
+  END,
+  NULLIF(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Target:\*{0,2}\s*([^\n]+)', 1)), 'N/A'),
+  TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Reason:\*{0,2}\s*([\s\S]+?)$', 1)),
+  a.`agent_response`
+FROM (
+  SELECT
+    `window_end`,
+    `service_name`,
+    `tier`,
+    `avg_latency_ms`,
+    `expected_latency_ms`,
+    `latency_upper_bound`,
+    `traffic_count`,
+    `expected_traffic_count`,
+    `traffic_lower_bound`,
+    `traffic_upper_bound`,
+    `last_change`,
+    `seconds_since_deploy`,
+    `previous_version`,
+    CASE
+      WHEN `traffic_status` = 'LOW' THEN 'TRAFFIC_LOW'
+      WHEN `traffic_status` = 'HIGH' THEN 'TRAFFIC_HIGH'
+      ELSE 'LATENCY_HIGH'
+    END AS `trigger`
+  FROM `service_health` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
+  WHERE `latency_status` = 'HIGH' OR `traffic_status` IN ('HIGH', 'LOW')
+) h,
+LATERAL TABLE(AI_RUN_AGENT(
+  'health_agent',
+  CONCAT(
+    'SERVICE ', h.`service_name`, ' (', h.`tier`, ')\n',
+    'Trigger: ', h.`trigger`, '\n',
+    'Average Latency: ', CAST(ROUND(h.`avg_latency_ms`, 1) AS STRING), ' ms',
+    '  Expected: ', CAST(ROUND(h.`expected_latency_ms`, 1) AS STRING), ' ms',
+    '  Expected Upper Bound: ', CAST(ROUND(h.`latency_upper_bound`, 1) AS STRING), ' ms\n',
+    'Traffic Count: ', CAST(h.`traffic_count` AS STRING),
+    '  Expected Traffic Count: ', CAST(ROUND(h.`expected_traffic_count`, 0) AS STRING),
+    '  Expected Band: ', CAST(ROUND(h.`traffic_lower_bound`, 0) AS STRING),
+    ' to ', CAST(ROUND(h.`traffic_upper_bound`, 0) AS STRING), '\n',
+    'Last Change: ', COALESCE(h.`last_change`, 'N/A'),
+    '  Seconds Since Deploy: ', CAST(h.`seconds_since_deploy` AS STRING), '\n',
+    'Previous Version: ', COALESCE(h.`previous_version`, 'N/A')
+  )
+)) AS a(`agent_status`, `agent_response`);
+
+-- ============================================================
+-- sql/payments/sink_service_health.sql
+-- ============================================================
+-- Output table: service_health (one row per service per 10-second window, append-only)
+--
+-- SINGLE SOURCE OF TRUTH for the service_health schema. The platform team's
+-- Terraform (platform-team/modules/workshop_stack/statements.tf) creates this table
+-- together with the source tables, so it exists before any lab. Attendees only
+-- write the INSERT in sql/payments/2.5_service_health.sql; ops-wall and `uv run evaluate`
+-- read it, and so does the health agent's INSERT in section 4 (lab 4.3, D-072). (D-050)
+--
+-- The 19 columns are the 19 columns of the 2.5 INSERT's query, in the same order: the
+-- INSERT is positional, and tests/test_sql_pipeline.py checks the two lists against
+-- each other. Columns 13-14 and 16-18 are all DOUBLE, so a swapped pair would
+-- type-check silently; the test is what catches it.
+--
+-- detected_at, the last column, is when the detector produced the row's verdict:
+-- CURRENT_TIMESTAMP evaluated per row. It is the one TIMESTAMP_LTZ column, an instant, on
+-- purpose: the Cloud Console workspace submits statements with sql.local-time-zone set to
+-- the browser's zone (GMT+01:00 was observed), and a cast to TIMESTAMP(3) would store that
+-- local wall-clock time, not UTC. Its gap to window_end is the real-time delay; the ops
+-- wall draws each anomaly from it (D-054).
+--
+-- Types: only the two status columns were ever observed on Confluent Cloud
+-- (VARCHAR(10), D-025). The rest are derived from the SQL (SUM of a nullable INT is a
+-- nullable INT, window bounds are NOT NULL, detector fields are nullable during warm-up)
+-- and are proven by the first apply: if a type is wrong, DROP TABLE service_health,
+-- fix this file and statements.tf together, and apply again. IF NOT EXISTS never
+-- changes an existing table.
+--
+-- The status columns are declared STRING on purpose: a declared VARCHAR(10) would
+-- truncate any longer value the query learns to write.
+--
+-- Append-only and read-uncommitted, like the source tables. Delete cleanup (not
+-- compaction) with 24h matches them and is what lets `uv run reset` and
+-- `uv run reset-all` empty the topic with delete-records. One bucket keeps the
+-- order. No custom watermark: the default $rowtime is the Kafka record time the
+-- INSERT writes.
+
+CREATE TABLE IF NOT EXISTS `service_health` (
+  `service_name` STRING COMMENT 'River Shop service this window describes',
+  `window_start` TIMESTAMP(3) NOT NULL COMMENT 'Start of the 10-second tumbling window',
+  `window_end` TIMESTAMP(3) NOT NULL COMMENT 'End of the window; with service_name, the row identity',
+  `traffic_count` INT COMMENT 'Requests in the window (SUM of the per-second traffic_count)',
+  `avg_latency_ms` DOUBLE COMMENT 'Mean of the per-second latency_ms in the window',
+  `version` STRING COMMENT 'Version live at the end of the window (temporal join, LAST_VALUE)',
+  `previous_version` STRING COMMENT 'Version before it; null until the first deploy',
+  `last_change` STRING COMMENT 'INITIAL, DEPLOY or ROLLBACK',
+  `seconds_since_deploy` INT COMMENT 'Seconds from the last deploy to window_end',
+  `ready_replicas` INT COMMENT 'Ready replicas at the end of the window',
+  `tier` STRING COMMENT 'CRITICAL or STANDARD',
+  `latency_status` STRING NOT NULL COMMENT 'WARMING_UP, HIGH or NORMAL',
+  `expected_latency_ms` DOUBLE COMMENT 'Detector forecast for avg_latency_ms; null while warming up',
+  `latency_upper_bound` DOUBLE COMMENT 'Upper bound of the latency band',
+  `traffic_status` STRING NOT NULL COMMENT 'WARMING_UP, HIGH, LOW or NORMAL',
+  `expected_traffic_count` DOUBLE COMMENT 'Detector forecast for traffic_count',
+  `traffic_lower_bound` DOUBLE COMMENT 'Lower bound of the traffic band',
+  `traffic_upper_bound` DOUBLE COMMENT 'Upper bound of the traffic band',
+  `detected_at` TIMESTAMP_LTZ(3) NOT NULL COMMENT 'When the detector produced this verdict (CURRENT_TIMESTAMP, an instant)'
+)
+DISTRIBUTED INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'append',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/sink_progress.sql
+-- ============================================================
+-- Score table: progress (the running score, one row per use case, upsert)
+--
+-- SINGLE SOURCE OF TRUTH for the progress schema. The platform team's Terraform
+-- (platform-team/modules/workshop_stack/statements.tf) creates this table and then starts the
+-- INSERT in sql/insert_progress.sql, which keeps it filled from answer_key and the three decision
+-- tables. Both run in every environment, not behind deploy_labs: the score belongs to the
+-- platform, like the tables, and no lab writes it. ops-wall reads it for its score table. (D-076)
+--
+-- One row per service_name of answer_key: web-gateway, payments, checkout and code-security.
+-- There is no Total row; the wall adds the four up. Over everything the topics hold, each row
+-- counts:
+-- - anomalies: the anomalies in answer_key, each counted once, by its first record (ended_at
+--   NULL). It is an exact count, not a judgment, so it includes the few still in flight.
+-- - correct: anomalies whose decision has the expected action. The trigger is ignored: on
+--   payments the action already implies it. A PATCH is correct only if the patch did not fail.
+-- - wrong_action: anomalies whose decision has another action. INVALID counts here, and so do
+--   OBSERVE on an incident and a PATCH whose patch_status is FAILED: the patch agent was
+--   unreachable, and the wall's Issues panel already counts that as missed.
+-- - false_alarms: decisions that match no anomaly and do something: ROLLBACK,
+--   INVESTIGATE_UPSTREAM, SCALE_OUT or PATCH. OBSERVE and DISMISS are "no action", and OBSERVE
+--   is the right answer to the detector's own false alarm (D-032). INVALID is a failed call.
+-- An anomaly has at most one decision, and a later decision on the same anomaly counts nowhere
+-- (the INSERT's header says how they are matched). A perfect score is correct = anomalies, with
+-- zeros elsewhere.
+--
+-- No missed column. The INSERT's joins have no clock, so they can't tell an anomaly that was
+-- missed from one not answered yet: anomalies - correct - wrong_action is both. No updated_at
+-- column either. Flink has no value for it that stays right while rows are retracted
+-- (CURRENT_TIMESTAMP is not deterministic in an updating pipeline), and the record's Kafka
+-- timestamp already says when the row was last written.
+--
+-- An upsert table, keyed by service_name, so each new count replaces the last one. The INSERT
+-- is an aggregation that retracts: when `uv run reset` writes a tombstone for every decision
+-- (D-076), Flink reads each one as a DELETE and takes that decision back out of the counts, so
+-- each row falls to its anomalies with zeros elsewhere, then climbs again as the replayed
+-- decisions come in. 'value.fields-include' = 'all' keeps service_name in the value too, so a
+-- reader finds every column there; a tombstone has no value, so only a reader that acts on one
+-- decodes the key. The counts are INT NOT NULL, the type SUM gives over the INSERT's 0s and 1s.
+--
+-- Terraform owns the INSERT, and `uv run reset` never touches it or this table: reset deletes
+-- only the statements that write the eight lab output tables or name a lab agent, tool or
+-- connection, and empties or tombstones only those tables. `uv run reset-all` deletes the
+-- INSERT with every other running statement and empties this topic too; the platform team's
+-- next apply starts the INSERT again (platform-team/per-developer/README.md).
+--
+-- Delete cleanup (not compaction) with 24h, as on the decision tables: the upsert comes from the
+-- changelog mode and the key, not from compaction, and `uv run reset-all` empties the topic with
+-- delete-records, which Kafka rejects on a compact-only topic. A row is rewritten whenever its
+-- counts change, and ops-sim adds anomalies all day, so 24 h retention never expires a live row.
+-- Read-uncommitted, like the other tables. One bucket keeps the order. No watermark: nothing
+-- reads this table by event time. Not checked live: whether Confluent Cloud accepts
+-- 'value.fields-include' and the key column first. IF NOT EXISTS never changes an existing
+-- table: a changed DDL needs a DROP TABLE first.
+
+CREATE TABLE IF NOT EXISTS `progress` (
+  `service_name` STRING NOT NULL COMMENT 'The use case this row scores, as answer_key names it: web-gateway, payments, checkout or code-security',
+  `anomalies` INT NOT NULL COMMENT 'Anomalies in answer_key, each counted once by its first record, answered or not',
+  `correct` INT NOT NULL COMMENT 'Anomalies whose decision has the expected action; a PATCH only if the patch did not fail',
+  `wrong_action` INT NOT NULL COMMENT 'Anomalies whose decision has another action: INVALID, OBSERVE on an incident, or a PATCH whose patch failed',
+  `false_alarms` INT NOT NULL COMMENT 'Decisions that match no anomaly and do something: ROLLBACK, INVESTIGATE_UPSTREAM, SCALE_OUT or PATCH',
+  PRIMARY KEY (`service_name`) NOT ENFORCED
+)
+DISTRIBUTED BY (`service_name`) INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'upsert',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.fields-include' = 'all',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/sink_remediation_decisions.sql
+-- ============================================================
+-- Output table: remediation_decisions, the fan-in table both section 4 agents write to.
+--
+-- SINGLE SOURCE OF TRUTH for the remediation_decisions schema. The platform team's
+-- Terraform (platform-team/modules/workshop_stack/statements.tf) creates this table up
+-- front. Two agents write it, in the two INSERT statements of lab 4.3, one per use case (the
+-- release agent on web-gateway's error rates, the health agent on every payments anomaly),
+-- which is why it is an explicit table and not the result of one CREATE TABLE AS. ops-sim,
+-- ops-wall and `uv run evaluate` read it. (D-050, D-065, D-067, D-072)
+--
+-- One decisions table per use case, shaped by its input (D-073): the two section 4 agents
+-- share this one because both decide on a service window and answer in the same shape. The
+-- ticket responder (lab 5.3) writes ticket_decisions, which D-073 split off this table after
+-- D-068 had put it here, and the security agent (lab 6.4) writes patch_decisions (D-070).
+--
+-- Deliberately small (D-034): what happened, who answered, what to do. Everything the
+-- agent was told is already in `service_health` (or, for ERROR_RATE_HIGH, in
+-- `service_error_rate`) for the same (service_name, window_end), so the dashboard and
+-- `uv run evaluate` join it there instead of storing it twice. Only a ROLLBACK carries a
+-- target.
+--
+-- `trigger` and `action` are quoted because they are reserved words in Flink SQL.
+--
+-- An upsert table, keyed by its two leading columns, window_end and service_name (D-076). Each
+-- service has one agent (D-072), so the key names one decision, and running a 4.3 INSERT a
+-- second time overwrites its decisions instead of adding a second copy. Confluent Cloud
+-- wants the key columns first, so the key is the leading columns and no column moved, and
+-- the 4.3 INSERTs did not change. `uv run reset` writes a tombstone for every key, and Flink
+-- reads a tombstone as a DELETE of its key, so whatever is computed from this table
+-- downstream (the progress statement's score) takes those decisions back out.
+-- 'value.fields-include' = 'all' keeps the key columns in the value too, so ops-sim, ops-wall
+-- and `uv run evaluate` find every column in the value as before; a tombstone has no value,
+-- so only a reader that acts on one decodes the key.
+--
+-- Delete cleanup (not compaction) with 24h stays, as on service_deployments: the upsert comes
+-- from the changelog mode and the key, not from compaction, and `uv run reset-all` still
+-- empties the topic with delete-records, which Kafka rejects on a compact-only topic.
+-- Read-uncommitted, like the source tables. One bucket keeps the order. Not checked live:
+-- whether Confluent Cloud accepts 'value.fields-include' and the key columns first.
+--
+-- IF NOT EXISTS never changes an existing table: a changed DDL needs a DROP TABLE first.
+-- D-073 changed it, and D-076 again, so the stacks built before them drop this table before
+-- the apply that recreates it (platform-team/per-developer/README.md).
+
+CREATE TABLE IF NOT EXISTS `remediation_decisions` (
+  `window_end` TIMESTAMP(3) NOT NULL COMMENT 'End of the window (service_health or service_error_rate) the decision was made on',
+  `service_name` STRING NOT NULL,
+  `agent_name` STRING NOT NULL COMMENT 'release_agent or health_agent',
+  `trigger` STRING NOT NULL COMMENT 'LATENCY_HIGH, ERROR_RATE_HIGH, TRAFFIC_HIGH or TRAFFIC_LOW',
+  `action` STRING NOT NULL COMMENT 'ROLLBACK, INVESTIGATE_UPSTREAM, OBSERVE, or INVALID',
+  `target` STRING COMMENT 'Version for a ROLLBACK from the release agent or the health agent, otherwise null',
+  `reason` STRING COMMENT 'The agent explanation, one or two sentences',
+  `raw_response` STRING COMMENT 'The full agent answer, kept for debugging when parsing returns null',
+  PRIMARY KEY (`window_end`, `service_name`) NOT ENFORCED
+)
+DISTRIBUTED BY (`window_end`, `service_name`) INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'upsert',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.fields-include' = 'all',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/source_answer_key.sql
+-- ============================================================
+-- Source table: answer_key (simulator ground truth for every use case, append-only)
+--
+-- SINGLE SOURCE OF TRUTH for the answer_key schema. The platform team's Terraform
+-- (platform-team/modules/workshop_stack/statements.tf) creates this table; the generator (opsgen)
+-- writes to it, and the progress statement, the dashboard (ops-wall) and `uv run evaluate`
+-- read from it. The .avsc copy in schemas/ is for --dry-run and the schema-vs-DDL drift test
+-- only (tests/test_schema_vs_ddl.py), never for live serialization.
+--
+-- FOR THE PROGRESS STATEMENT, THE WALL AND EVALUATE ONLY; NO LAB AND NO AGENT READS IT. The
+-- simulator knows what it injected and what each ticket and finding really calls for; the
+-- detector and the agents must work it out. One topic holds the truth for every use case
+-- (D-076; it replaces service_incidents, ticket_answer_key and cve_answer_key): one record for
+-- everything that should reach its use case's decisions table, with the action it should get
+-- there. That is every injected incident (web-gateway and payments), every truly HIGH ticket
+-- (always a P1) and every critical finding (CVSS 9.0 or more), PATCH and DISMISS alike, since
+-- each one reaches patch_decisions.
+--
+-- Anomalies only, so a record's absence says the item is a negative: a ticket with no record
+-- is LOW, and a finding with no record is not critical (which cve_scans shows too). The
+-- generator writes a ticket's or a finding's record on the same tick as its support_tickets or
+-- cve_scans record, so the absence is reliable within a second.
+--
+-- Two records per incident, tied by trace_id: one when degradation starts (ended_at NULL) and
+-- one when it ends (ended_at set), so the wall can still draw an incident that a correct
+-- answer ended early (D-065). deadline is fixed when the incident starts, from the engine's
+-- cap, and does not move when an agent ends it early. Tickets and findings get one record each.
+--
+-- trace_id is the anomaly's own id. Incident ids and ServiceNow ticket ids share the INC
+-- prefix (INC0042, INC0041872), but every reader matches within a service_name, so they never
+-- collide.
+--
+-- Append-only so the history can be replayed. No key columns: the generator sends the raw
+-- trace_id string as the message key, and trace_id stays in the value. (DISTRIBUTED BY HASH
+-- would make it a key column, which Confluent Cloud registers as an Avro key the generator
+-- doesn't write; one bucket keeps the order anyway.)
+--
+-- delete retention (not compaction) with 24h matches service_metrics: an
+-- append-only log is never compacted, and 24h caps storage per attendee.
+
+CREATE TABLE IF NOT EXISTS `answer_key` (
+  `event_time` TIMESTAMP(3) COMMENT 'When this record was written; also the Kafka record timestamp',
+  `trace_id` STRING COMMENT 'The anomaly id: an incident_id (INC0042), a ticket_id (ZD-48215, INC0041872) or a finding_id (SCAN-000123)',
+  `service_name` STRING COMMENT 'The key of the score: web-gateway or payments for an incident, checkout for a ticket, code-security for a finding',
+  `anomaly_type` STRING COMMENT 'BAD_DEPLOY_ERRORS on web-gateway, BAD_DEPLOY or UPSTREAM_DROP on payments, HIGH_TICKET or CRITICAL_FINDING',
+  `expected_action` STRING COMMENT 'What its decision should be: ROLLBACK or INVESTIGATE_UPSTREAM for an incident; ROLLBACK, SCALE_OUT or INVESTIGATE_UPSTREAM for a ticket; PATCH or DISMISS for a finding',
+  `expected_trigger` STRING COMMENT 'Incidents only, what should flag it: LATENCY_HIGH or TRAFFIC_LOW in service_health, ERROR_RATE_HIGH in service_error_rate; NULL otherwise',
+  `started_at` TIMESTAMP(3) COMMENT 'Incidents: when degradation began (for a bad deploy, the same tick as the deploy); tickets and findings: their event_time',
+  `deadline` TIMESTAMP(3) COMMENT 'Incidents only: started_at plus the incident cap (35 s), fixed even if an agent ends it early; NULL otherwise',
+  `ended_at` TIMESTAMP(3) COMMENT 'NULL on the first record of an anomaly; set on the end record of an incident',
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+)
+DISTRIBUTED INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'append',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.message-timestamp-type' = 'create-time',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/source_cve_scans.sql
+-- ============================================================
+-- Source table: cve_scans (CVE scan findings in River Shop's repositories, append-only)
+--
+-- SINGLE SOURCE OF TRUTH for the cve_scans schema. The platform team's
+-- Terraform (platform-team/modules/workshop_stack/statements.tf) creates this table;
+-- the generator (opsgen) writes to it, lab 6.1 routes its critical findings, and the
+-- dashboard (ops-wall) reads from it. The .avsc copy in schemas/ is for --dry-run and
+-- the schema-vs-DDL drift test only (tests/test_schema_vs_ddl.py), never for live
+-- serialization.
+--
+-- A scanner reports findings, each one CVE in one package in one repository (D-070):
+-- River Shop's three services, ci-tools and the archived storefront-legacy. Each record
+-- is one report, written when it is made. A new finding is reported about 4 times a
+-- minute, then re-reported 1 to 3 times, 2 to 10 minutes later, word for word but for
+-- finding_id and event_time (D-088): about 12 records a minute. So finding_id names a
+-- report; the finding is its (repository, cve_id, package). The CVE ids are fictional,
+-- minted by the generator (CVE-2026-4xxxx) on real packages, so nobody takes a demo
+-- record for a real advisory.
+-- The score says how bad the CVE is; the finding sentence says where the package sits
+-- (shipped in a deployed service or not, the vulnerable code used or not), and that is
+-- what decides whether a critical finding matters. Nothing here says what to do about
+-- it; the simulator writes that for a critical one to answer_key (D-076), which the agents
+-- never read.
+-- Append-only so the findings can be replayed. No key columns, exactly like
+-- support_tickets: the generator sends the raw repository string as the message key, and
+-- repository stays in the value. (DISTRIBUTED BY HASH would make repository a key column,
+-- which Confluent Cloud requires first in the schema and registers as an Avro key the
+-- generator doesn't write; one bucket keeps the order anyway.)
+--
+-- delete retention (not compaction) with 24h matches service_metrics: an
+-- append-only log is never compacted, and 24h caps storage per attendee.
+
+CREATE TABLE IF NOT EXISTS `cve_scans` (
+  `event_time` TIMESTAMP(3) COMMENT 'When the scanner reported the finding; also the Kafka record timestamp',
+  `finding_id` STRING COMMENT 'The report id: SCAN- and six digits, e.g. SCAN-000123, new for every report, so a re-report of a finding gets another',
+  `repository` STRING COMMENT 'The repository: web-gateway, checkout, payments, ci-tools or storefront-legacy (archived)',
+  `cve_id` STRING COMMENT 'The CVE, fictional: CVE-2026-4xxxx. The same CVE can be found in several repositories',
+  `package` STRING COMMENT 'The vulnerable package, e.g. urllib3',
+  `installed_version` STRING COMMENT 'The version the repository has',
+  `fixed_version` STRING COMMENT 'The first version without the vulnerability',
+  `cvss_score` DOUBLE COMMENT 'CVSS score, 0.0 to 10.0 with one decimal; critical at 9.0 or more (lab 6.1)',
+  `finding` STRING COMMENT 'What the scanner said: where the package sits and whether the vulnerable code is used',
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+)
+DISTRIBUTED INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'append',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.message-timestamp-type' = 'create-time',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/source_service_deployments.sql
+-- ============================================================
+-- Source table: service_deployments (upsert, current state per service)
+--
+-- SINGLE SOURCE OF TRUTH for the service_deployments schema. The platform team's
+-- Terraform creates this table; the generator (opsgen) and dashboard serialize
+-- against the schema Flink registers from this DDL. The .avsc copy in schemas/ is
+-- for --dry-run and the drift test only.
+--
+-- Current deployment state of each service, as a CI/CD system or orchestrator
+-- would report it: one upsert row per service, keyed by service_name. The
+-- generator re-emits every metric service's current state every 5 seconds (a controller
+-- reconciliation loop) so the versioned side's watermark keeps advancing between
+-- changes; without it the event-time temporal join against service_metrics would
+-- stall. The watermark trails event_time by 1 ms (Flink's ascending-timestamps strategy:
+-- the heartbeat stamps every service with the same tick, and a row stamped at the
+-- watermark itself would be late), so the heartbeat on a window's end tick lets that
+-- window close at once. A longer delay makes every window wait for the next heartbeat:
+-- with 5 s, detection waited 5 s more (D-064). The Kafka message key is Avro-encoded against the registered
+-- service_deployments-key subject, mirroring the reference race_standings.
+--
+-- DELETE RETENTION, NOT COMPACTION (DECISIONS.md D-006): the temporal join and the
+-- anomaly detector replay this topic from the earliest offset and must attribute
+-- each historical request to the version that was live at that request's event
+-- time. Compaction would keep only the latest version per service and silently
+-- mis-attribute old requests. 24h retention caps storage while covering a day.
+
+CREATE TABLE IF NOT EXISTS `service_deployments` (
+  `service_name` STRING COMMENT 'Service identifier (primary key)',
+  `version` STRING COMMENT 'Currently running version (semver)',
+  `previous_version` STRING COMMENT 'Version running before the current one; null until the first deploy',
+  `deployed_at` TIMESTAMP(3) COMMENT 'When the current version went live',
+  `last_change` STRING COMMENT 'INITIAL, DEPLOY or ROLLBACK (SCALE is reserved for a later project)',
+  `desired_replicas` INT COMMENT 'Desired replica count (equal to ready_replicas in this phase)',
+  `ready_replicas` INT COMMENT 'Ready replica count (fixed per service in this phase)',
+  `tier` STRING COMMENT 'CRITICAL or STANDARD',
+  `owner_team` STRING COMMENT 'Team that owns the service',
+  `event_time` TIMESTAMP(3) COMMENT 'Emit time of this state record (changes on every re-emit)',
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '0.001' SECOND,
+  PRIMARY KEY (`service_name`) NOT ENFORCED
+) DISTRIBUTED BY (`service_name`) INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'upsert',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/source_service_metrics.sql
+-- ============================================================
+-- Source table: service_metrics (append-only, one metrics sample per metric service per second)
+--
+-- SINGLE SOURCE OF TRUTH for the service_metrics schema. The platform team's
+-- Terraform (platform-team/modules/workshop_stack/statements.tf) creates this table;
+-- the generator (opsgen) and the dashboard (ops-wall) serialize/deserialize
+-- against whatever schema Flink registers in Schema Registry from this DDL. The
+-- .avsc copy in schemas/ is for --dry-run and the schema-vs-DDL drift test only
+-- (tests/test_schema_vs_ddl.py), never for live serialization.
+--
+-- One immutable row per metric service per second, whatever the traffic: two rows a
+-- second, web-gateway's and payments' (checkout produces support tickets, not metrics,
+-- D-068). Each row sums up its one-second slice of time (D-058). An incident changes the
+-- values, never the number of rows. There is no primary key and no version/replica columns here on
+-- purpose: a metrics sample does not know which deployment served the requests it
+-- counts. That is why labs 2.2 and 2.5 join this to service_deployments (temporal join).
+-- event_time is the end of the second (tick + 999 ms), after a deploy record on the
+-- same tick, so the join gives that second the new version. The Kafka message key is
+-- the raw service name string (no registered key schema), mirroring the reference
+-- car_telemetry.
+--
+-- The watermark trails event_time by 1 s: one producer writes the topic's one partition
+-- in order, so no sample arrives late, and the tick at a window's end carries the
+-- watermark past it. With service_deployments' watermark, a window closes on that tick:
+-- detection waits for the window and nothing more (D-064).
+--
+-- delete retention (not compaction) with 24h: an append-only log is never
+-- compacted, and 24h caps storage per attendee while covering a workshop day.
+
+CREATE TABLE IF NOT EXISTS `service_metrics` (
+  `event_time` TIMESTAMP(3) COMMENT 'End of the second this sample covers (tick + 999 ms); also the Kafka record timestamp',
+  `service_name` STRING COMMENT 'Which River Shop service the sample describes (foreign key to service_deployments)',
+  `traffic_count` INT COMMENT 'Requests served in that second',
+  `latency_ms` DOUBLE COMMENT 'Mean latency of the requests in that second, in milliseconds; set even when traffic_count is 0',
+  `error_count` INT COMMENT 'Failed requests in that second; lab 2.2 reads it for web-gateway',
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '1' SECOND
+)
+DISTRIBUTED INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'append',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.message-timestamp-type' = 'create-time',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/source_support_tickets.sql
+-- ============================================================
+-- Source table: support_tickets (checkout's support tickets, append-only)
+--
+-- SINGLE SOURCE OF TRUTH for the support_tickets schema. The platform team's
+-- Terraform (platform-team/modules/workshop_stack/statements.tf) creates this table;
+-- the generator (opsgen) writes to it, lab 5.1 routes its P1 tickets, and the
+-- dashboard (ops-wall) reads from it. The .avsc copy in schemas/ is for --dry-run and
+-- the schema-vs-DDL drift test only (tests/test_schema_vs_ddl.py), never for live
+-- serialization.
+--
+-- checkout produces no metrics (D-068). It produces support tickets instead, as if
+-- from Zendesk and ServiceNow, about 4 a minute: one record per ticket, written when
+-- it is created. The priority is what the reporter picked, and reporters
+-- over-prioritise, so a P1 is not always a real outage: an agent recovers the real
+-- severity. Nothing here says what the ticket really is; the simulator writes a truly HIGH
+-- one to answer_key (D-076), which the agents never read. Append-only so the tickets can be
+-- replayed. No key columns, exactly like service_metrics: the generator sends the raw
+-- service_name string as the message key, and service_name stays in the value. (DISTRIBUTED
+-- BY HASH would make service_name a key column, which Confluent Cloud requires first in
+-- the schema and registers as an Avro key the generator doesn't write; one bucket keeps
+-- the order anyway.)
+--
+-- delete retention (not compaction) with 24h matches service_metrics: an
+-- append-only log is never compacted, and 24h caps storage per attendee.
+
+CREATE TABLE IF NOT EXISTS `support_tickets` (
+  `event_time` TIMESTAMP(3) COMMENT 'When the ticket was created; also the Kafka record timestamp',
+  `ticket_id` STRING COMMENT 'The ticket id in its source: ZD-48215 for Zendesk, INC0041872 for ServiceNow',
+  `source` STRING COMMENT 'Where the ticket was filed: ZENDESK or SERVICENOW',
+  `service_name` STRING COMMENT 'The service the ticket is about: always checkout',
+  `priority` STRING COMMENT 'P1, P2 or P3, as the reporter set it; lab 5.1 routes the P1 tickets',
+  `subject` STRING COMMENT 'The ticket subject line',
+  `description` STRING COMMENT 'The ticket text: one to three sentences in English',
+  WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+)
+DISTRIBUTED INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'append',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.message-timestamp-type' = 'create-time',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.format' = 'avro-registry'
+);
+
+-- ============================================================
+-- sql/web-gateway/2.2_service_error_rate.sql
+-- ============================================================
+-- 2.2 The service_error_rate INSERT: web-gateway's error rate against a fixed 25 % threshold,
+-- written continuously to the table. `service_error_rate` already exists: the platform team's
+-- Terraform created it with its 12 columns (sql/web-gateway/sink_service_error_rate.sql), so
+-- this one statement is all you write. One row per web-gateway 10-second window, in the table's
+-- column order (the INSERT is positional). The release agent reads the HIGH rows (lab 4.3).
+-- Reads both sources from the earliest offset, so it replays the history ops-sim has built
+-- (up to 24 hours): there is nothing to train, so its verdicts are right from the first row.
+-- Running it twice writes every window twice. To change the query and start clean, run
+-- `uv run reset --use-case web-gateway`, then run the new INSERT. It also drops the release
+-- agent, so create it again (4.2) before its INSERT (4.3).
+INSERT INTO `service_error_rate`
+WITH enriched AS (
+  SELECT
+    m.event_time,
+    m.service_name,
+    m.traffic_count,
+    m.error_count,
+    d.version,
+    d.previous_version,
+    d.deployed_at,
+    d.last_change
+  FROM `service_metrics` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */ m
+  JOIN `service_deployments` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
+    FOR SYSTEM_TIME AS OF m.event_time AS d
+    ON m.service_name = d.service_name
+  WHERE m.service_name = 'web-gateway'
+),
+windowed AS (
+  SELECT
+    window_start,
+    window_end,
+    service_name,
+    SUM(traffic_count) AS traffic_count,
+    SUM(error_count) AS error_count,
+    LAST_VALUE(version) AS version,
+    LAST_VALUE(previous_version) AS previous_version,
+    LAST_VALUE(last_change) AS last_change,
+    TIMESTAMPDIFF(SECOND, LAST_VALUE(deployed_at), window_end) AS seconds_since_deploy
+  FROM TABLE(TUMBLE(TABLE enriched, DESCRIPTOR(event_time), INTERVAL '10' SECOND))
+  GROUP BY window_start, window_end, service_name
+)
+SELECT
+  service_name,
+  window_start,
+  window_end,
+  traffic_count,
+  error_count,
+  CAST(error_count AS DOUBLE) / NULLIF(traffic_count, 0) AS error_rate,
+  CASE
+    WHEN traffic_count > 0 AND error_count >= 0.25 * traffic_count THEN 'HIGH'
+    ELSE 'NORMAL'
+  END AS error_status,
+  version,
+  previous_version,
+  last_change,
+  seconds_since_deploy,
+  -- When this row's verdict was made: an instant (TIMESTAMP_LTZ), evaluated per row, as in
+  -- service_health. Its gap to window_end is the real-time delay: the window has to close.
+  CURRENT_TIMESTAMP AS detected_at
+FROM windowed;
+
+-- ============================================================
+-- sql/web-gateway/4.2_release_agent.sql
+-- ============================================================
+-- 4.2 The release agent: web-gateway's agent. It decides what to do about a release when a
+-- window breaches the error-rate threshold.
+-- Input: one HIGH row of service_error_rate (lab 2.2, D-067), as text built by its one INSERT,
+-- 4.3_insert_release_agent.sql.
+-- Output: the three labeled lines that INSERT parses.
+--
+-- One agent per use case (D-072): the release agent answers web-gateway alone, and every
+-- anomaly the ARIMA detector flags on payments goes to the health agent (4.2_health_agent.sql).
+-- Two answers: a breach right after a deploy with a previous version is rolled back, and any
+-- other breach is observed.
+--
+-- llm_textgen_model is pre-deployed by the platform team's Terraform, so there is no
+-- CREATE CONNECTION and no CREATE MODEL here. The agent calls no tools: it reasons over
+-- the text it is given, which keeps this file a single statement an attendee can paste
+-- and run on its own.
+--
+-- The prompt is one single-quoted SQL string: it must not contain an apostrophe
+-- (doubling them works, but it is easy to get wrong when editing).
+CREATE AGENT `release_agent`
+USING MODEL `llm_textgen_model`
+USING PROMPT 'OUTPUT FORMAT — respond with exactly these 3 labeled lines, in this order. Plain text only: no markdown, no bold, no bullet points, no blank lines, nothing before or after.
+
+Action: [ROLLBACK | OBSERVE]
+Target: [the version to roll back to if ROLLBACK, otherwise N/A]
+Reason: [one or two sentences]
+
+Correct ROLLBACK example:
+Action: ROLLBACK
+Target: 3.4.3
+Reason: Web-gateway failed 206 of 500 requests in this window, an error rate of 41.2 percent against a threshold of 25 percent, and the current version went live 10 seconds ago. Returning to 3.4.3 is the fastest safe fix.
+
+Correct OBSERVE example:
+Action: OBSERVE
+Target: N/A
+Reason: Web-gateway failed 131 of 500 requests in this window, an error rate of 26.2 percent against a threshold of 25 percent, but the last deploy went live 41 minutes ago, so there is no recent release to roll back. Keep watching.
+
+---
+
+You are the release reliability engineer on call for River Shop, an online store running three microservices on Kubernetes. The service you watch is web-gateway. Each input below is one 10-second window of web-gateway that has just breached a fixed threshold: at least 25 percent of its requests in the window failed (Trigger: ERROR_RATE_HIGH). Decide what the on-call team should do about the release.
+
+DECISION FRAMEWORK — apply the rules in this order and stop at the first one that matches:
+1. ROLLBACK — only when ALL THREE hold: Last Change is DEPLOY, Seconds Since Deploy is less than 600, and Previous Version is not N/A. A deploy in the last ten minutes is the prime suspect for a burst of failing requests. Copy Previous Version into the Target line exactly as given.
+2. OBSERVE — everything rule 1 does not cover: there was no deploy, the deploy is older than 600 seconds, or there is no previous version to return to. With no recent release to blame, there is nothing to roll back, so keep watching.
+
+STRICT VALUES — the Action line must be exactly ROLLBACK or OBSERVE, with no extra words. The Target line is N/A unless the action is ROLLBACK. Use only the numbers given in the input; never invent a value, a version or a service name.'
+WITH (
+  'handle_exception' = 'continue',
+  'max_consecutive_failures' = '3',
+  'request_timeout' = '60'
+);
+
+-- ============================================================
+-- sql/web-gateway/4.3_insert_release_agent.sql
+-- ============================================================
+-- 4.3 Web-gateway's error-rate breaches to the release agent (D-067). Lab 4.3 is two INSERTs,
+-- one per use case (D-072): this one for web-gateway, and 4.3_insert_health_agent.sql for
+-- payments. Run this one first, in the order of the detection labs: lab 2.2's threshold before
+-- the ARIMA labs.
+--
+-- It reads service_error_rate, lab 2.2's table, where only web-gateway has rows, and no other
+-- INSERT reads it, so no window reaches two agents. The release agent rolls back a breach that
+-- comes right after a DEPLOY with a previous version, and observes any other.
+--
+-- The filter sits in a derived table *below* the LATERAL join on purpose: the agent is
+-- called once per HIGH row, not once per window. service_error_rate is read from the
+-- earliest offset, so a start replays the table's history, up to 24 hours, through the
+-- model: one call per HIGH row it holds, then the new ones as they come (D-071). After
+-- `uv run reset --use-case web-gateway`, which empties service_error_rate and drops the
+-- release agent, the table fills again as lab 2.2's INSERT replays; create the agent again
+-- (4.2) before you start this.
+--
+-- An agent that failed (status other than SUCCESS) or answered outside its allowed set
+-- yields action = 'INVALID' (D-007); raw_response always keeps the full answer.
+-- REGEXP_EXTRACT tolerates optional markdown bold (**Action:**) that models sometimes
+-- emit despite the instruction.
+INSERT INTO `remediation_decisions`
+SELECT
+  h.`window_end`,
+  h.`service_name`,
+  'release_agent',
+  'ERROR_RATE_HIGH',
+  CASE
+    WHEN a.`agent_status` = 'SUCCESS'
+      AND UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
+          IN ('ROLLBACK', 'OBSERVE')
+      THEN UPPER(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Action:\*{0,2}\s*([^\n]+)', 1)))
+    ELSE 'INVALID'
+  END,
+  NULLIF(TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Target:\*{0,2}\s*([^\n]+)', 1)), 'N/A'),
+  TRIM(REGEXP_EXTRACT(a.`agent_response`, '\*{0,2}Reason:\*{0,2}\s*([\s\S]+?)$', 1)),
+  a.`agent_response`
+FROM (
+  SELECT *
+  FROM `service_error_rate` /*+ OPTIONS('scan.startup.mode'='earliest-offset') */
+  WHERE `error_status` = 'HIGH'
+) h,
+LATERAL TABLE(AI_RUN_AGENT(
+  'release_agent',
+  CONCAT(
+    'SERVICE ', h.`service_name`, '\n',
+    'Trigger: ERROR_RATE_HIGH\n',
+    'Error Rate: ', CAST(ROUND(h.`error_rate` * 100, 1) AS STRING), ' %',
+    '  Threshold: 25 %\n',
+    'Errors: ', CAST(h.`error_count` AS STRING), ' of ', CAST(h.`traffic_count` AS STRING), ' requests\n',
+    'Last Change: ', COALESCE(h.`last_change`, 'N/A'),
+    '  Seconds Since Deploy: ', CAST(h.`seconds_since_deploy` AS STRING), '\n',
+    'Previous Version: ', COALESCE(h.`previous_version`, 'N/A')
+  )
+)) AS a(`agent_status`, `agent_response`);
+
+-- ============================================================
+-- sql/web-gateway/sink_service_error_rate.sql
+-- ============================================================
+-- Output table: service_error_rate (one row per web-gateway 10-second window, append-only)
+--
+-- SINGLE SOURCE OF TRUTH for the service_error_rate schema. The platform team's
+-- Terraform (platform-team/modules/workshop_stack/statements.tf) creates this table
+-- together with the others, so it exists before any lab. Attendees only write the
+-- INSERT in lab 2.2: web-gateway's error rate over each window against a fixed 25 %
+-- threshold (D-067). The release agent's INSERT (lab 4.3, web-gateway's use case, D-072),
+-- ops-wall and `uv run evaluate` read it.
+--
+-- The 12 columns are the 12 columns of the 2.2 INSERT's query, in the same order: the INSERT is
+-- positional. error_status is what the agent reads: HIGH when the window's errors are at
+-- least 25 % of its requests, else NORMAL (a window with no requests is NORMAL, and its
+-- error_rate is null). Every window is written, not only the HIGH ones, so the table shows
+-- a normal window next to a breach. No tier or ready_replicas: this lab doesn't use them.
+--
+-- detected_at, the last column, is when the rule produced the row's verdict:
+-- CURRENT_TIMESTAMP evaluated per row, a TIMESTAMP_LTZ instant for the reason given in
+-- sql/payments/sink_service_health.sql (the workspace's local time zone would shift a TIMESTAMP).
+--
+-- Types are derived from the SQL (SUM of a nullable INT is a nullable INT, window bounds
+-- are NOT NULL, the CASE always yields a value) and are proven by the first apply: if a
+-- type is wrong, DROP TABLE service_error_rate, fix this file and statements.tf together,
+-- and apply again. IF NOT EXISTS never changes an existing table. error_status is
+-- declared STRING on purpose, like service_health's status columns (D-025).
+--
+-- Append-only and read-uncommitted, like the other tables. Delete cleanup (not
+-- compaction) with 24h matches them and is what lets `uv run reset` and
+-- `uv run reset-all` empty the topic with delete-records. One bucket keeps the
+-- order. No custom watermark: the default $rowtime is the Kafka record time the
+-- INSERT writes.
+
+CREATE TABLE IF NOT EXISTS `service_error_rate` (
+  `service_name` STRING COMMENT 'River Shop service this window describes (web-gateway)',
+  `window_start` TIMESTAMP(3) NOT NULL COMMENT 'Start of the 10-second tumbling window',
+  `window_end` TIMESTAMP(3) NOT NULL COMMENT 'End of the window; with service_name, the row identity',
+  `traffic_count` INT COMMENT 'Requests in the window (SUM of the per-second traffic_count)',
+  `error_count` INT COMMENT 'Failed requests in the window (SUM of the per-second error_count)',
+  `error_rate` DOUBLE COMMENT 'error_count / traffic_count, from 0 to 1; null when the window has no requests',
+  `error_status` STRING NOT NULL COMMENT 'HIGH when errors are at least 25 percent of the requests, else NORMAL',
+  `version` STRING COMMENT 'Version live at the end of the window (temporal join, LAST_VALUE)',
+  `previous_version` STRING COMMENT 'Version before it; null until the first deploy',
+  `last_change` STRING COMMENT 'INITIAL, DEPLOY or ROLLBACK',
+  `seconds_since_deploy` INT COMMENT 'Seconds from the last deploy to window_end',
+  `detected_at` TIMESTAMP_LTZ(3) NOT NULL COMMENT 'When the rule produced this verdict (CURRENT_TIMESTAMP, an instant)'
+)
+DISTRIBUTED INTO 1 BUCKETS
+WITH (
+  'changelog.mode' = 'append',
+  'connector' = 'confluent',
+  'kafka.cleanup-policy' = 'delete',
+  'kafka.consumer.isolation-level' = 'read-uncommitted',
+  'kafka.retention.time' = '24 h',
+  'scan.startup.mode' = 'earliest-offset',
+  'value.format' = 'avro-registry'
+);
+
+
