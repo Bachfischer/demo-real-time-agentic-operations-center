@@ -147,7 +147,9 @@ def schedule_settings(config: Config) -> str:
     prios = " ".join(f"{p}={w:.0%}" for p, w in zip(tickets.PRIORITIES, tickets.PRIORITY_WEIGHTS, strict=True))
     ticket_clock = f"{tickets.SERVICE} tickets: 1/{1 / tickets.RATE:g}s {prios} P1-HIGH={tickets.P1_HIGH_SHARE:.0%}"
     scan_clock = (
-        f"findings: 1/{1 / findings.RATE:g}s critical={findings.CRITICAL_SHARE:.0%} PATCH={findings.PATCH_SHARE:.0%}"
+        f"findings: 1/{1 / findings.RATE:g}s critical={findings.CRITICAL_SHARE:.0%} PATCH={findings.PATCH_SHARE:.0%} "
+        f"re-reports={min(findings.REREPORTS)}-{max(findings.REREPORTS)} "
+        f"after={findings.REREPORT_DELAYS[0]}-{findings.REREPORT_DELAYS[1]}s"
     )
     return (
         f"quiet={config.quiet_period:g}s max={config.max_duration:g}s gap={config.gap:g}s rests: {rests}; "
@@ -170,15 +172,22 @@ def _ticket_summary(drawn: list[tickets.NewTicket], minutes: float) -> list[str]
 
 
 def _finding_summary(drawn: list[findings.NewFinding], minutes: float) -> list[str]:
-    """The `--simulate` closing lines for the scan clock: findings a minute, and the critical
-    ones by expected action (D-070)."""
-    actions = Counter(f.expected_action for f in drawn)
+    """The `--simulate` closing lines for the scan clock: new findings a minute, the critical
+    ones by expected action (D-070), and the re-reports apart, with every report a minute
+    (D-088)."""
+    new = [f for f in drawn if f.repeat_of is None]
+    actions = Counter(f.expected_action for f in new)
     critical = actions[findings.PATCH] + actions[findings.DISMISS]
-    per_minute = len(drawn) / minutes if minutes else 0.0
+    rereports = len(drawn) - len(new)
+
+    def per_minute(n: int) -> float:
+        return n / minutes if minutes else 0.0
+
     return [
-        f"# findings: {len(drawn)} in {minutes:g} min, {per_minute:.1f} a minute",
+        f"# findings: {len(new)} new in {minutes:g} min, {per_minute(len(new)):.1f} a minute",
         f"#   critical: {critical} (PATCH {actions[findings.PATCH]}, DISMISS {actions[findings.DISMISS]}), "
         f"not critical: {actions[None]}",
+        f"#   re-reports: {rereports}, so {len(drawn)} reports, {per_minute(len(drawn)):.1f} a minute",
     ]
 
 
@@ -188,8 +197,8 @@ def run_simulate(sim: Simulation, minutes: float, out=None) -> None:
     A line sums up the window's metrics records the way the labs do: total traffic and
     average latency (lab 2.3), and the share of failed requests (lab 2.2) (D-058, D-067).
     Each of checkout's tickets gets its console line, and the run ends with the tickets
-    counted by priority and true severity (D-068); each CVE scan finding too, counted by
-    expected action (D-070)."""
+    counted by priority and true severity (D-068); each CVE scan report too, the new findings
+    counted by expected action (D-070) and the re-reports apart (D-088)."""
     out = out if out is not None else sys.stdout
     names = metric_service_names()
     total = round(minutes * 60)

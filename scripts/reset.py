@@ -3,12 +3,12 @@
 For iterating on your detection, your filters and your agents: change the SQL, reset, run it
 again, and the whole retained history flows through the new version. It:
 
-1. deletes every statement, in any phase, that writes one of the eight lab output tables
+1. deletes every statement, in any phase, that writes one of the nine lab output tables
    (`INSERT INTO service_error_rate`, `service_health`, `remediation_decisions`, section 5's
-   `p1_tickets`, `ticket_triage` and `ticket_decisions`, section 6's `critical_cves` and
-   `patch_decisions`) or names one of the five agents, lab 6.2's `patch_agent_tool` or
-   `patch_agent_connection` outside a comment (an `AI_RUN_AGENT` SELECT, or the CREATE that
-   made the object). It prints each one's SQL first, the way back if the workspace cell is
+   `p1_tickets`, `ticket_triage` and `ticket_decisions`, section 6's `cve_findings`,
+   `critical_cves` and `patch_decisions`) or names one of the five agents, lab 6.2's
+   `patch_agent_tool` or `patch_agent_connection` outside a comment (an `AI_RUN_AGENT` SELECT,
+   or the CREATE that made the object). It prints each one's SQL first, the way back if the workspace cell is
    gone, then waits until they are gone. If one stays, it drops nothing, deletes no record and
    exits nonzero, because a running INSERT would write into an emptied topic again, or write a
    decision again after its tombstone;
@@ -22,7 +22,7 @@ again, and the whole retained history flows through the new version. It:
    the topics would not: a running statement that has already read a record never hears that
    it is gone. The topics are read uncommitted, since a statement just deleted can leave a
    transaction open;
-4. empties the other five output topics with delete-records. The tables are the platform
+4. empties the other six output topics with delete-records. The tables are the platform
    team's (D-050), so they stay.
 
 It never touches the five source topics ops-sim writes to, ops-sim itself, or the generator's
@@ -126,10 +126,11 @@ USE_CASES = {
         ),
     ),
     "code-security": UseCase(
-        tables=("critical_cves", "patch_decisions"),
+        tables=("cve_findings", "critical_cves", "patch_decisions"),
         objects=("security_agent", "patch_agent_tool", "patch_agent_connection"),
         next_steps=(
-            "  1. 6.1 (6.1_critical_cves.sql).",
+            "  1. 6.1's two INSERTs in order, one at a time (6.1_cve_findings_and_critical_cves.sql):",
+            "     `INSERT INTO cve_findings`, then `INSERT INTO critical_cves`.",
             "  2. With `uv run patch-agent` and its tunnel up, 6.2's connection and tool with its tunnel URL",
             "     (6.2_patch_agent_tool.sql), 6.3's agent (6.3_security_agent.sql), and 6.4's INSERT",
             "     (6.4_insert_security_agent.sql). Started before the patch agent and its tunnel are up, 6.4",
@@ -274,7 +275,8 @@ def _print_next_steps() -> None:
     print("  3. 5.1 (5.1_p1_tickets.sql).")
     print("  4. 5.2's agent, then its INSERT (5.2_ticket_classifier.sql, 5.2_insert_ticket_classifier.sql).")
     print("  5. 5.3's agent, then its INSERT (5.3_ticket_responder.sql, 5.3_insert_ticket_responder.sql).")
-    print("  6. 6.1 (6.1_critical_cves.sql).")
+    print("  6. 6.1's two INSERTs in order, one at a time (6.1_cve_findings_and_critical_cves.sql):")
+    print("     `INSERT INTO cve_findings`, then `INSERT INTO critical_cves`.")
     print("  7. Start `uv run patch-agent` and its tunnel, then 6.2's connection and tool with the new")
     print("     tunnel URL (6.2_patch_agent_tool.sql), 6.3's agent (6.3_security_agent.sql), and 6.4's")
     print("     INSERT (6.4_insert_security_agent.sql). Started before the patch agent and its tunnel")
@@ -321,9 +323,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Delete the statements that write service_error_rate, service_health, remediation_decisions, "
-            "p1_tickets, ticket_triage, ticket_decisions, critical_cves or patch_decisions, or use a lab "
-            "agent, tool or connection; drop the agents, the tool and the connection; delete every decision in "
-            "remediation_decisions, ticket_decisions and patch_decisions with a tombstone, and empty the other five "
+            "p1_tickets, ticket_triage, ticket_decisions, cve_findings, critical_cves or patch_decisions, or use a "
+            "lab agent, tool or connection; drop the agents, the tool and the connection; delete every decision in "
+            "remediation_decisions, ticket_decisions and patch_decisions with a tombstone, and empty the other six "
             "topics. The source topics, ops-sim and its state are left alone."
         ),
         epilog="Your SQL stays in your workspace: click Run to start a statement again.",

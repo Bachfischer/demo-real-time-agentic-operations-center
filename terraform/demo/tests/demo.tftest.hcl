@@ -67,12 +67,12 @@ run "the_environment_is_named_as_given_and_bound_to_the_presenter" {
   }
 }
 
-# The labs' 16 statements always run here (D-069), as the key's owner, in the demo's catalog,
+# The labs' 17 statements always run here (D-069), as the key's owner, in the demo's catalog,
 # with lab 6.2's connection pointing at patch_agent_url (D-070).
 run "the_labs_statements_always_run" {
   assert {
-    condition     = length(module.demo.flink_statements) == 34
-    error_message = "the demo must run the fourteen tables, the model, the progress INSERT, the setup check's table and INSERT, and the labs' 16 statements"
+    condition     = length(module.demo.flink_statements) == 36
+    error_message = "the demo must run the fifteen tables, the model, the progress INSERT, the setup check's table and INSERT, and the labs' 17 statements"
   }
 
   assert {

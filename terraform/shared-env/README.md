@@ -8,7 +8,7 @@ the workshop; this guide links to its checks rather than repeating them (D-079).
 ## What this is
 
 This Terraform root builds **one environment for every team**: one Kafka cluster, one set of
-the fourteen tables, one model and one progress `INSERT`, the running score. Each team gets its
+the fifteen tables, one model and one progress `INSERT`, the running score. Each team gets its
 own Flink compute pool for its own statements, and every participant is **EnvironmentAdmin**
 on the environment. Each team takes one use case and writes that use case's labs.
 
@@ -167,17 +167,17 @@ terraform apply terraform.tfplan
 rm terraform.tfplan
 ```
 
-**`terraform plan`** ends with `Plan: N to add, 0 to change, 0 to destroy.`, where **N is 21,
+**`terraform plan`** ends with `Plan: N to add, 0 to change, 0 to destroy.`, where **N is 22,
 plus one per team and one per participant**:
 
 1. One environment, with the Stream Governance Essentials package
-2. The 20 resources of `modules/workshop_stack`: the cluster, the platform pool, the 60-second
-   pause, the sixteen platform statements and the Real-Time Context Engine topic (items 4 to 23
+2. The 21 resources of `modules/workshop_stack`: the cluster, the platform pool, the 60-second
+   pause, the seventeen platform statements and the Real-Time Context Engine topic (items 4 to 24
    of the per-developer [list](../per-developer/README.md#7-create-the-instructors-environments))
 3. One Flink compute pool per team, `RIVER-OOPS-DEMO-<team>-pool`
 4. One `EnvironmentAdmin` role binding per participant, on their user directly
 
-With `terraform.tfvars.example`'s three teams and two emails, that is 26. The count is worked out from the code, not from a
+With `terraform.tfvars.example`'s three teams and two emails, that is 27. The count is worked out from the code, not from a
 live plan.
 
 It fails before creating anything if your key or secret is wrong, an email isn't a user, the
@@ -225,7 +225,7 @@ Participants, each EnvironmentAdmin on the environment (2):
 must exist and have a registered schema: the topics stay empty until the presenter starts
 `ops-sim`, so a registered schema, not messages, is what proves the `CREATE TABLE` ran.
 
-Of the sixteen statements, fifteen should be `COMPLETED` and `insert-progress` `RUNNING`, all
+Of the seventeen statements, sixteen should be `COMPLETED` and `insert-progress` `RUNNING`, all
 on the platform pool.
 
 Then tell everyone the environment's name and Console URL, and tell each team its pool's name
@@ -307,7 +307,7 @@ wall, and in `--use-case`.
 | `web-gateway` | 2.2, 4.2's release agent, its 4.3 `INSERT` | `service_error_rate`; its own keys in `remediation_decisions` | `release_agent` |
 | `payments` (the joker) | 2.3 to 2.5, 4.2's health agent, its 4.3 `INSERT` | `service_health`; its own keys in `remediation_decisions` | `health_agent` |
 | `checkout` | 5.1 to 5.3 | `p1_tickets`, `ticket_triage`, `ticket_decisions` | `ticket_classifier`, `ticket_responder` |
-| `code-security` | 6.1 to 6.4 | `critical_cves`, `patch_decisions` | `patch_agent_connection`, `patch_agent_tool`, `security_agent` |
+| `code-security` | 6.1 to 6.4 | `cve_findings`, `critical_cves`, `patch_decisions` | `patch_agent_connection`, `patch_agent_tool`, `security_agent` |
 
 **code-security creates lab 6.2's connection itself** (D-085). One person runs 6.2, both
 statements, once for the team: the environment holds one connection and one tool. Its endpoint
@@ -330,7 +330,7 @@ It does what the plain reset does, for one use case only:
 | `web-gateway` | `INSERT INTO service_error_rate`; the `INSERT INTO remediation_decisions` that names `release_agent`; `CREATE AGENT release_agent` | `release_agent` | empties `service_error_rate`; tombstones web-gateway's keys in `remediation_decisions` |
 | `payments` | `INSERT INTO service_health`; the `INSERT INTO remediation_decisions` that names `health_agent`; `CREATE AGENT health_agent` | `health_agent` | empties `service_health`; tombstones payments' keys in `remediation_decisions` |
 | `checkout` | the `INSERT`s into `p1_tickets`, `ticket_triage` and `ticket_decisions`; both `CREATE AGENT`s | `ticket_classifier`, `ticket_responder` | empties `p1_tickets` and `ticket_triage`; tombstones all of `ticket_decisions` |
-| `code-security` | the `INSERT`s into `critical_cves` and `patch_decisions`; `CREATE CONNECTION`, `CREATE TOOL` and `CREATE AGENT` | `security_agent`, `patch_agent_tool`, `patch_agent_connection` | empties `critical_cves`; tombstones all of `patch_decisions` |
+| `code-security` | the `INSERT`s into `cve_findings`, `critical_cves` and `patch_decisions`; `CREATE CONNECTION`, `CREATE TOOL` and `CREATE AGENT` | `security_agent`, `patch_agent_tool`, `patch_agent_connection` | empties `cve_findings` and `critical_cves`; tombstones all of `patch_decisions` |
 
 - **It cleans up your team's work on that use case, and your teammates' too,** by design:
   statements are matched by their SQL, whoever started them. It prints each statement's SQL
@@ -394,7 +394,7 @@ team uses yours, the patch agent behind its tunnel. Your email must be in `parti
    on a second device.
 6. **Never run `reset-all` during the workshop.** It stops every running statement in the
    environment, every team's and the progress `INSERT`, drops every agent, the tool and the
-   connection, and empties all fourteen topics. `uv run reset-all --presenter` is for afterwards only. The platform team then re-applies,
+   connection, and empties all fifteen topics. `uv run reset-all --presenter` is for afterwards only. The platform team then re-applies,
    which starts the progress `INSERT` again. If it had gone `FAILED`, add
    `-replace='module.workshop_stack.confluent_flink_statement.insert_progress'` to the plan.
    Your own plain `uv run reset` refuses too: it has no `--presenter`.
@@ -406,7 +406,8 @@ CONNECTION` can't change an endpoint, and `CREATE CONNECTION` fails while the co
 so the code-security team starts its use case over with the new URL:
 
 1. `uv run reset --use-case code-security`. It deletes the team's statements, drops the agent,
-   the tool and the connection, empties `critical_cves` and tombstones `patch_decisions`.
+   the tool and the connection, empties `cve_findings` and `critical_cves` and tombstones
+   `patch_decisions`.
 2. Run 6.1 to 6.4 again, 6.2's `CREATE CONNECTION` with the new URL. Each `INSERT` replays from
    the earliest offset, so findings decided while the tunnel was down are decided again.
 
@@ -417,7 +418,7 @@ The three guards print their reason on the first line and the way out on the sec
 | You see | What it means |
 |---|---|
 | `Error: this card is for a shared environment, where a second live ops-sim would double every team's source topics.` | `ops-sim` was started with a shared card. A participant: don't; the presenter's generator is already running. The presenter: add `--presenter`. |
-| `Error: this card is for a shared environment, where reset-all would stop every team's statements (insert-progress too) and empty all 14 topics.` | Start your use case over with `uv run reset --use-case <service>` instead. The presenter, after the workshop only: add `--presenter`. A separate check stops `reset-all` while a local `ops-sim` runs; only `--force` gets past that one. |
+| `Error: this card is for a shared environment, where reset-all would stop every team's statements (insert-progress too) and empty all 15 topics.` | Start your use case over with `uv run reset --use-case <service>` instead. The presenter, after the workshop only: add `--presenter`. A separate check stops `reset-all` while a local `ops-sim` runs; only `--force` gets past that one. |
 | `Error: this card is for a shared environment, where a plain reset would delete every team's statements, agents and decisions.` | Add `--use-case <web-gateway\|payments\|checkout\|code-security>`. There is no way past this guard: the full wipe is `reset-all --presenter`, after the workshop. |
 | ``Error: your card points at <name> (<id>), not <wanted>; run `uv run destroy` first.`` | `--environment` names another environment than the card you already have, for example the presenter's demo card. A re-run keeps its card's environment, so run `uv run destroy`, then the deploy again. |
 | `No environment you can see has the ID or the name '<name>'.` | A typo, or you aren't bound yet: your email isn't in `participant_emails`, or the apply hasn't run. The message lists the environments your key sees. |

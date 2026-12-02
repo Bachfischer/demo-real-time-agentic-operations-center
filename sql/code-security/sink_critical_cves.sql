@@ -2,15 +2,15 @@
 --
 -- SINGLE SOURCE OF TRUTH for the critical_cves schema. The platform team's Terraform
 -- (platform-team/modules/workshop_stack/statements.tf) creates this table together with the
--- others, so it exists before section 6. Lab 6.1 writes it: an INSERT that copies the
--- critical findings (CVSS 9.0 or more) out of cve_scans, column for column. Lab 6.4 reads
--- it: the security agent gets one call per critical finding. ops-wall reads it too.
--- (D-050, D-070)
+-- others, so it exists before section 6. Lab 6.1's second statement writes it: an INSERT
+-- that copies the critical findings (CVSS 9.0 or more) out of cve_findings, where its first
+-- statement keeps each finding once, column for column. Lab 6.4 reads it: the security agent
+-- gets one call per critical finding. ops-wall reads it too. (D-050, D-070, D-088)
 --
--- The same nine columns and options as cve_scans, 5 s watermark included, so the filter is
--- a plain WHERE on cvss_score and nothing else changes on the way. A finding scored under
--- 9.0 in here is a filter leak. A critical score is not always a real risk: the finding
--- sentence says where the package sits, and the security agent decides from that.
+-- The same nine columns and options as cve_scans and cve_findings, 5 s watermark included, so
+-- the filter is a plain WHERE on cvss_score and nothing else changes on the way. A finding
+-- scored under 9.0 in here is a filter leak. A critical score is not always a real risk: the
+-- finding sentence says where the package sits, and the security agent decides from that.
 --
 -- Read-uncommitted matters here: Flink commits its sink transactions about once a minute,
 -- so a committed reader of this table would see each finding up to a minute late, and the
@@ -21,7 +21,7 @@
 
 CREATE TABLE IF NOT EXISTS `critical_cves` (
   `event_time` TIMESTAMP(3) COMMENT 'When the scanner reported the finding, copied from cve_scans',
-  `finding_id` STRING COMMENT 'The finding id: SCAN- and six digits, e.g. SCAN-000123',
+  `finding_id` STRING COMMENT 'The id of the first report of the finding: SCAN- and six digits, e.g. SCAN-000123',
   `repository` STRING COMMENT 'The repository: web-gateway, checkout, payments, ci-tools or storefront-legacy (archived)',
   `cve_id` STRING COMMENT 'The CVE, fictional: CVE-2026-4xxxx. The same CVE can be found in several repositories',
   `package` STRING COMMENT 'The vulnerable package, e.g. urllib3',

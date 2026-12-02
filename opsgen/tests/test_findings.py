@@ -1,12 +1,14 @@
 """Code security incidents (D-070): the finding templates, the scan clock and the answer key, where
-only the critical findings go (D-076)."""
+only the critical findings' first reports go (D-076). Every finding is re-reported, on minted CVE
+ids (D-088)."""
 
 import io
 import json
 import random
 import re
 import string
-from collections import Counter
+from collections import Counter, defaultdict
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -23,7 +25,7 @@ from opsgen.finding_templates import (
     TEMPLATES,
     fill,
 )
-from opsgen.findings import ScanClock
+from opsgen.findings import CATALOGUE_IDS, ScanClock
 from opsgen.services import SERVICES
 from opsgen.simulation import Simulation
 from opsgen.sinks import DryRunSink
@@ -81,25 +83,32 @@ def test_every_placeholder_in_every_template_has_a_pool():
 def test_every_template_fills_without_leftover_placeholders():
     rng = random.Random(0)
     for t in TEMPLATES:
-        for _ in range(40):
-            filled = fill(t, rng)
+        for k in range(40):
+            # a catalogue advisory or, as the scan clock names, a minted CVE on its profile
+            advisory = rng.choice(ADVISORIES[t.critical])
+            advisory = replace(advisory, cve_id=f"CVE-2026-4{k:04d}") if k % 2 else advisory
+            repository = rng.choice(t.repositories)
+            filled = fill(t, repository, advisory, rng)
             assert set(filled) == {"repository", "cve_id", "package", "installed_version", "fixed_version", "finding"}
             assert "{" not in filled["finding"] and "}" not in filled["finding"], filled["finding"]
-            assert filled["repository"] in t.repositories
-            # The record's columns are the advisory the sentence names.
-            advisory = next(a for a in ADVISORIES[t.critical] if a.cve_id == filled["cve_id"])
-            assert (filled["package"], filled["installed_version"], filled["fixed_version"]) == (
+            # The record's columns are the repository and the advisory the sentence names.
+            assert filled["repository"] == repository
+            assert [filled[f] for f in ("cve_id", "package", "installed_version", "fixed_version")] == [
+                advisory.cve_id,
                 advisory.package,
                 advisory.installed_version,
                 advisory.fixed_version,
-            )
-            for name in _placeholders(t.sentence) & {"repository", "package", "installed_version"}:
+            ]
+            for name in _placeholders(t.sentence) & {"repository", "package", "installed_version", "cve_id"}:
                 assert filled[name] in filled["finding"], (name, filled["finding"])
 
 
 def test_fill_draws_in_a_fixed_order_so_a_seed_gives_the_same_finding():
     for t in TEMPLATES:
-        assert fill(t, random.Random(3)) == fill(t, random.Random(3))
+        advisory = ADVISORIES[t.critical][0]
+        assert fill(t, t.repositories[0], advisory, random.Random(3)) == fill(
+            t, t.repositories[0], advisory, random.Random(3)
+        )
 
 
 def _version(text):
@@ -189,16 +198,27 @@ def test_no_advisory_or_pool_value_carries_a_cue():
 # --- the scan clock -------------------------------------------------------------------------
 
 
+T0 = 1_800_000_000_000  # the first tick of a bare clock, in ms
+
+
 def _run_clock(seed, seconds):
+    """Every report of a bare scan clock over `seconds` ticks: first reports and re-reports."""
     clock = ScanClock(random.Random(seed))
-    return [f for k in range(seconds) for f in clock.tick(1_800_000_000_000 + 1000 * k)]
+    return [f for k in range(seconds) for f in clock.tick(T0 + 1000 * k)]
 
 
-def test_about_4_findings_a_minute_30_percent_critical_half_of_them_patch():
+def _new(reports):
+    """The first reports: the new findings."""
+    return [f for f in reports if f.repeat_of is None]
+
+
+def test_about_4_new_findings_a_minute_30_percent_critical_half_of_them_patch():
     hours = 20
-    drawn = _run_clock(11, hours * 3600)
+    reports = _run_clock(11, hours * 3600)
+    drawn = _new(reports)
     n = len(drawn)
     assert n / (hours * 60) == pytest.approx(4, abs=0.2)  # Poisson(1/15) a second
+    assert len(reports) / (hours * 60) == pytest.approx(12, abs=0.5)  # each re-reported twice on average
     critical = [f for f in drawn if f.expected_action is not None]
     assert len(critical) / n == pytest.approx(0.30, abs=0.02)
     actions = Counter(f.expected_action for f in critical)
@@ -210,12 +230,12 @@ def test_the_three_dismiss_reasons_come_equally_often(monkeypatch):
     # The reason is in the template, not the answer key: watch which templates the clock fills.
     used = []
 
-    def spy(template, rng):
+    def spy(template, *args):
         used.append(template)
-        return fill(template, rng)
+        return fill(template, *args)
 
     monkeypatch.setattr(findings, "fill", spy)
-    drawn = _run_clock(12, 20 * 3600)
+    drawn = _new(_run_clock(12, 20 * 3600))  # a re-report fills nothing
     assert [t.expected_action for t in used] == [f.expected_action for f in drawn]
     reasons = Counter(t.dismiss_reason for t in used if t.expected_action == "DISMISS")
     assert set(reasons) == set(DISMISS_REASONS)
@@ -237,14 +257,129 @@ def test_critical_scores_are_9_to_10_and_the_rest_4_to_8_9_with_one_decimal():
     assert {9.0, 10.0} <= critical and {4.0, 8.9} <= ordinary  # both ends are drawn
 
 
-def test_a_finding_takes_its_template_and_its_score_from_its_category():
+def test_a_finding_takes_its_template_and_its_score_from_its_category_and_a_profile_of_it():
     for f in _run_clock(14, 3 * 3600):
-        record, action = f
+        record, action = f.scan, f.expected_action
         critical = action is not None
         assert (record["cvss_score"] >= 9.0) == critical
-        assert record["cve_id"] in {a.cve_id for a in ADVISORIES[critical]}
+        # a minted CVE, on the package profile of a catalogue advisory of its criticality (D-088)
+        assert re.fullmatch(r"CVE-2026-4\d{4}", record["cve_id"]) and record["cve_id"] not in CATALOGUE_IDS
+        profile = (record["package"], record["installed_version"], record["fixed_version"])
+        assert profile in {(a.package, a.installed_version, a.fixed_version) for a in ADVISORIES[critical]}
         if action == "PATCH":
             assert record["repository"] in SERVICES
+
+
+# --- re-reports and minted CVEs (D-088) -----------------------------------------------------
+
+
+def test_every_new_finding_is_re_reported_1_to_3_times_each_2_to_10_minutes_after_it():
+    seconds = 6 * 3600
+    reports = _run_clock(15, seconds)
+    last = T0 + 1000 * (seconds - 1)
+    firsts = {f.scan["finding_id"]: f.scan["event_time"] for f in _new(reports)}
+    repeats = defaultdict(list)
+    for f in reports:
+        if f.repeat_of is not None:
+            repeats[f.repeat_of].append(f.scan["event_time"])
+    assert set(repeats) <= set(firsts)  # a re-report repeats a first report
+    delays = [(t - firsts[fid]) / 1000 for fid, times in repeats.items() for t in times]
+    assert all(120 <= d <= 600 and d == int(d) for d in delays)  # whole seconds, as the clock ticks
+    assert {120, 600} <= set(delays)  # both ends are drawn
+    assert sum(delays) / len(delays) == pytest.approx(360, abs=10)  # uniform
+    # Only the findings whose 10 minutes are over before the run ends have all theirs.
+    counts = Counter(len(repeats[fid]) for fid, t in firsts.items() if t + 600_000 <= last)
+    assert set(counts) == {1, 2, 3}
+    n = sum(counts.values())
+    assert n > 1000 and all(c / n == pytest.approx(1 / 3, abs=0.04) for c in counts.values())
+
+
+def test_a_re_report_is_its_first_report_word_for_word_but_for_its_id_and_its_ticks_time():
+    clock = ScanClock(random.Random(16))
+    firsts = {}
+    rereports = 0
+    for k in range(3600):
+        now = T0 + 1000 * k
+        reports = clock.tick(now)
+        # a tick's due re-reports come first, then its new findings
+        assert [f.repeat_of is None for f in reports] == sorted(f.repeat_of is None for f in reports)
+        for f in reports:
+            assert f.scan["event_time"] == now
+            if f.repeat_of is None:
+                firsts[f.scan["finding_id"]] = f
+                continue
+            rereports += 1
+            first = firsts[f.repeat_of]
+            assert f.scan["finding_id"] != first.scan["finding_id"]
+            assert list(f.scan) == list(first.scan)
+            assert {**f.scan, "finding_id": None, "event_time": None} == {
+                **first.scan,
+                "finding_id": None,
+                "event_time": None,
+            }
+            assert f.expected_action == first.expected_action  # the same truth, for the console
+            assert f.answer_key is None
+    assert rereports > 300
+
+
+def test_a_finding_is_never_reported_with_two_different_records():
+    # The dedup key (repository, cve_id, package): one truth each, so a keep-first dedup never
+    # drops a report whose answer differs.
+    reports = _run_clock(17, 12 * 3600)
+    seen = {}
+    for f in reports:
+        s = f.scan
+        key = (s["repository"], s["cve_id"], s["package"])
+        truth = ({k: v for k, v in s.items() if k not in ("finding_id", "event_time")}, f.expected_action)
+        if key not in seen:
+            assert f.repeat_of is None, key  # a finding's first report comes first
+        assert seen.setdefault(key, truth) == truth, key
+    new = [(f.scan["repository"], f.scan["cve_id"], f.scan["package"]) for f in _new(reports)]
+    assert len(new) == len(set(new))  # one new finding per key
+
+
+def test_a_cve_is_critical_or_not_for_good_and_turns_up_in_several_repositories():
+    reports = _run_clock(18, 12 * 3600)
+    critical, profile, repositories = defaultdict(set), defaultdict(set), defaultdict(set)
+    for f in reports:
+        s = f.scan
+        critical[s["cve_id"]].add(f.expected_action is not None)
+        profile[s["cve_id"]].add((s["package"], s["installed_version"], s["fixed_version"]))
+        repositories[s["cve_id"]].add(s["repository"])
+    assert all(len(c) == 1 for c in critical.values())
+    assert all(len(p) == 1 for p in profile.values())
+    spread = [len(r) for r in repositories.values()]
+    assert max(spread) >= 3
+    assert sum(spread) / len(spread) == pytest.approx(2, abs=0.3)  # about 2 repositories a CVE
+    # its scores differ between repositories: drawn per finding, not per CVE
+    scores = defaultdict(set)
+    for f in _new(reports):
+        scores[f.scan["cve_id"]].add(f.scan["cvss_score"])
+    assert any(len(s) > 1 for s in scores.values())
+
+
+def _minted(start, count):
+    """The first `count` CVE ids the counter mints from `start`."""
+    ids = (f"CVE-2026-{n}" for n in range(start, 50_000))
+    return [i for i in ids if i not in CATALOGUE_IDS][:count]
+
+
+def test_minted_cves_count_up_from_40000_and_never_take_a_catalogue_id():
+    # 12 hours mint past CVE-2026-40311, 40586 and 41234, three of the catalogue's ids.
+    reports = _run_clock(19, 12 * 3600)
+    in_order = list(dict.fromkeys(f.scan["cve_id"] for f in reports))  # each at its first report
+    assert in_order[0] == "CVE-2026-40000"
+    assert in_order == _minted(40_000, len(in_order))  # never one twice
+    assert len(in_order) > 1300 and not CATALOGUE_IDS & set(in_order)
+
+
+def test_the_cve_counter_skips_the_catalogue_ids_and_wraps_from_49999_to_40000():
+    assert len(CATALOGUE_IDS) == 12 and {a.cve_id for a in (*ADVISORIES[True], *ADVISORIES[False])} == CATALOGUE_IDS
+    clock = ScanClock(random.Random(0), next_cve_number=41_233)
+    assert [clock._mint_id() for _ in range(3)] == ["CVE-2026-41233", "CVE-2026-41235", "CVE-2026-41236"]
+    clock.next_cve_number = 49_998
+    assert [clock._mint_id() for _ in range(3)] == ["CVE-2026-49998", "CVE-2026-49999", "CVE-2026-40000"]
+    assert clock.next_cve_number == 40_001
 
 
 # --- in the simulation ----------------------------------------------------------------------
@@ -278,18 +413,21 @@ def _sim_findings(sim, seconds, start=0):
     return [(now, f) for k in range(seconds) for now in [sim.start + start + k] for f in sim.tick(now).findings]
 
 
-def test_only_a_critical_finding_has_an_answer_key_and_on_the_same_tick():
+def test_only_a_critical_findings_first_report_has_an_answer_key_and_on_the_same_tick():
     # D-076: anomalies only, PATCH and DISMISS alike. A finding below CVSS 9.0 publishes
-    # nothing, as its score in cve_scans already says it isn't critical.
+    # nothing, as its score in cve_scans already says it isn't critical. A re-report publishes
+    # nothing either: it should reach no decisions table (D-088).
     sim = Simulation(1, start=1_800_000_000.0)
     drawn = _sim_findings(sim, 1800)
-    assert len(drawn) > 60
+    assert len(drawn) > 180
     assert {f.expected_action for _, f in drawn} == {None, "PATCH", "DISMISS"}
+    assert any(f.expected_action and f.repeat_of for _, f in drawn)  # critical re-reports too
     for now, f in drawn:
         finding, key = f.scan, f.answer_key
         assert list(finding) == FINDING_FIELDS
         assert finding["event_time"] == round(now * 1000)  # the tick itself
-        assert (key is None) == (f.expected_action is None) == (finding["cvss_score"] < 9.0)
+        assert (f.expected_action is None) == (finding["cvss_score"] < 9.0)
+        assert (key is None) == (f.expected_action is None or f.repeat_of is not None)
         if key is None:
             continue
         assert list(key) == ANSWER_KEY_FIELDS
@@ -304,7 +442,9 @@ def test_only_a_critical_finding_has_an_answer_key_and_on_the_same_tick():
             "deadline": None,
             "ended_at": None,
         }
-    ids = [f["finding_id"] for _, (f, _) in drawn]
+    trace_ids = [f.answer_key["trace_id"] for _, f in drawn if f.answer_key is not None]
+    assert trace_ids == [f.scan["finding_id"] for _, f in drawn if f.expected_action and f.repeat_of is None]
+    ids = [f.scan["finding_id"] for _, f in drawn]
     assert len(ids) == len(set(ids))
 
 
@@ -315,24 +455,47 @@ def test_the_records_have_the_fields_of_their_avsc():
         assert [f["name"] for f in schema["fields"]] == names, name
 
 
-def test_ids_count_up_from_scan_000001():
-    drawn = [f["finding_id"] for _, (f, _) in _sim_findings(Simulation(2, start=0.0), 900)]
+def test_ids_count_up_from_scan_000001_over_every_report():
+    reports = [f for _, f in _sim_findings(Simulation(2, start=0.0), 900)]
+    drawn = [f.scan["finding_id"] for f in reports]
     assert drawn[:3] == ["SCAN-000001", "SCAN-000002", "SCAN-000003"]
     assert drawn == [f"SCAN-{n:06d}" for n in range(1, len(drawn) + 1)]
+    assert sum(f.repeat_of is not None for f in reports) > 20  # re-reports take the next id too
 
 
 def test_ids_keep_increasing_through_a_restart_from_the_state_file(tmp_path):
     path = state_path(tmp_path)
     first = Simulation(1, start=0.0)
-    before = [f["finding_id"] for _, (f, _) in _sim_findings(first, 1200)]
+    before = [f.scan["finding_id"] for _, f in _sim_findings(first, 1200)]
     save_state(path, first.state_snapshot())
     assert load_state(path)["next_finding_number"] == len(before) + 1
     # the restarted generator has the same seed, so it would draw the same findings again
     second = Simulation(1, start=5000.0, initial_state=load_state(path))
-    after = [f["finding_id"] for _, (f, _) in _sim_findings(second, 1200)]
+    after = [f.scan["finding_id"] for _, f in _sim_findings(second, 1200)]
     assert len(before) > 40 and len(after) > 40
     assert after[0] == f"SCAN-{len(before) + 1:06d}"  # carries on
     assert before + after == sorted(before + after) and len(set(before + after)) == len(before) + len(after)
+
+
+def test_a_restart_keeps_the_cve_counter_and_drops_the_pending_re_reports_and_the_recent_cves(tmp_path):
+    # D-088: a restart skips a few repeats, and its new findings mint fresh CVEs, so nothing
+    # collides with what a running dedup statement remembers.
+    path = state_path(tmp_path)
+    first = Simulation(1, start=0.0)
+    before = [f for _, f in _sim_findings(first, 1200)]
+    assert first.scan_clock.pending  # re-reports still to come
+    save_state(path, first.state_snapshot())
+    saved = load_state(path)
+    assert saved["next_cve_number"] == first.scan_clock.next_cve_number > 40_000
+    assert set(saved) == set(first.state_snapshot())  # neither the pending re-reports nor the recent CVEs
+    second = Simulation(1, start=5000.0, initial_state=saved)
+    after = [f for _, f in _sim_findings(second, 1200)]
+    assert len(after) > 100
+    assert all(f.repeat_of not in {b.scan["finding_id"] for b in before} for f in after)
+    assert after[0].repeat_of is None and after[0].scan["cve_id"] == f"CVE-2026-{saved['next_cve_number']}"
+    minted_before = list(dict.fromkeys(f.scan["cve_id"] for f in before))
+    minted_after = list(dict.fromkeys(f.scan["cve_id"] for f in after))
+    assert minted_before + minted_after == _minted(40_000, len(minted_before) + len(minted_after))
 
 
 def test_live_saves_the_counter_on_every_tick_with_a_finding(tmp_path):
@@ -353,8 +516,15 @@ def test_live_saves_the_counter_on_every_tick_with_a_finding(tmp_path):
 def test_a_state_file_without_the_finding_counter_starts_at_scan_000001():
     # A state file saved before D-070 has versions, the incident counter and ticket numbers.
     saved = {"services": {"payments": {"version": "2.9.4"}}, "incident_counter": 3, "next_ticket_numbers": {}}
-    drawn = [f for _, (f, _) in _sim_findings(Simulation(2, start=0.0, initial_state=saved), 900)]
+    drawn = [f.scan for _, f in _sim_findings(Simulation(2, start=0.0, initial_state=saved), 900)]
     assert drawn[0]["finding_id"] == "SCAN-000001"
+
+
+def test_a_state_file_without_the_cve_counter_mints_from_cve_2026_40000():
+    # A state file saved before D-088 has the finding counter but no CVE counter.
+    saved = {"incident_counter": 3, "next_ticket_numbers": {}, "next_finding_number": 124}
+    drawn = [f.scan for _, f in _sim_findings(Simulation(2, start=0.0, initial_state=saved), 900)]
+    assert (drawn[0]["finding_id"], drawn[0]["cve_id"]) == ("SCAN-000124", "CVE-2026-40000")
 
 
 def _everything_else(sim, seconds):
@@ -396,7 +566,10 @@ def test_the_same_seed_gives_the_same_findings():
     assert run(5) != run(6)
 
 
-def test_no_incidents_means_no_findings():
+def test_no_incidents_means_no_findings_and_no_re_reports():
     sim = Simulation(1, start=0.0, config=Config(no_incidents=True))
     assert _sim_findings(sim, 3600) == []
-    assert sim.state_snapshot()["next_finding_number"] == 1  # the counter is still saved
+    assert sim.scan_clock.pending == []
+    assert sim.scan_clock.rng.getstate() == random.Random(5).getstate()  # nothing drawn
+    snapshot = sim.state_snapshot()  # the counters are still saved
+    assert (snapshot["next_finding_number"], snapshot["next_cve_number"]) == (1, 40_000)

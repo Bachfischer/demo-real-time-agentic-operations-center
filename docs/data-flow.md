@@ -18,7 +18,7 @@ the source of truth for `docs/data-flow.html`, the drawing, which
 | Faint solid outline, label on its edge | A group that is not a use case: the ground truth, and the score |
 | Faint solid frame | Confluent Cloud: everything inside it runs there |
 
-The ops wall reads every topic, so it has no edges. `evaluate` scores the agents' outputs against
+The ops wall reads every topic but `cve_findings`, so it has no edges. `evaluate` scores the agents' outputs against
 `answer_key`.
 
 ## Outside Confluent Cloud
@@ -29,8 +29,8 @@ The ops wall reads every topic, so it has no edges. `evaluate` scores the agents
   is the self-healing.
 - **patch agent** (`uv run patch-agent`, on the participant's laptop) patches a CVE when the
   security agent asks, and replies with the commit.
-- **ops wall · evaluate** read `answer_key`. The wall reads every other topic too, and `progress`
-  fills its score table.
+- **ops wall · evaluate** read `answer_key`. The wall reads every other topic too but
+  `cve_findings`, and `progress` fills its score table.
 
 ## The four use cases
 
@@ -71,10 +71,17 @@ never reads it.
 ### Code security incidents · critical CVEs
 
 ```
-cve_scans ─→ ◇ CVSS ≥ 9.0 ─→ critical_cves
+cve_scans ─→ ◇ first report per (repository, cve_id, package) ─→ cve_findings
+cve_findings ─→ ◇ CVSS ≥ 9.0 ─→ critical_cves
 critical_cves ─→ security_agent [PATCH · DISMISS] ─→ patch_decisions
 security_agent ⇄ A2A ⇄ patch agent (external)
 ```
+
+The scanner reports every finding again 1 to 3 times, word for word but for a new `finding_id`
+and `event_time`, so lab 6.1 keeps the first report of each finding in `cve_findings` before the
+critical filter (D-088): each finding then costs one agent call and at most one patch. The key is
+never `cve_id` alone, since one CVE can call for `PATCH` in one repository and `DISMISS` in
+another.
 
 ## The score
 
@@ -123,8 +130,8 @@ ops-sim ─┤ │ service_deployments ┄┄ (band shared by web-gateway and pa
          │ └payments──────○ ── service_health ── health_agent ──────→ remediation_decisions ┘
          │                                                                      (2 overlap)
          │  checkout:  support_tickets ◇ p1_tickets ▸ ticket_classifier ▸ ticket_triage ▸ ticket_responder ▸ ticket_decisions
-         │  code security:  cve_scans ◇ critical_cves ▸ security_agent ▸ patch_decisions ─┐
-         │                                                                                │
+         │  code security:  cve_scans ◇ cve_findings ◇ critical_cves ▸ security_agent ▸ patch_decisions ─┐
+         │                                                                                               │
          │  ground truth:  answer_key ─┐     ⇅ (tab down)     score: the 3 decision tables ▸ ○ ▸ progress
          └─────────────────────────────┼──────────────────────────────────────────────────▲─────────┘
                ops wall · evaluate     └──── under the frame, past patch agent (external) ┘

@@ -45,7 +45,7 @@
 
 CREATE TABLE IF NOT EXISTS `patch_decisions` (
   `event_time` TIMESTAMP(3) COMMENT 'When the scanner reported the finding, copied from critical_cves',
-  `finding_id` STRING COMMENT 'The finding id: SCAN- and six digits, e.g. SCAN-000123',
+  `finding_id` STRING COMMENT 'The id of the first report of the finding: SCAN- and six digits, e.g. SCAN-000123',
   `repository` STRING COMMENT 'The repository: web-gateway, checkout, payments, ci-tools or storefront-legacy (archived)',
   `cve_id` STRING COMMENT 'The CVE, fictional: CVE-2026-4xxxx',
   `cvss_score` DOUBLE COMMENT 'CVSS score, 9.0 or more, as in critical_cves',

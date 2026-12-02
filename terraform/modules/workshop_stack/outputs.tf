@@ -13,7 +13,7 @@ output "compute_pool_name" {
 }
 
 locals {
-  # The labs' statements that exist: all sixteen with deploy_labs, none without (D-069).
+  # The labs' statements that exist: all seventeen with deploy_labs, none without (D-069).
   lab_statements = {
     for key, list in {
       insert_service_error_rate     = confluent_flink_statement.insert_service_error_rate
@@ -27,6 +27,7 @@ locals {
       insert_ticket_classifier      = confluent_flink_statement.insert_ticket_classifier
       create_ticket_responder       = confluent_flink_statement.create_ticket_responder
       insert_ticket_responder       = confluent_flink_statement.insert_ticket_responder
+      insert_cve_findings           = confluent_flink_statement.insert_cve_findings
       insert_critical_cves          = confluent_flink_statement.insert_critical_cves
       create_patch_agent_connection = confluent_flink_statement.create_patch_agent_connection
       create_patch_agent_tool       = confluent_flink_statement.create_patch_agent_tool
@@ -55,6 +56,7 @@ output "flink_statements" {
       p1_tickets             = confluent_flink_statement.create_p1_tickets_table
       ticket_triage          = confluent_flink_statement.create_ticket_triage_table
       ticket_decisions       = confluent_flink_statement.create_ticket_decisions_table
+      cve_findings           = confluent_flink_statement.create_cve_findings_table
       critical_cves          = confluent_flink_statement.create_critical_cves_table
       patch_decisions        = confluent_flink_statement.create_patch_decisions_table
       progress               = confluent_flink_statement.create_progress_table

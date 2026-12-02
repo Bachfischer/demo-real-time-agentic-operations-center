@@ -1,8 +1,8 @@
 """The CVE scan finding templates and the pools that fill them (D-070).
 
-A finding is one CVE in one repository, as a scanner reports it. Each template is one kind of
-finding: the action the security agent should take on it when it is critical (`PATCH` or
-`DISMISS`, None for an ordinary one), why a `DISMISS` (`dev_only`, `archived` or
+A finding is one CVE in one package in one repository, as a scanner reports it. Each template
+is one kind of finding: the action the security agent should take on it when it is critical
+(`PATCH` or `DISMISS`, None for an ordinary one), why a `DISMISS` (`dev_only`, `archived` or
 `not_called`), the repositories it may name, and the scanner's sentence. Placeholders are
 `str.format` names: `{repository}`, the advisory's fields (`{package}`, `{installed_version}`,
 `{function}`, `{flaw}`, ...) and `{calls}`, all filled by `fill`.
@@ -18,7 +18,12 @@ sits, and that decides it (spec decision 16):
 
 No sentence says "patch" or "dismiss", and none holds an apostrophe, so lab 6.3's examples can
 be taken from them. The scan clock (`opsgen/findings.py`) picks a template of the category it
-drew.
+drew, and a repository the template allows.
+
+`ADVISORIES` is the catalogue: 12 fictional CVEs on real packages, 6 critical and 6 not. Lab
+6.3's examples name their ids, so a live finding never does (D-088): the scan clock mints a new
+id (`CVE-2026-4xxxx`) and takes an advisory's package, versions, function and flaw, its
+profile.
 """
 
 from __future__ import annotations
@@ -57,7 +62,7 @@ class FindingTemplate:
 class Advisory:
     """One CVE: a real package at a plausible vulnerable version and the version that fixes
     it, with a fictional id (spec decision 5). The same CVE can be found in several
-    repositories."""
+    repositories. A minted CVE is a catalogue advisory with another id (D-088)."""
 
     cve_id: str
     package: str
@@ -161,8 +166,9 @@ TEMPLATES: tuple[FindingTemplate, ...] = (
     _ordinary("A dependency scan of {repository} reports that {package} {installed_version} {flaw}."),
 )
 
-# The advisories a finding names, by whether it is critical: a CVE is critical or not, never
-# both, so lab 6.1 routes every finding of a CVE or none.
+# The catalogue, by whether a CVE is critical: a CVE is critical or not, never both, so lab 6.1
+# routes every finding of a CVE or none. Lab 6.3's examples name these ids; the scan clock mints
+# CVEs on their profiles, never with these ids (D-088).
 ADVISORIES: dict[bool, tuple[Advisory, ...]] = {
     True: (
         Advisory(
@@ -277,21 +283,15 @@ def placeholders(template: FindingTemplate) -> list[str]:
     return sorted({name for _, name, _, _ in string.Formatter().parse(template.sentence) if name is not None})
 
 
-def fill(template: FindingTemplate, rng: random.Random) -> dict[str, str]:
-    """A finding's columns from a template: its repository, the advisory it names (`cve_id`,
-    `package`, `installed_version`, `fixed_version`) and the scanner's sentence. Every finding
-    draws an advisory and a repository, and a template's other placeholders draw from `POOLS`,
-    all in sorted name order, so a seeded rng gives the same finding."""
-    choices = {
-        "advisory": ADVISORIES[template.critical],
-        "repository": template.repositories,
-        **{name: POOLS[name] for name in placeholders(template) if name in POOLS},
-    }
-    drawn = {name: rng.choice(choices[name]) for name in sorted(choices)}
-    advisory: Advisory = drawn.pop("advisory")
-    values = {**{f: getattr(advisory, f) for f in ADVISORY_FIELDS}, **drawn}
+def fill(template: FindingTemplate, repository: str, advisory: Advisory, rng: random.Random) -> dict[str, str]:
+    """A finding's columns from a template, the repository and the advisory it names (`cve_id`,
+    `package`, `installed_version`, `fixed_version`), and the scanner's sentence. The scan clock
+    draws the repository and the advisory; a template's other placeholders draw from `POOLS`,
+    in sorted name order, so a seeded rng gives the same finding."""
+    drawn = {name: rng.choice(POOLS[name]) for name in placeholders(template) if name in POOLS}
+    values = {**{f: getattr(advisory, f) for f in ADVISORY_FIELDS}, "repository": repository, **drawn}
     return {
-        "repository": values["repository"],
+        "repository": repository,
         "cve_id": advisory.cve_id,
         "package": advisory.package,
         "installed_version": advisory.installed_version,

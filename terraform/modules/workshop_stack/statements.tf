@@ -1,17 +1,17 @@
 # The workshop's tables and model, created as the platform team: the five source tables
 # (service_metrics, service_deployments, answer_key, the one answer key for every use case,
-# D-076, checkout's support_tickets, D-068, and the scanner's cve_scans, D-070), the eight
+# D-076, checkout's support_tickets, D-068, and the scanner's cve_scans, D-070), the nine
 # output tables the labs fill with INSERT statements (service_error_rate, service_health,
 # remediation_decisions; section 5's p1_tickets and ticket_triage, D-068, and
-# ticket_decisions, D-073; section 6's critical_cves and patch_decisions, D-070), progress,
-# the running score, the model, the INSERT that keeps progress filled (D-076), and the setup
-# check, hackathon_ready and the INSERT that writes its one record: 18 statements.
-# patch_decisions also gets its RTCE topic (D-070). With main.tf's three resources (the cluster,
-# the pool and the settle pause), that is 22 resources in this module; a per-developer stack
-# (modules/developer) adds the environment, its binding and the root's name suffix, 25 resources
-# per developer. A demo environment (demo/, deploy_labs = true, D-069, D-084) also gets the
-# labs' 16 statements, at the end of this file: 34 statements, 38 resources here, 40 in the
-# demo root (it has no name suffix). A shared environment (shared-env/,
+# ticket_decisions, D-073; section 6's cve_findings, D-088, critical_cves and patch_decisions,
+# D-070), progress, the running score, the model, the INSERT that keeps progress filled
+# (D-076), and the setup check, hackathon_ready and the INSERT that writes its one record: 19
+# statements. patch_decisions also gets its RTCE topic (D-070). With main.tf's three resources
+# (the cluster, the pool and the settle pause), that is 23 resources in this module; a
+# per-developer stack (modules/developer) adds the environment, its binding and the root's name
+# suffix, 26 resources per developer. A demo environment (demo/, deploy_labs = true, D-069,
+# D-084) also gets the labs' 17 statements, at the end of this file: 36 statements, 40
+# resources here, 42 in the demo root (it has no name suffix). A shared environment (shared-env/,
 # D-079) gets none of them: its participants write them all, lab 6.2's connection included
 # (D-085).
 # Each statement is signed with the Global key and runs as that key's owner (principal_id).
@@ -38,7 +38,7 @@
 # hangs off the chain, after patch_decisions' table. tests/test_platform_team_sync.py checks
 # the chain. A lab statement that is off (count 0) still holds its place: Terraform orders the
 # resource blocks, not their instances, so lab 6.2's connection on its own (D-079) still waits
-# for the setup check's INSERT, through the twelve empty statements before it.
+# for the setup check's INSERT, through the thirteen empty statements before it.
 
 resource "confluent_flink_statement" "create_service_metrics_table" {
   organization { id = data.confluent_organization.main.id }
@@ -228,7 +228,7 @@ resource "confluent_flink_statement" "create_cve_scans_table" {
   statement = <<-EOT
     CREATE TABLE IF NOT EXISTS `cve_scans` (
       `event_time` TIMESTAMP(3) COMMENT 'When the scanner reported the finding; also the Kafka record timestamp',
-      `finding_id` STRING COMMENT 'The finding id: SCAN- and six digits, e.g. SCAN-000123',
+      `finding_id` STRING COMMENT 'The report id: SCAN- and six digits, e.g. SCAN-000123, new for every report, so a re-report of a finding gets another',
       `repository` STRING COMMENT 'The repository: web-gateway, checkout, payments, ci-tools or storefront-legacy (archived)',
       `cve_id` STRING COMMENT 'The CVE, fictional: CVE-2026-4xxxx. The same CVE can be found in several repositories',
       `package` STRING COMMENT 'The vulnerable package, e.g. urllib3',
@@ -536,6 +536,51 @@ resource "confluent_flink_statement" "create_ticket_decisions_table" {
   depends_on = [confluent_flink_statement.create_ticket_triage_table]
 }
 
+resource "confluent_flink_statement" "create_cve_findings_table" {
+  organization { id = data.confluent_organization.main.id }
+  environment { id = var.environment_id }
+  compute_pool { id = confluent_flink_compute_pool.main.id }
+  principal { id = var.principal_id }
+  rest_endpoint = data.confluent_flink_region.main.rest_endpoint
+  credentials {
+    key    = var.confluent_cloud_api_key
+    secret = var.confluent_cloud_api_secret
+  }
+
+  statement = <<-EOT
+    CREATE TABLE IF NOT EXISTS `cve_findings` (
+      `event_time` TIMESTAMP(3) COMMENT 'When the scanner first reported the finding, copied from cve_scans',
+      `finding_id` STRING COMMENT 'The id of the first report of the finding: SCAN- and six digits, e.g. SCAN-000123',
+      `repository` STRING COMMENT 'The repository: web-gateway, checkout, payments, ci-tools or storefront-legacy (archived)',
+      `cve_id` STRING COMMENT 'The CVE, fictional: CVE-2026-4xxxx. The same CVE can be found in several repositories',
+      `package` STRING COMMENT 'The vulnerable package, e.g. urllib3',
+      `installed_version` STRING COMMENT 'The version the repository has',
+      `fixed_version` STRING COMMENT 'The first version without the vulnerability',
+      `cvss_score` DOUBLE COMMENT 'CVSS score, 0.0 to 10.0 with one decimal; critical at 9.0 or more, which lab 6.1 copies to critical_cves',
+      `finding` STRING COMMENT 'What the scanner said: where the package sits and whether the vulnerable code is used',
+      WATERMARK FOR `event_time` AS `event_time` - INTERVAL '5' SECOND
+    )
+    DISTRIBUTED INTO 1 BUCKETS
+    WITH (
+      'changelog.mode' = 'append',
+      'connector' = 'confluent',
+      'kafka.cleanup-policy' = 'delete',
+      'kafka.consumer.isolation-level' = 'read-uncommitted',
+      'kafka.message-timestamp-type' = 'create-time',
+      'kafka.retention.time' = '24 h',
+      'scan.startup.mode' = 'earliest-offset',
+      'value.format' = 'avro-registry'
+    );
+  EOT
+
+  properties = {
+    "sql.current-catalog"  = var.environment_name
+    "sql.current-database" = confluent_kafka_cluster.main.display_name
+  }
+
+  depends_on = [confluent_flink_statement.create_ticket_decisions_table]
+}
+
 resource "confluent_flink_statement" "create_critical_cves_table" {
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -550,7 +595,7 @@ resource "confluent_flink_statement" "create_critical_cves_table" {
   statement = <<-EOT
     CREATE TABLE IF NOT EXISTS `critical_cves` (
       `event_time` TIMESTAMP(3) COMMENT 'When the scanner reported the finding, copied from cve_scans',
-      `finding_id` STRING COMMENT 'The finding id: SCAN- and six digits, e.g. SCAN-000123',
+      `finding_id` STRING COMMENT 'The id of the first report of the finding: SCAN- and six digits, e.g. SCAN-000123',
       `repository` STRING COMMENT 'The repository: web-gateway, checkout, payments, ci-tools or storefront-legacy (archived)',
       `cve_id` STRING COMMENT 'The CVE, fictional: CVE-2026-4xxxx. The same CVE can be found in several repositories',
       `package` STRING COMMENT 'The vulnerable package, e.g. urllib3',
@@ -578,7 +623,7 @@ resource "confluent_flink_statement" "create_critical_cves_table" {
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
-  depends_on = [confluent_flink_statement.create_ticket_decisions_table]
+  depends_on = [confluent_flink_statement.create_cve_findings_table]
 }
 
 resource "confluent_flink_statement" "create_patch_decisions_table" {
@@ -595,7 +640,7 @@ resource "confluent_flink_statement" "create_patch_decisions_table" {
   statement = <<-EOT
     CREATE TABLE IF NOT EXISTS `patch_decisions` (
       `event_time` TIMESTAMP(3) COMMENT 'When the scanner reported the finding, copied from critical_cves',
-      `finding_id` STRING COMMENT 'The finding id: SCAN- and six digits, e.g. SCAN-000123',
+      `finding_id` STRING COMMENT 'The id of the first report of the finding: SCAN- and six digits, e.g. SCAN-000123',
       `repository` STRING COMMENT 'The repository: web-gateway, checkout, payments, ci-tools or storefront-legacy (archived)',
       `cve_id` STRING COMMENT 'The CVE, fictional: CVE-2026-4xxxx',
       `cvss_score` DOUBLE COMMENT 'CVSS score, 9.0 or more, as in critical_cves',
@@ -655,7 +700,7 @@ resource "confluent_rtce_topic" "patch_decisions" {
 }
 
 # progress, the platform's running score (D-076): one row per use case, kept by the INSERT
-# below. It comes after the eight output tables, since its INSERT reads answer_key and the three
+# below. It comes after the nine output tables, since its INSERT reads answer_key and the three
 # decision tables, and before the model, so the tables stay together.
 resource "confluent_flink_statement" "create_progress_table" {
   organization { id = data.confluent_organization.main.id }
@@ -920,10 +965,11 @@ resource "confluent_flink_statement" "insert_hackathon_ready" {
   depends_on = [confluent_flink_statement.create_hackathon_ready_table]
 }
 
-# The labs' sixteen statements, for a demo environment only (D-069): off unless deploy_labs
+# The labs' seventeen statements, for a demo environment only (D-069): off unless deploy_labs
 # is true, because attendees write these statements themselves in the workshop, in a shared
 # environment too (D-085). Each is copied from its sql/ file, from the statement's first line
-# to its end (lab 6.2's file holds two, the connection and the tool, D-070), and
+# to its end (lab 6.1's file holds two, the deduplication and the filter, D-088, and lab 6.2's
+# two, the connection and the tool, D-070), and
 # tests/test_platform_team_sync.py checks the copies character for character. The one difference is lab 6.2's endpoint, patch_agent_url.
 #
 # Turn deploy_labs on only while the environment's output topics are empty: in the apply that
@@ -940,7 +986,7 @@ resource "confluent_flink_statement" "insert_hackathon_ready" {
 # CREATE AGENT, CREATE TOOL or CREATE CONNECTION fails while its object exists, since an
 # agent, like a table, outlives the statement that created it. They have no IF NOT EXISTS
 # here, as in sql/. `uv run reset` deletes these statements, the completed CREATEs included,
-# and drops the agents, the tool and the connection, so a plain apply runs all sixteen
+# and drops the agents, the tool and the connection, so a plain apply runs all seventeen
 # again. `uv run reset-all` drops the same objects but deletes only the running statements,
 # so after it re-apply with -replace on the five create_*_agent statements and lab 6.2's
 # connection and tool: platform-team/demo/README.md, "Starting the demo over".
@@ -1692,7 +1738,47 @@ resource "confluent_flink_statement" "insert_ticket_responder" {
   depends_on = [confluent_flink_statement.create_ticket_responder]
 }
 
-# Lab 6.1 (sql/code-security/6.1_critical_cves.sql): the critical findings, copied to critical_cves.
+# Lab 6.1 (sql/code-security/6.1_cve_findings_and_critical_cves.sql), its first statement: the
+# first report of each finding, (repository, cve_id, package), kept in cve_findings (D-088).
+resource "confluent_flink_statement" "insert_cve_findings" {
+  count = var.deploy_labs ? 1 : 0
+
+
+  organization { id = data.confluent_organization.main.id }
+  environment { id = var.environment_id }
+  compute_pool { id = confluent_flink_compute_pool.main.id }
+  principal { id = var.principal_id }
+  rest_endpoint = data.confluent_flink_region.main.rest_endpoint
+  credentials {
+    key    = var.confluent_cloud_api_key
+    secret = var.confluent_cloud_api_secret
+  }
+
+  statement = <<-EOT
+    INSERT INTO `cve_findings`
+    SELECT `event_time`, `finding_id`, `repository`, `cve_id`, `package`, `installed_version`,
+      `fixed_version`, `cvss_score`, `finding`
+    FROM (
+      SELECT *,
+        ROW_NUMBER() OVER (
+          PARTITION BY `repository`, `cve_id`, `package`
+          ORDER BY `event_time` ASC
+        ) AS `rn`
+      FROM `cve_scans`
+    )
+    WHERE `rn` = 1;
+  EOT
+
+  properties = {
+    "sql.current-catalog"  = var.environment_name
+    "sql.current-database" = confluent_kafka_cluster.main.display_name
+  }
+
+  depends_on = [confluent_flink_statement.insert_ticket_responder]
+}
+
+# Lab 6.1 (sql/code-security/6.1_cve_findings_and_critical_cves.sql), its second statement: the
+# critical findings, copied from cve_findings to critical_cves.
 resource "confluent_flink_statement" "insert_critical_cves" {
   count = var.deploy_labs ? 1 : 0
 
@@ -1711,7 +1797,7 @@ resource "confluent_flink_statement" "insert_critical_cves" {
     INSERT INTO `critical_cves`
     SELECT `event_time`, `finding_id`, `repository`, `cve_id`, `package`, `installed_version`,
       `fixed_version`, `cvss_score`, `finding`
-    FROM `cve_scans`
+    FROM `cve_findings`
     WHERE `cvss_score` >= 9.0;
   EOT
 
@@ -1720,7 +1806,7 @@ resource "confluent_flink_statement" "insert_critical_cves" {
     "sql.current-database" = confluent_kafka_cluster.main.display_name
   }
 
-  depends_on = [confluent_flink_statement.insert_ticket_responder]
+  depends_on = [confluent_flink_statement.insert_cve_findings]
 }
 
 # Lab 6.2 (sql/code-security/6.2_patch_agent_tool.sql), its first statement: the connection to the presenter's
@@ -1774,9 +1860,9 @@ resource "confluent_flink_statement" "create_patch_agent_connection" {
   # progress INSERT and every platform statement before it, as the one chain wants (D-037).
   # Checked offline (D-079), in a mocked `terraform test` apply of shared-env/ with a URL and
   # TF_LOG=trace: in the apply graph the connection waits on insert_critical_cves' (expand)
-  # node, that on insert_ticket_responder's, and so on back to the insert_progress instance;
-  # the walk starts the connection only once insert_progress and the twelve empty lab nodes
-  # have finished.
+  # node, that on insert_cve_findings', that on insert_ticket_responder's, and so on back to the
+  # insert_progress instance; the walk starts the connection only once insert_progress and the
+  # thirteen empty lab nodes have finished.
   depends_on = [confluent_flink_statement.insert_critical_cves]
 }
 

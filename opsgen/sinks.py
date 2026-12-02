@@ -78,22 +78,24 @@ def format_ticket(t: NewTicket, clock: str | None = None) -> str:
 
 
 def format_finding(f: NewFinding, clock: str | None = None) -> str:
-    """One human-readable line per CVE scan finding (D-070): its id, score, repository, CVE and
-    package bump, then its truth in brackets, set apart like a ticket's:
+    """One human-readable line per CVE scan report (D-070): its id, score, repository, CVE and
+    package bump, then its finding's truth in brackets, set apart like a ticket's:
 
-        [10:42:05] FINDING         SCAN-000001   9.4  checkout           CVE-2026-41234  ...
+        [10:42:05] FINDING         SCAN-000001   9.4  checkout           CVE-2026-40007  ...
             ... urllib3 1.26.4 -> 1.26.18  [truth: PATCH]
 
     on one line. A finding that isn't critical reads `[truth: not critical]`, and publishes no
-    answer-key record (D-076).
+    answer-key record (D-076). A re-report's line ends with the first report's id,
+    `repeat of SCAN-000001`, and it publishes no answer-key record either (D-088).
     """
     scan = f.scan
     when = clock if clock is not None else _hms(scan["event_time"] / 1000)
     truth = f.expected_action or "not critical"
+    repeat = f"  repeat of {f.repeat_of}" if f.repeat_of is not None else ""
     return (
         f"[{when}] FINDING         {scan['finding_id']}  {scan['cvss_score']:>4.1f}  "
         f"{scan['repository']:<17}  {scan['cve_id']}  "
-        f"{scan['package']} {scan['installed_version']} -> {scan['fixed_version']}  [truth: {truth}]"
+        f"{scan['package']} {scan['installed_version']} -> {scan['fixed_version']}  [truth: {truth}]{repeat}"
     )
 
 
@@ -156,8 +158,8 @@ class DryRunSink:
         self.log.flush()
 
     def emit_findings(self, findings: list[NewFinding]) -> None:
-        """Each finding's scan, and a critical one's answer-key record (D-076), tagged with
-        their topics, and its console line (D-070)."""
+        """Each report's scan, and a critical finding's first report's answer-key record (D-076,
+        D-088), tagged with their topics, and its console line (D-070)."""
         for f in findings:
             self.out.write(json.dumps({"_stream": "cve_scans", **f.scan}) + "\n")
             if (key := f.answer_key) is not None:

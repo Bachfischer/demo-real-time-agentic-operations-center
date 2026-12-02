@@ -38,8 +38,13 @@ AGENT = "INSERT INTO `remediation_decisions` SELECT 1;"
 P1_FILTER = "INSERT INTO `p1_tickets`\nSELECT * FROM `support_tickets` WHERE `priority` = 'P1';"
 CLASSIFIER = "-- 5.2\nINSERT INTO `ticket_triage` SELECT 1;"
 RESPONDER = "-- 5.3\nINSERT INTO `ticket_decisions` SELECT 1;"
-# Section 6 (D-070): the critical filter and the security agent, which writes its own table.
-CRITICAL_FILTER = "INSERT INTO `critical_cves`\nSELECT `event_time` FROM `cve_scans`\nWHERE `cvss_score` >= 9.0;"
+# Section 6 (D-070): the critical filter and the security agent, which writes its own table, and
+# before the filter the deduplication into cve_findings (D-088).
+FINDINGS_DEDUP = (
+    "INSERT INTO `cve_findings`\nSELECT `event_time` FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY `repository`, "
+    "`cve_id`, `package` ORDER BY `event_time` ASC) AS `rn` FROM `cve_scans`)\nWHERE `rn` = 1;"
+)
+CRITICAL_FILTER = "INSERT INTO `critical_cves`\nSELECT `event_time` FROM `cve_findings`\nWHERE `cvss_score` >= 9.0;"
 SECURITY = "-- 6.4\nINSERT INTO `patch_decisions`\nSELECT 1;"
 # What uses a lab object without writing an output table.
 CREATE_RELEASE = "CREATE AGENT `release_agent`\nUSING MODEL `m`\nUSING PROMPT 'Answer -- briefly';"
@@ -57,7 +62,7 @@ DROPS = [
 ]
 
 
-def test_the_output_topics_are_the_eight_the_labs_write():
+def test_the_output_topics_are_the_nine_the_labs_write():
     assert OUTPUT_TOPICS == (
         "service_error_rate",
         "service_health",
@@ -65,17 +70,25 @@ def test_the_output_topics_are_the_eight_the_labs_write():
         "p1_tickets",
         "ticket_triage",
         "ticket_decisions",
+        "cve_findings",
         "critical_cves",
         "patch_decisions",
     )
 
 
-def test_the_decision_topics_are_the_three_upsert_tables_and_the_other_five_are_emptied():
-    # D-076: the decision tables are keyed upsert tables, so reset tombstones them; the other five
+def test_the_decision_topics_are_the_three_upsert_tables_and_the_other_six_are_emptied():
+    # D-076: the decision tables are keyed upsert tables, so reset tombstones them; the other six
     # output topics are append tables, emptied with delete-records as before.
     assert DECISION_TOPICS == ("remediation_decisions", "ticket_decisions", "patch_decisions")
     assert set(DECISION_TOPICS) < set(OUTPUT_TOPICS)
-    assert EMPTIED_TOPICS == ("service_error_rate", "service_health", "p1_tickets", "ticket_triage", "critical_cves")
+    assert EMPTIED_TOPICS == (
+        "service_error_rate",
+        "service_health",
+        "p1_tickets",
+        "ticket_triage",
+        "cve_findings",
+        "critical_cves",
+    )
 
 
 # --- the matcher: what counts as "writes an output table" --------------------------
@@ -101,7 +114,8 @@ def test_the_decision_topics_are_the_three_upsert_tables_and_the_other_five_are_
         "INSERT INTO `service_error_rate` SELECT 1",
         "INSERT INTO `p1_tickets` SELECT * FROM `support_tickets`",
         "-- 5.2\nINSERT INTO my_env.my_cluster.ticket_triage SELECT 1",
-        "INSERT INTO `critical_cves` SELECT * FROM `cve_scans` WHERE `cvss_score` >= 9.0",
+        "INSERT INTO `cve_findings` SELECT * FROM (SELECT *, ROW_NUMBER() OVER (ORDER BY `event_time`) AS rn FROM t)",
+        "INSERT INTO `critical_cves` SELECT * FROM `cve_findings` WHERE `cvss_score` >= 9.0",
         "-- 6.4\nINSERT INTO my_env.my_cluster.patch_decisions SELECT 1",
     ],
 )
@@ -128,6 +142,7 @@ def test_matches_every_way_of_writing_an_insert_into_an_output_table(sql):
         "INSERT INTO support_tickets SELECT 1",  # a source table: the generator's, not a lab's
         "INSERT INTO answer_key SELECT 1",  # the generator's too (D-076)
         "SELECT * FROM `critical_cves`",
+        "SELECT * FROM `cve_findings`",
         "INSERT INTO cve_scans SELECT 1",  # the generator's, like support_tickets
         "INSERT INTO `patch_decisions_backup` SELECT 1",
         "INSERT INTO progress SELECT 1",  # the platform's running score (D-076)
@@ -412,19 +427,20 @@ def test_deletes_the_output_inserts_and_whatever_uses_a_lab_object_but_not_other
 
 def test_deletes_the_section_5_and_6_inserts_too(run):
     # D-068, D-070 and D-073: the P1 and critical filters, the classifier, the responder and the
-    # security agent each write their own table.
+    # security agent each write their own table, and so does 6.1's deduplication (D-088).
     h = run(
         statements=[
             statement("p1-filter", P1_FILTER),
             statement("classifier", CLASSIFIER),
             statement("responder", RESPONDER),
+            statement("findings-dedup", FINDINGS_DEDUP),
             statement("critical-filter", CRITICAL_FILTER),
             statement("security", SECURITY),
             statement("tickets-watch", "SELECT * FROM `support_tickets` WHERE `priority` = 'P1'"),
             statement("scans-watch", "SELECT * FROM `cve_scans` WHERE `cvss_score` >= 9.0"),
         ],
     )
-    assert deleted(h) == {"p1-filter", "classifier", "responder", "critical-filter", "security"}
+    assert deleted(h) == {"p1-filter", "classifier", "responder", "findings-dedup", "critical-filter", "security"}
     assert set(h.session.statements) == {"tickets-watch", "scans-watch"}
 
 
@@ -443,12 +459,13 @@ def test_deletes_statements_that_have_already_finished_too(run):
     assert set(h.session.statements) == {"old-select"}
 
 
-def test_names_all_eight_tables_when_it_deletes(run, capsys):
+def test_names_all_nine_tables_when_it_deletes(run, capsys):
     run(statements=[statement("security", SECURITY)])
     out = capsys.readouterr().out
     assert (
         "write service_error_rate, service_health, remediation_decisions, p1_tickets, ticket_triage, "
-        "ticket_decisions, critical_cves or patch_decisions, or use a lab agent, tool or connection:" in out
+        "ticket_decisions, cve_findings, critical_cves or patch_decisions, or use a lab agent, tool or connection:"
+        in out
     )
 
 
@@ -598,6 +615,7 @@ def test_prints_each_deleted_statement_then_the_drops_then_what_was_tombstoned_a
         out.index("Topic patch_decisions: 0 key(s) tombstoned"),
         out.index("Emptying the other output topics"),
         out.index("Topic service_health: cleared"),
+        out.index("Topic cve_findings: cleared"),
         out.index("Topic critical_cves: cleared"),
         out.index("Next, run your statements again"),
     ]
@@ -620,7 +638,7 @@ def test_the_next_steps_name_every_create_and_insert_in_lab_order(run, capsys):
         "5.2_insert_ticket_classifier.sql",
         "5.3_ticket_responder.sql",
         "5.3_insert_ticket_responder.sql",
-        "6.1_critical_cves.sql",
+        "6.1_cve_findings_and_critical_cves.sql",
         "uv run patch-agent",
         "6.2_patch_agent_tool.sql",
         "6.3_security_agent.sql",
@@ -635,6 +653,8 @@ def test_the_next_steps_name_every_create_and_insert_in_lab_order(run, capsys):
     # D-071: every INSERT reads from the earliest offset, so only CREATE before INSERT matters.
     assert "earliest" in tail and "CREATE before INSERT" in tail
     assert "new\n     tunnel URL" in tail
+    # D-088: 6.1 is two statements, and both run again, the deduplication first.
+    assert "`INSERT INTO cve_findings`, then `INSERT INTO critical_cves`" in tail
     assert "6.4 writes FAILED for every replayed finding" in tail
     assert "24 hours" in tail and "the ops wall shows misses until they have\ncaught up" in tail
     # D-076: why the decisions were tombstoned and not emptied.
@@ -650,8 +670,8 @@ def test_help_explains_the_command(capsys):
     assert exit_.value.code == 0
     out = " ".join(capsys.readouterr().out.split())  # argparse wraps to the terminal's width
     assert "service_health" in out and "remediation_decisions" in out and "ticket_decisions" in out
-    assert "critical_cves" in out and "patch_decisions" in out
-    assert "with a tombstone" in out and "empty the other five topics" in out
+    assert "cve_findings" in out and "critical_cves" in out and "patch_decisions" in out
+    assert "with a tombstone" in out and "empty the other six topics" in out
     assert "source topics" in out and "ops-sim" in out
     assert "Run" in out
 
@@ -663,8 +683,9 @@ USE_CASES = ("web-gateway", "payments", "checkout", "code-security")
 
 def _statements_in(path: Path) -> list[tuple[str, str]]:
     """(name, SQL) of each statement in a sql/ file, with the comments above it, as an attendee
-    pastes it. A file holds one, named by the file, except 6.2: its connection and its tool, split
-    at the blank line after the first one's semicolon, are `file#1` and `file#2`."""
+    pastes it. A file holds one, named by the file, except 6.1 and 6.2: 6.1's deduplication and its
+    filter (D-088), and 6.2's connection and its tool, split at the blank line after the first one's
+    semicolon, are `file#1` and `file#2`."""
     parts = [
         part
         for part in re.split(r"(?<=;)\n\s*\n", path.read_text())
@@ -675,7 +696,7 @@ def _statements_in(path: Path) -> list[tuple[str, str]]:
     return [(f"{path.name}#{n}", part) for n, part in enumerate(parts, 1)]
 
 
-# Every lab statement under sql/, the platform's (its fourteen CREATE TABLEs and its progress INSERT
+# Every lab statement under sql/, the platform's (its fifteen CREATE TABLEs and its progress INSERT
 # from sql/, and its model, which only its Terraform holds), and two that no use case owns.
 EVERY_STATEMENT = [
     *(s for path in sorted((ROOT / "sql").rglob("*.sql")) for s in _statements_in(path)),
@@ -700,7 +721,8 @@ SCOPED_TARGETS = {
         "5.3_insert_ticket_responder.sql",
     },
     "code-security": {
-        "6.1_critical_cves.sql",
+        "6.1_cve_findings_and_critical_cves.sql#1",
+        "6.1_cve_findings_and_critical_cves.sql#2",
         "6.2_patch_agent_tool.sql#1",
         "6.2_patch_agent_tool.sql#2",
         "6.3_security_agent.sql",
@@ -709,8 +731,13 @@ SCOPED_TARGETS = {
 }
 
 
-def test_the_statement_list_holds_every_sql_file_and_6_2_as_two():
+def test_the_statement_list_holds_every_sql_file_and_6_1_and_6_2_as_two():
     assert {name.split("#")[0] for name, _ in EVERY_STATEMENT} >= {p.name for p in (ROOT / "sql").rglob("*.sql")}
+    two = [sql for name, sql in EVERY_STATEMENT if name.startswith("6.1_")]
+    assert [re.search(r"^INSERT INTO `\w+`", sql, re.MULTILINE).group() for sql in two] == [
+        "INSERT INTO `cve_findings`",
+        "INSERT INTO `critical_cves`",
+    ]
     two = [sql for name, sql in EVERY_STATEMENT if name.startswith("6.2_")]
     assert [re.search(r"^CREATE \w+", sql, re.MULTILINE).group() for sql in two] == ["CREATE CONNECTION", "CREATE TOOL"]
 
@@ -820,7 +847,7 @@ def test_a_scoped_reset_drops_its_own_objects_in_order(run, registry, use_case, 
         ("web-gateway", ["service_error_rate"]),
         ("payments", ["service_health"]),
         ("checkout", ["p1_tickets", "ticket_triage"]),
-        ("code-security", ["critical_cves"]),
+        ("code-security", ["cve_findings", "critical_cves"]),
     ],
 )
 def test_a_scoped_reset_empties_its_own_append_topics_only(run, registry, use_case, emptied):
@@ -939,7 +966,7 @@ SCOPED_FILES = {
         "5.3_insert_ticket_responder.sql",
     ),
     "code-security": (
-        "6.1_critical_cves.sql",
+        "6.1_cve_findings_and_critical_cves.sql",
         "6.2_patch_agent_tool.sql",
         "6.3_security_agent.sql",
         "6.4_insert_security_agent.sql",

@@ -211,7 +211,8 @@ JUDGED = {"latency_status": "avg_latency_ms", "traffic_status": "traffic_count"}
 ERROR_RATE_THRESHOLD_PCT = 25.0
 DEPLOY_CHANGES = ("DEPLOY", "ROLLBACK")
 INVALID = "INVALID"  # what the labs' INSERTs write for an answer they can't parse
-# Lab 6.1's rule (sql/code-security/6.1_critical_cves.sql), CVSS's Critical band; a test keeps them in step.
+# Lab 6.1's rule (sql/code-security/6.1_cve_findings_and_critical_cves.sql), CVSS's Critical band; a test keeps
+# them in step.
 CRITICAL_CVSS = 9.0
 
 

@@ -2,7 +2,7 @@
   "type": "record",
   "name": "cve_scans_value",
   "namespace": "io.confluent.aiops",
-  "doc": "Value schema for the cve_scans topic. Repo copy for --dry-run and the schema-vs-DDL drift test (tests/test_schema_vs_ddl.py); live serialization uses the schema Flink registers from sql/source_cve_scans.sql. One record per CVE scan finding, written when it is reported (D-070).",
+  "doc": "Value schema for the cve_scans topic. Repo copy for --dry-run and the schema-vs-DDL drift test (tests/test_schema_vs_ddl.py); live serialization uses the schema Flink registers from sql/source_cve_scans.sql. One record per report of a CVE scan finding, written when it is made (D-070): a finding's first report or one of its 1 to 3 re-reports, word for word but for finding_id and event_time, on a minted fictional CVE id (D-088).",
   "fields": [
     {"name": "event_time", "type": ["null", {"type": "long", "logicalType": "local-timestamp-millis"}], "default": null},
     {"name": "finding_id", "type": ["null", "string"], "default": null},

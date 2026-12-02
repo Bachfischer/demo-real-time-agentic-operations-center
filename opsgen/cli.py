@@ -16,10 +16,11 @@ Zendesk and ServiceNow, P1 30 %, P2 30 %, P3 40 %, and half the P1s really HIGH.
 gets a record in `answer_key` (`opsgen/tickets.py`). `--dry-run` prints a line per ticket, with
 its truth set apart.
 
-A scanner also reports CVE findings in River Shop's repositories (D-070): about 4 a minute into
-`cve_scans`, 30 % of them critical (CVSS 9.0 or more), and half the critical ones worth patching.
-Each critical one gets a record in `answer_key` (`opsgen/findings.py`), and `--dry-run` prints a
-line per finding the same way.
+A scanner also reports CVE findings in River Shop's repositories (D-070): about 4 new ones a
+minute, 30 % of them critical (CVSS 9.0 or more), and half the critical ones worth patching. It
+re-reports each one 1 to 3 times, 2 to 10 minutes later, so about 12 records a minute go into
+`cve_scans` (D-088). Each critical finding's first report gets a record in `answer_key`
+(`opsgen/findings.py`), and `--dry-run` prints a line per report the same way.
 
 `answer_key` is the one answer key for every use case (D-076): each incident's start and end
 records, and the HIGH tickets and critical findings, with the action each should get. It holds

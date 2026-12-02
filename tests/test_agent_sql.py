@@ -1144,7 +1144,8 @@ def test_a_null_column_still_gives_the_security_agent_a_finding(column):
     env = {f"f.`{c}`": None if c == column else value for c, value in _FINDING.items()}
     text = _flink(_agent_input(sql), env)
     assert text is not None and "N/A" in text, column
-    assert "CAST(f.`cvss_score` AS STRING)" in sql and "WHERE `cvss_score` >= 9.0;" in read("6.1_critical_cves.sql")
+    assert "CAST(f.`cvss_score` AS STRING)" in sql
+    assert "WHERE `cvss_score` >= 9.0;" in read("6.1_cve_findings_and_critical_cves.sql")
 
 
 def test_the_insert_reads_back_every_answer_the_security_agent_is_shown():

@@ -48,10 +48,10 @@ def test_the_source_topics_are_every_topic_the_generator_writes():
     assert written == set(SOURCE_TOPICS)
 
 
-def test_output_topics_are_exactly_the_eight_lab_tables():
+def test_output_topics_are_exactly_the_nine_lab_tables():
     # D-067's error rate; D-068's P1 tickets (lab 5.1) and the classifier's verdicts (lab 5.2);
-    # D-073's ticket decisions (lab 5.3); D-070's critical findings (lab 6.1) and the security
-    # agent's decisions (lab 6.4).
+    # D-073's ticket decisions (lab 5.3); D-088's findings, each kept once, and D-070's critical
+    # findings (lab 6.1) and the security agent's decisions (lab 6.4).
     assert set(OUTPUT_TOPICS) == {
         "service_error_rate",
         "service_health",
@@ -59,6 +59,7 @@ def test_output_topics_are_exactly_the_eight_lab_tables():
         "p1_tickets",
         "ticket_triage",
         "ticket_decisions",
+        "cve_findings",
         "critical_cves",
         "patch_decisions",
     }
@@ -74,9 +75,9 @@ def run_reset(install_fakes):
     return run
 
 
-def test_empties_all_fourteen_topics(run_reset):
-    # The five source topics, the eight output topics and progress, the running score (D-076).
-    assert len(ALL_TOPICS) == 14
+def test_empties_all_fifteen_topics(run_reset):
+    # The five source topics, the nine output topics and progress, the running score (D-076).
+    assert len(ALL_TOPICS) == 15
     h = run_reset()
     assert sorted(h.admin.emptied) == sorted(ALL_TOPICS)
     # The decision topics too, with delete-records: they keep delete cleanup, and reset-all deletes

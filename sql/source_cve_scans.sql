@@ -7,10 +7,14 @@
 -- the schema-vs-DDL drift test only (tests/test_schema_vs_ddl.py), never for live
 -- serialization.
 --
--- A scanner reports findings, each one CVE in one repository (D-070): River Shop's
--- three services, ci-tools and the archived storefront-legacy. About 4 a minute, one
--- record per finding, written when it is reported. The CVE ids are fictional
--- (CVE-2026-4xxxx) on real packages, so nobody takes a demo record for a real advisory.
+-- A scanner reports findings, each one CVE in one package in one repository (D-070):
+-- River Shop's three services, ci-tools and the archived storefront-legacy. Each record
+-- is one report, written when it is made. A new finding is reported about 4 times a
+-- minute, then re-reported 1 to 3 times, 2 to 10 minutes later, word for word but for
+-- finding_id and event_time (D-088): about 12 records a minute. So finding_id names a
+-- report; the finding is its (repository, cve_id, package). The CVE ids are fictional,
+-- minted by the generator (CVE-2026-4xxxx) on real packages, so nobody takes a demo
+-- record for a real advisory.
 -- The score says how bad the CVE is; the finding sentence says where the package sits
 -- (shipped in a deployed service or not, the vulnerable code used or not), and that is
 -- what decides whether a critical finding matters. Nothing here says what to do about
@@ -27,7 +31,7 @@
 
 CREATE TABLE IF NOT EXISTS `cve_scans` (
   `event_time` TIMESTAMP(3) COMMENT 'When the scanner reported the finding; also the Kafka record timestamp',
-  `finding_id` STRING COMMENT 'The finding id: SCAN- and six digits, e.g. SCAN-000123',
+  `finding_id` STRING COMMENT 'The report id: SCAN- and six digits, e.g. SCAN-000123, new for every report, so a re-report of a finding gets another',
   `repository` STRING COMMENT 'The repository: web-gateway, checkout, payments, ci-tools or storefront-legacy (archived)',
   `cve_id` STRING COMMENT 'The CVE, fictional: CVE-2026-4xxxx. The same CVE can be found in several repositories',
   `package` STRING COMMENT 'The vulnerable package, e.g. urllib3',

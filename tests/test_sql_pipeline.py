@@ -8,9 +8,11 @@ the platform team's DDL).
 Section 5 (D-068) starts with the P1 filter (5.1): one INSERT from support_tickets into
 p1_tickets, on the priority alone, with p1_tickets' columns in order and no offset hint.
 
-Section 6 (D-070) starts the same way with the critical filter (6.1): one INSERT from
-cve_scans into critical_cves, on the CVSS score alone (9.0 and above), with critical_cves'
-columns in order and no offset hint. Its header opens the section.
+Section 6 (D-070) starts the same way with the critical filter (6.1), after a deduplication
+(D-088): 6.1 is two statements, the first from cve_scans into cve_findings, keeping the first
+report of each (repository, cve_id, package) by event_time and nothing else, the second from
+cve_findings into critical_cves, on the CVSS score alone (9.0 and above), each with its sink's
+columns in order and no hint. Its header opens the section.
 """
 
 import re
@@ -367,49 +369,85 @@ def test_the_p1_filter_reads_from_the_tables_default_offset():
     assert "'scan.startup.mode' = 'earliest-offset'" in _read("source_support_tickets.sql")
 
 
-# --- lab 6.1: route the critical findings (D-070) -------------------------------------------
+# --- lab 6.1: keep each finding once, then route the critical ones (D-070, D-088) -----------
 
-CRITICAL_FILE = "6.1_critical_cves.sql"
-
-
-def test_the_critical_filter_copies_cve_scans_into_critical_cves():
-    body = _norm(_body(CRITICAL_FILE))
-    assert body.startswith("INSERT INTO `critical_cves` SELECT ")
-    assert " FROM `cve_scans`" in body
-    # One statement: nothing to run before or after it.
-    assert body.count(";") == 1 and body.endswith(";")
+FINDINGS_FILE = "6.1_cve_findings_and_critical_cves.sql"
 
 
-def test_the_critical_filter_routes_on_the_score_alone():
+def _statements(name: str) -> list[str]:
+    """A sql/ file's statements, without its comment lines, each with whitespace normalized and
+    ending in its semicolon."""
+    return [f"{statement.strip()};" for statement in _norm(_body(name)).split(";") if statement.strip()]
+
+
+def _sink_columns(name: str) -> list[str]:
+    declared = re.findall(r"^  `(\w+)` ", _read(name), re.MULTILINE)
+    assert len(declared) == 9
+    return [f"`{column}`" for column in declared]
+
+
+def test_lab_6_1_is_the_deduplication_then_the_critical_filter():
+    # Two statements, run in order, one at a time, as 6.2's connection and tool.
+    dedup, critical = _statements(FINDINGS_FILE)
+    assert dedup.startswith("INSERT INTO `cve_findings` SELECT ")
+    assert critical.startswith("INSERT INTO `critical_cves` SELECT ")
+
+
+def test_the_deduplication_keeps_the_first_report_of_each_finding_and_nothing_else():
+    """The key is (repository, cve_id, package), never cve_id alone: one CVE has a different answer
+    in each repository. ASC on event_time, cve_scans' time attribute, keeps the first report and is
+    what lets Confluent Cloud run it insert-only into the append-only cve_findings."""
+    dedup, _ = _statements(FINDINGS_FILE)
+    assert (
+        " FROM ( SELECT *, ROW_NUMBER() OVER ( PARTITION BY `repository`, `cve_id`, `package` "
+        "ORDER BY `event_time` ASC ) AS `rn` FROM `cve_scans` ) WHERE `rn` = 1;"
+    ) in dedup
+    assert dedup.count(" WHERE ") == 1 and dedup.endswith(" WHERE `rn` = 1;")
+    assert "JOIN" not in dedup
+
+
+def test_the_critical_filter_reads_cve_findings_and_routes_on_the_score_alone():
     # CVSS's own "Critical" band, 9.0 and above, nothing else: no join, no second condition.
     # The finding sentence is for the security agent (6.3), not for a WHERE.
-    body = _norm(_body(CRITICAL_FILE))
-    assert body.count(" WHERE ") == 1
-    assert body.endswith(" FROM `cve_scans` WHERE `cvss_score` >= 9.0;")
-    assert "JOIN" not in body
+    _, critical = _statements(FINDINGS_FILE)
+    assert critical.count(" WHERE ") == 1
+    assert critical.endswith(" FROM `cve_findings` WHERE `cvss_score` >= 9.0;")
+    assert "JOIN" not in critical
 
 
-def test_the_critical_filter_names_the_critical_cves_columns_in_order():
-    """The INSERT is positional, and seven of the nine columns are STRINGs, so a swap (the two
-    versions, say) would go unnoticed. Each column is named bare, not `SELECT *`."""
-    body = _norm(_body(CRITICAL_FILE))
+def test_both_statements_name_their_sinks_columns_in_order():
+    """An INSERT is positional, and seven of the nine columns are STRINGs, so a swap (the two
+    versions, say) would go unnoticed. Each column is named bare, not `SELECT *`; in the
+    deduplication that also leaves `rn` out."""
+    dedup, critical = _statements(FINDINGS_FILE)
+    head = "INSERT INTO `cve_findings` SELECT "
+    assert dedup[len(head) : dedup.index(" FROM (")].split(", ") == _sink_columns("sink_cve_findings.sql")
     head = "INSERT INTO `critical_cves` SELECT "
-    selected = body[len(head) : body.index(" FROM `cve_scans`")].split(", ")
-    ddl = _read("sink_critical_cves.sql")
-    declared = re.findall(r"^  `(\w+)` ", ddl, re.MULTILINE)
-    assert len(declared) == 9
-    assert selected == [f"`{name}`" for name in declared]
+    selected = critical[len(head) : critical.index(" FROM `cve_findings`")].split(", ")
+    assert selected == _sink_columns("sink_critical_cves.sql")
 
 
-def test_the_critical_filter_reads_from_the_tables_default_offset():
-    # cve_scans' default is the earliest offset, so the filter replays the history with no
-    # hint. The filter is cheap; 6.4 replays from the earliest offset too (D-071).
-    body = _body(CRITICAL_FILE)
+def test_lab_6_1_reads_from_the_tables_default_offset_with_no_hint():
+    # Both tables default to the earliest offset, so both statements replay the history with no
+    # hint, and no hint sets a state time-to-live either: the deduplication remembers every
+    # finding (spec decision 16). 6.4 replays from the earliest offset too (D-071).
+    body = _body(FINDINGS_FILE)
     assert "/*+" not in body and "scan.startup.mode" not in body
-    assert "'scan.startup.mode' = 'earliest-offset'" in _read("source_cve_scans.sql")
+    for source in ("source_cve_scans.sql", "sink_cve_findings.sql"):
+        assert "'scan.startup.mode' = 'earliest-offset'" in _read(source), source
 
 
-def test_the_critical_filter_opens_section_6():
+def test_lab_6_1_opens_section_6_and_says_why_it_deduplicates():
     # 6.2's header leaves the section to this one (tests/test_patch_agent.py).
-    header = [line for line in _read(CRITICAL_FILE).splitlines() if line.startswith("--")]
+    header = [line for line in _read(FINDINGS_FILE).splitlines() if line.startswith("--")]
     assert header[0].startswith('-- 6.1 Section 6, "A third architecture: code security incidents"')
+    text = _norm(" ".join(line.removeprefix("--") for line in header))
+    for point in (
+        "(repository, cve_id, package), never cve_id alone",  # the key (spec decision 19)
+        "insert-only",
+        "about 10 s",  # the watermark wait (spec decision 15)
+        "no state time-to-live",
+        "Run the two statements in order, one at a time",
+        "`uv run reset --use-case code-security`, then both statements again",
+    ):
+        assert point in text, point

@@ -107,6 +107,7 @@ run "statements_signed_as_principal_in_the_environment_catalog" {
       contains(keys(output.flink_statements), "p1_tickets") &&
       contains(keys(output.flink_statements), "ticket_triage") &&
       contains(keys(output.flink_statements), "ticket_decisions") &&
+      contains(keys(output.flink_statements), "cve_findings") &&
       contains(keys(output.flink_statements), "critical_cves") &&
       contains(keys(output.flink_statements), "patch_decisions") &&
       contains(keys(output.flink_statements), "progress") &&
@@ -115,12 +116,12 @@ run "statements_signed_as_principal_in_the_environment_catalog" {
       contains(keys(output.flink_statements), "hackathon_ready") &&
       contains(keys(output.flink_statements), "insert_hackathon_ready")
     )
-    error_message = "the module must create the five source tables, the eight output tables, progress, the model, the progress INSERT and the setup check's table and INSERT"
+    error_message = "the module must create the five source tables, the nine output tables, progress, the model, the progress INSERT and the setup check's table and INSERT"
   }
 
   assert {
-    condition     = length(output.flink_statements) == 18
-    error_message = "the module must create fourteen tables, the model, the progress INSERT and the setup check's table and INSERT, and nothing else"
+    condition     = length(output.flink_statements) == 19
+    error_message = "the module must create fifteen tables, the model, the progress INSERT and the setup check's table and INSERT, and nothing else"
   }
 }
 
@@ -331,8 +332,9 @@ run "the_ticket_output_tables_are_created" {
 }
 
 # The outputs of labs 6.1 and 6.4 (D-070) take p1_tickets' options, so the security agent
-# never waits for a Flink commit either (D-063). patch_decisions is an upsert table keyed by
-# its leading columns (D-076): see the_decision_tables_are_upsert_tables below.
+# never waits for a Flink commit either (D-063): cve_findings, where 6.1 keeps each finding once
+# (D-088), critical_cves and patch_decisions. patch_decisions is an upsert table keyed by its
+# leading columns (D-076): see the_decision_tables_are_upsert_tables below.
 run "the_cve_output_tables_are_created" {
   command = plan
 
@@ -343,6 +345,7 @@ run "the_cve_output_tables_are_created" {
   assert {
     condition = alltrue([
       for s in [
+        confluent_flink_statement.create_cve_findings_table,
         confluent_flink_statement.create_critical_cves_table,
         ] : (
         can(regex("'changelog.mode' = 'append'", s.statement)) &&
@@ -354,18 +357,20 @@ run "the_cve_output_tables_are_created" {
         !can(regex("PRIMARY KEY", s.statement))
       )
     ])
-    error_message = "critical_cves must be an append-only, read-uncommitted, delete-cleanup table in one bucket with a 5 s watermark and no key"
+    error_message = "cve_findings and critical_cves must be append-only, read-uncommitted, delete-cleanup tables in one bucket with a 5 s watermark and no key"
   }
 
   assert {
     condition = (
+      can(regex("^CREATE TABLE IF NOT EXISTS `cve_findings`", confluent_flink_statement.create_cve_findings_table.statement)) &&
+      can(regex("`cvss_score` DOUBLE", confluent_flink_statement.create_cve_findings_table.statement)) &&
       can(regex("^CREATE TABLE IF NOT EXISTS `critical_cves`", confluent_flink_statement.create_critical_cves_table.statement)) &&
       can(regex("`cvss_score` DOUBLE", confluent_flink_statement.create_critical_cves_table.statement)) &&
       can(regex("^CREATE TABLE IF NOT EXISTS `patch_decisions`", confluent_flink_statement.create_patch_decisions_table.statement)) &&
       can(regex("`action` STRING NOT NULL", confluent_flink_statement.create_patch_decisions_table.statement)) &&
       can(regex("`patch_status` STRING NOT NULL", confluent_flink_statement.create_patch_decisions_table.statement))
     )
-    error_message = "the two CVE output tables must be created, critical_cves with a DOUBLE cvss_score and patch_decisions with STRING NOT NULL action and patch_status"
+    error_message = "the three CVE output tables must be created, cve_findings and critical_cves with a DOUBLE cvss_score and patch_decisions with STRING NOT NULL action and patch_status"
   }
 }
 
@@ -550,6 +555,7 @@ run "no_lab_statements_without_deploy_labs" {
         confluent_flink_statement.insert_ticket_classifier,
         confluent_flink_statement.create_ticket_responder,
         confluent_flink_statement.insert_ticket_responder,
+        confluent_flink_statement.insert_cve_findings,
         confluent_flink_statement.insert_critical_cves,
         confluent_flink_statement.create_patch_agent_connection,
         confluent_flink_statement.create_patch_agent_tool,
@@ -561,7 +567,7 @@ run "no_lab_statements_without_deploy_labs" {
   }
 }
 
-run "deploy_labs_runs_the_sixteen_lab_statements_as_principal_in_the_environment_catalog" {
+run "deploy_labs_runs_the_seventeen_lab_statements_as_principal_in_the_environment_catalog" {
   variables {
     deploy_labs     = true
     patch_agent_url = "https://patch-agent.example.com"
@@ -572,8 +578,8 @@ run "deploy_labs_runs_the_sixteen_lab_statements_as_principal_in_the_environment
   }
 
   assert {
-    condition     = length(output.flink_statements) == 34
-    error_message = "with deploy_labs, the module must create the fourteen tables, the model, the progress INSERT, the setup check's table and INSERT, and the labs' 16 statements"
+    condition     = length(output.flink_statements) == 36
+    error_message = "with deploy_labs, the module must create the fifteen tables, the model, the progress INSERT, the setup check's table and INSERT, and the labs' 17 statements"
   }
 
   assert {
@@ -593,10 +599,11 @@ run "deploy_labs_runs_the_sixteen_lab_statements_as_principal_in_the_environment
       can(regex("^INSERT INTO `p1_tickets`\n", confluent_flink_statement.insert_p1_tickets[0].statement)) &&
       can(regex("^INSERT INTO `ticket_triage`\n", confluent_flink_statement.insert_ticket_classifier[0].statement)) &&
       can(regex("^INSERT INTO `ticket_decisions`\n", confluent_flink_statement.insert_ticket_responder[0].statement)) &&
+      can(regex("^INSERT INTO `cve_findings`\n", confluent_flink_statement.insert_cve_findings[0].statement)) &&
       can(regex("^INSERT INTO `critical_cves`\n", confluent_flink_statement.insert_critical_cves[0].statement)) &&
       can(regex("^INSERT INTO `patch_decisions`\n", confluent_flink_statement.insert_security_agent[0].statement))
     )
-    error_message = "the nine lab INSERTs must write the output tables (heredoc indent stripped)"
+    error_message = "the ten lab INSERTs must write the output tables (heredoc indent stripped)"
   }
 
   assert {

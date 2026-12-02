@@ -2030,7 +2030,7 @@ def test_the_critical_line_is_lab_6_1s_rule():
 
     from scripts.opswall.state import CRITICAL_CVSS
 
-    sql = (Path(__file__).resolve().parents[1] / "sql/code-security/6.1_critical_cves.sql").read_text()
+    sql = (Path(__file__).resolve().parents[1] / "sql/code-security/6.1_cve_findings_and_critical_cves.sql").read_text()
     (score,) = re.findall(r"`cvss_score` >= ([\d.]+)", sql)
     assert CRITICAL_CVSS == float(score)
 

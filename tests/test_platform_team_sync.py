@@ -1,10 +1,10 @@
 """terraform/ must work when copied out of the repo, so its workshop_stack module
-carries its own copies of the fifteen CREATE TABLE statements (five source tables, answer_key
-the one answer key since D-076, eight output tables, ticket_decisions the last to come,
-D-073, progress, the running score, D-076, and hackathon_ready, the setup check), of the
-progress INSERT (D-076), of the setup check's INSERT and of the labs' sixteen statements
-(D-069; section 4's four are one agent and one INSERT per use case, D-072, and section 6's five
-come from D-070).
+carries its own copies of the sixteen CREATE TABLE statements (five source tables, answer_key
+the one answer key since D-076, nine output tables, cve_findings the last to come, D-088,
+progress, the running score, D-076, and hackathon_ready, the setup check), of the
+progress INSERT (D-076), of the setup check's INSERT and of the labs' seventeen statements
+(D-069; section 4's four are one agent and one INSERT per use case, D-072, and section 6's six
+come from D-070 and D-088).
 This test keeps those copies in step with the single source of truth in sql/ (the tables
 with whitespace normalized, the INSERTs and agents character for character, apart from lab
 6.2's endpoint, which is patch_agent_url), the labs' statements behind deploy_labs and the
@@ -35,6 +35,7 @@ COPIED_TABLES = (
     ("p1_tickets", "sql/checkout/sink_p1_tickets.sql"),  # D-068: labs 5.1 and 5.2
     ("ticket_triage", "sql/checkout/sink_ticket_triage.sql"),
     ("ticket_decisions", "sql/checkout/sink_ticket_decisions.sql"),  # D-073: lab 5.3
+    ("cve_findings", "sql/code-security/sink_cve_findings.sql"),  # D-088: lab 6.1, both statements
     ("critical_cves", "sql/code-security/sink_critical_cves.sql"),  # D-070: labs 6.1 and 6.4
     ("patch_decisions", "sql/code-security/sink_patch_decisions.sql"),
     ("progress", "sql/sink_progress.sql"),  # D-076: the running score
@@ -48,9 +49,9 @@ COPIED_PLATFORM_STATEMENTS = (
     ("insert_hackathon_ready", "sql/insert_hackathon_ready.sql"),
 )
 
-# (resource, the sql/ file its statement is copied from), in lab order (D-069). Lab 6.2's
-# file holds two statements, the connection and then the tool, so it is listed twice, in the
-# file's order (D-070).
+# (resource, the sql/ file its statement is copied from), in lab order (D-069). Lab 6.1's file
+# holds two statements, the deduplication and then the filter (D-088), and lab 6.2's two, the
+# connection and then the tool (D-070), so each is listed twice, in the file's order.
 COPIED_LAB_STATEMENTS = (
     ("insert_service_error_rate", "sql/web-gateway/2.2_service_error_rate.sql"),
     ("insert_service_health", "sql/payments/2.5_service_health.sql"),
@@ -63,7 +64,8 @@ COPIED_LAB_STATEMENTS = (
     ("insert_ticket_classifier", "sql/checkout/5.2_insert_ticket_classifier.sql"),
     ("create_ticket_responder", "sql/checkout/5.3_ticket_responder.sql"),
     ("insert_ticket_responder", "sql/checkout/5.3_insert_ticket_responder.sql"),
-    ("insert_critical_cves", "sql/code-security/6.1_critical_cves.sql"),  # D-070
+    ("insert_cve_findings", "sql/code-security/6.1_cve_findings_and_critical_cves.sql"),  # D-088
+    ("insert_critical_cves", "sql/code-security/6.1_cve_findings_and_critical_cves.sql"),  # D-070
     ("create_patch_agent_connection", "sql/code-security/6.2_patch_agent_tool.sql"),
     ("create_patch_agent_tool", "sql/code-security/6.2_patch_agent_tool.sql"),
     ("create_security_agent", "sql/code-security/6.3_security_agent.sql"),
@@ -115,7 +117,7 @@ def test_statements_tf_matches_sql_source(table, sql_path):
     )
 
 
-def test_all_fifteen_tables_are_present():
+def test_all_sixteen_tables_are_present():
     assert set(_heredoc_tables()) == {
         "service_metrics",
         "service_deployments",
@@ -128,6 +130,7 @@ def test_all_fifteen_tables_are_present():
         "p1_tickets",
         "ticket_triage",
         "ticket_decisions",
+        "cve_findings",
         "critical_cves",
         "patch_decisions",
         "progress",
@@ -199,11 +202,13 @@ def test_each_lab_statement_is_an_exact_copy_of_its_sql_file(resource, sql_path)
 
 
 def test_every_statement_of_a_copied_lab_file_is_copied():
-    """D-070: lab 6.2 holds two statements, so it is two heredocs, the connection and then
-    the tool. Every other file holds one."""
+    """D-088: lab 6.1 holds two statements, so it is two heredocs, the deduplication and then the
+    filter. D-070: so does lab 6.2, the connection and then the tool. Every other file holds one."""
     for sql_path in dict.fromkeys(p for _, p in COPIED_STATEMENTS):
         copies = [r for r, p in COPIED_STATEMENTS if p == sql_path]
         assert len(_lab_statements_from_sql(ROOT / sql_path)) == len(copies), sql_path
+    statements = _lab_statements_from_sql(ROOT / "sql/code-security/6.1_cve_findings_and_critical_cves.sql")
+    assert [s.split("\n", 1)[0] for s in statements] == ["INSERT INTO `cve_findings`", "INSERT INTO `critical_cves`"]
     statements = _lab_statements_from_sql(ROOT / "sql/code-security/6.2_patch_agent_tool.sql")
     assert [s.split("\n", 1)[0] for s in statements] == [
         "CREATE CONNECTION `patch_agent_connection`",
@@ -278,14 +283,14 @@ def test_the_statements_run_one_after_another_sources_then_outputs_then_the_mode
     """D-037: one chain, each statement waiting for the one before. D-068: the sources first
     (D-076's answer_key where service_incidents was, D-070's cve_scans after the tickets),
     then the output tables in the order the labs fill them (D-073's ticket_decisions after
-    ticket_triage, and D-070's two after it), D-076's progress, the model, the progress
-    INSERT, which reads answer_key and the three decision tables, and the setup check's table
-    and INSERT. D-069: then the labs' statements, in lab order, section 6's five after 5.3's
-    INSERT (D-070).
+    ticket_triage, then D-088's cve_findings and D-070's two), D-076's progress, the model, the
+    progress INSERT, which reads answer_key and the three decision tables, and the setup check's
+    table and INSERT. D-069: then the labs' statements, in lab order, section 6's six after 5.3's
+    INSERT (D-070), 6.1's deduplication first (D-088).
 
     D-079: the chain holds when lab 6.2's connection is created on its own, too. Terraform
     orders on the resource blocks, and a block with count 0 is still a node in its graph, so the
-    connection waits for insert_hackathon_ready through the twelve empty lab statements before it."""
+    connection waits for insert_hackathon_ready through the thirteen empty lab statements before it."""
     bodies = _resource_bodies()
     after = {}
     for name, body in bodies.items():
@@ -307,6 +312,7 @@ def test_the_statements_run_one_after_another_sources_then_outputs_then_the_mode
         "create_p1_tickets_table",
         "create_ticket_triage_table",
         "create_ticket_decisions_table",
+        "create_cve_findings_table",
         "create_critical_cves_table",
         "create_patch_decisions_table",
         "create_progress_table",
@@ -343,6 +349,6 @@ def test_no_statement_sets_a_name():
     time. A fixed name stays taken by a statement an earlier attempt left outside the state,
     and the re-run fails with 409 "already exists"."""
     bodies = _resource_bodies()
-    assert len(bodies) == 34
+    assert len(bodies) == 36
     for resource, body in bodies.items():
         assert "statement_name" not in body, resource

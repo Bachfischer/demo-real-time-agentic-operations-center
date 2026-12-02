@@ -92,7 +92,7 @@ def test_simulate_banner_shows_the_schedule():
         "rests: BAD_DEPLOY=390s UPSTREAM_DROP=300s; "
         "web-gateway deploys: first=60s every=60-90s; "
         "checkout tickets: 1/15s P1=30% P2=30% P3=40% P1-HIGH=50%; "  # D-068
-        "findings: 1/15s critical=30% PATCH=50%)"  # D-070
+        "findings: 1/15s critical=30% PATCH=50% re-reports=1-3 after=120-600s)"  # D-070, D-088
     )
     no_incidents = _simulate(minutes=1, no_incidents=True).splitlines()[0]
     assert no_incidents == "# ops-sim --simulate 1min  (no incidents, no tickets, no findings)"
@@ -444,14 +444,14 @@ def test_simulate_without_incidents_says_tickets_and_findings_are_off():
     assert text.splitlines()[-2:] == ["# tickets: off (--no-incidents)", "# findings: off (--no-incidents)"]
 
 
-# --- the scan clock's findings (D-070) -----------------------------------------------------
+# --- the scan clock's findings (D-070) and their re-reports (D-088) --------------------------
 
 PATCH_FINDING = NewFinding(
     {
         "event_time": 1_800_000_005_000,
         "finding_id": "SCAN-000001",
         "repository": "checkout",
-        "cve_id": "CVE-2026-41234",
+        "cve_id": "CVE-2026-40007",
         "package": "urllib3",
         "installed_version": "1.26.4",
         "fixed_version": "1.26.18",
@@ -465,7 +465,7 @@ ORDINARY_FINDING = NewFinding(
         "event_time": 1_800_000_007_000,
         "finding_id": "SCAN-000002",
         "repository": "storefront-legacy",
-        "cve_id": "CVE-2026-40311",
+        "cve_id": "CVE-2026-40012",
         "package": "express",
         "installed_version": "4.17.1",
         "fixed_version": "4.19.2",
@@ -474,26 +474,33 @@ ORDINARY_FINDING = NewFinding(
     },
     None,
 )
+PATCH_REPEAT = NewFinding(
+    {**PATCH_FINDING.scan, "event_time": 1_800_000_247_000, "finding_id": "SCAN-000063"}, "PATCH", "SCAN-000001"
+)
 
 
 def test_dry_run_writes_each_finding_a_critical_ones_answer_key_and_a_console_line():
     # D-076: an ordinary finding has no answer-key record, but its console line still says so.
+    # D-088: nor has a re-report, and its line ends with the report it repeats.
     out, log = io.StringIO(), io.StringIO()
-    DryRunSink(out=out, log=log).emit_findings([PATCH_FINDING, ORDINARY_FINDING])
-    assert ORDINARY_FINDING.answer_key is None
+    DryRunSink(out=out, log=log).emit_findings([PATCH_FINDING, ORDINARY_FINDING, PATCH_REPEAT])
+    assert ORDINARY_FINDING.answer_key is None and PATCH_REPEAT.answer_key is None
     assert [json.loads(line) for line in out.getvalue().splitlines()] == [
         {"_stream": "cve_scans", **PATCH_FINDING.scan},
         {"_stream": "answer_key", "event_time": 1_800_000_005_000, "trace_id": "SCAN-000001",
          "service_name": "code-security", "anomaly_type": "CRITICAL_FINDING", "expected_action": "PATCH",
          "expected_trigger": None, "started_at": 1_800_000_005_000, "deadline": None, "ended_at": None},
         {"_stream": "cve_scans", **ORDINARY_FINDING.scan},
+        {"_stream": "cve_scans", **PATCH_REPEAT.scan},
     ]  # fmt: skip
     # The truth is set apart, so nobody takes it for part of the finding.
     assert log.getvalue().splitlines() == [
-        "[08:00:05] FINDING         SCAN-000001   9.4  checkout           CVE-2026-41234  "
+        "[08:00:05] FINDING         SCAN-000001   9.4  checkout           CVE-2026-40007  "
         "urllib3 1.26.4 -> 1.26.18  [truth: PATCH]",
-        "[08:00:07] FINDING         SCAN-000002   5.1  storefront-legacy  CVE-2026-40311  "
+        "[08:00:07] FINDING         SCAN-000002   5.1  storefront-legacy  CVE-2026-40012  "
         "express 4.17.1 -> 4.19.2  [truth: not critical]",
+        "[08:04:07] FINDING         SCAN-000063   9.4  checkout           CVE-2026-40007  "
+        "urllib3 1.26.4 -> 1.26.18  [truth: PATCH]  repeat of SCAN-000001",
     ]
 
 
@@ -505,12 +512,20 @@ def _ddl_columns(table):
 
 
 def test_a_live_or_dry_run_tick_sends_its_findings_to_the_sink_with_the_ddls_columns():
-    sent = _ticks(None, seconds=240)
+    sent = _ticks(None, seconds=600)
     scans = [r for r in sent if r.get("_stream") == "cve_scans"]
     keys = _answer_keys(sent, "CRITICAL_FINDING")
     assert len(scans) >= 3 and keys
-    # Only the critical findings have one (D-076), each right after its scan.
-    assert [r["finding_id"] for r in scans if r["cvss_score"] >= 9.0] == [r["trace_id"] for r in keys]
+    # A finding's first report is the first record of its (repository, cve_id, package); the
+    # rest are re-reports (D-088).
+    seen, firsts = set(), []
+    for r in scans:
+        if (key := (r["repository"], r["cve_id"], r["package"])) not in seen:
+            seen.add(key)
+            firsts.append(r)
+    assert any(r["cvss_score"] >= 9.0 for r in scans if r not in firsts)  # a critical re-report
+    # Only the critical findings' first reports have one (D-076), each right after its scan.
+    assert [r["finding_id"] for r in firsts if r["cvss_score"] >= 9.0] == [r["trace_id"] for r in keys]
     assert all(sent[sent.index(r) - 1]["finding_id"] == r["trace_id"] for r in keys)
     for stream, records in (("cve_scans", scans), ("answer_key", keys)):
         assert all([k for k in r if k != "_stream"] == _ddl_columns(stream) for r in records), stream
@@ -525,31 +540,42 @@ def test_findings_come_with_or_without_show_records_and_print_nothing_more():
 
 
 FINDING_LINE = re.compile(
-    r"\[(\d\d:\d\d)\] FINDING {9}SCAN-\d{6} +(\d{1,2}\.\d)  "
+    r"\[(\d\d:\d\d)\] FINDING {9}(SCAN-\d{6}) +(\d{1,2}\.\d)  "
     r"(?:web-gateway|checkout|payments|ci-tools|storefront-legacy) *  CVE-2026-4\d{4}  "
-    r"\S+ \S+ -> \S+  \[truth: (PATCH|DISMISS|not critical)\]"
+    r"\S+ \S+ -> \S+  \[truth: (PATCH|DISMISS|not critical)\](?:  repeat of (SCAN-\d{6}))?"
 )
 
 
-def test_simulate_prints_every_finding_from_the_first_minute():
+def test_simulate_prints_every_report_from_the_first_minute():
     lines = _simulate(seed=1, minutes=15).splitlines()
     drawn = [ln for ln in lines if " FINDING " in ln]
     assert all(FINDING_LINE.fullmatch(ln) for ln in drawn), [ln for ln in drawn if not FINDING_LINE.fullmatch(ln)]
     assert _clock(drawn[0]) < 60
-    assert 40 <= len(drawn) <= 80  # about 4 a minute
+    new = {}
     for ln in drawn:
-        _, score, truth = FINDING_LINE.fullmatch(ln).groups()
+        _, report, score, truth, repeat_of = FINDING_LINE.fullmatch(ln).groups()
         assert (float(score) >= 9.0) == (truth != "not critical"), ln
+        if repeat_of is None:
+            new[report] = ln
+            continue
+        # word for word but for the id and the time, 2 to 10 minutes after the first report
+        first = new[repeat_of]
+        assert ln.split(report, 1)[1].split("  repeat of ")[0] == first.split(repeat_of, 1)[1], ln
+        assert 120 <= _clock(ln) - _clock(first) <= 600, ln
+    assert 40 <= len(new) <= 80  # about 4 new findings a minute
+    assert len(drawn) - len(new) > 40  # and their re-reports
 
 
-def test_simulate_ends_with_the_findings_by_expected_action():
+def test_simulate_ends_with_the_new_findings_by_expected_action_and_the_re_reports():
     lines = _simulate(seed=3, minutes=60).splitlines()
-    truths = Counter(FINDING_LINE.fullmatch(ln).group(3) for ln in lines if " FINDING " in ln)
+    drawn = [FINDING_LINE.fullmatch(ln).groups() for ln in lines if " FINDING " in ln]
+    truths = Counter(truth for *_, truth, repeat_of in drawn if repeat_of is None)
     n = sum(truths.values())
     critical = truths["PATCH"] + truths["DISMISS"]
-    assert lines[-2:] == [
-        f"# findings: {n} in 60 min, {n / 60:.1f} a minute",
+    assert lines[-3:] == [
+        f"# findings: {n} new in 60 min, {n / 60:.1f} a minute",
         f"#   critical: {critical} (PATCH {truths['PATCH']}, DISMISS {truths['DISMISS']}), "
         f"not critical: {truths['not critical']}",
+        f"#   re-reports: {len(drawn) - n}, so {len(drawn)} reports, {len(drawn) / 60:.1f} a minute",
     ]
-    assert min(truths.values()) > 0
+    assert min(truths.values()) > 0 and len(drawn) > 2 * n

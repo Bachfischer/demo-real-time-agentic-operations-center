@@ -130,8 +130,8 @@ def test_the_ticket_cve_and_answer_key_source_tables_are_checked_too():
 
 def test_the_ticket_and_cve_output_tables_are_checked_too():
     # D-068: lab 5.1 fills p1_tickets and lab 5.2 ticket_triage; D-073: lab 5.3 fills
-    # ticket_decisions; D-070: lab 6.1 fills critical_cves and lab 6.4 patch_decisions.
-    # Terraform creates all five.
+    # ticket_decisions; D-070 and D-088: lab 6.1 fills cve_findings and critical_cves and lab 6.4
+    # patch_decisions. Terraform creates all six.
     assert provision.OUTPUT_TABLES == (
         "service_error_rate",
         "service_health",
@@ -139,6 +139,7 @@ def test_the_ticket_and_cve_output_tables_are_checked_too():
         "p1_tickets",
         "ticket_triage",
         "ticket_decisions",
+        "cve_findings",
         "critical_cves",
         "patch_decisions",
     )
@@ -149,7 +150,7 @@ def test_the_progress_table_is_checked_too():
     # INSERT that fills it, so a missing one means the apply never finished.
     assert provision.PROGRESS_TABLE == "progress"
     assert provision.PLATFORM_TABLES == (*provision.SOURCE_TABLES, *provision.OUTPUT_TABLES, "progress")
-    assert len(provision.PLATFORM_TABLES) == 14
+    assert len(provision.PLATFORM_TABLES) == 15
 
 
 def test_a_missing_ticket_output_table_names_the_platform_team(monkeypatch, capsys, card_path):

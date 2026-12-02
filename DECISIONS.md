@@ -5783,3 +5783,52 @@ names: the API needs one to poll a statement, and each call makes a new one.
 `modules/workshop_stack/outputs.tf` (a comment), `per-developer/README.md` (the statements'
 names, "If the apply stops", "Updating stacks you built earlier"),
 `tests/test_platform_team_sync.py`. Supersedes D-077.
+
+### D-088 · DECISION · Scanners re-report, and lab 6.1 deduplicates before the critical filter
+**What.** A real scanner re-reports every finding on every scan; ops-sim never did, so the code
+security use case never showed what a repeat costs: one more model call, and for a `PATCH` a
+second patch of the same package. The user asked on 2026-12-02 for a deduplication step before
+the agent call, with the simulator reporting the same repository and CVE more than once. Spec:
+`.scratch/cve-dedup/spec.md`.
+**Options.** Decided with the user in a grilling session on 2026-12-02 (five rounds). The
+branches that mattered:
+- The dedup key: `cve_id` alone, or `(repository, cve_id, package)`. → The three. One CVE has a
+  different right answer per repository (`PATCH` in payments, `DISMISS` in web-gateway).
+- Today's independent draws, or one truth per finding. → One truth: a re-report repeats its
+  first report word for word but for a new `finding_id` and `event_time`, else a keep-first
+  dedup could drop a report whose answer differs.
+- How re-reports are scheduled: a random earlier finding at any time, periodic scans in bursts,
+  or 1 to 3 re-reports within 2 to 10 minutes. → The last; ordinary findings too.
+- Running out of findings (about 30 critical ones with fixed truths, gone in under 30 minutes):
+  a bigger catalogue, accept it, or mint CVE ids. → Minted `CVE-2026-4xxxx` ids on the existing
+  package profiles, half of new findings reusing a recent CVE in another repository.
+- Where the dedup runs: inside 6.1's one INSERT after the filter, or its own statement over
+  every report first. → Its own statement, first, into a new `cve_findings`, both in 6.1's file
+  (as 6.2's pair), no renumbering.
+- The SQL: `ROW_NUMBER() … ORDER BY event_time ASC = 1`, a window dedup, or the `DEDUPLICATE`
+  function. → `ROW_NUMBER`: on Confluent Cloud a keep-first dedup on a time attribute is
+  append-only; processing time does not exist there; a window dedup only dedups within a window.
+  Its cost is a wait for the watermark, about 10 s.
+- The wall: mark repeats and duplicates, or leave it. → Leave it; the spec records the marking
+  as a later option.
+**Choice.**
+- ops-sim: new findings as today (about 4 a minute, 30 % critical, half `PATCH`), each
+  re-reported 1 to 3 times 2 to 10 minutes later, about 12 reports a minute; minted CVE ids from
+  a counter starting at 40000 that skips the 12 catalogue ids and is kept in the state file;
+  `answer_key` only for a critical finding's first report; the console marks repeats.
+- Lab 6.1, renamed `6.1_cve_findings_and_critical_cves.sql`: `INSERT INTO cve_findings` keeps the
+  first report of each `(repository, cve_id, package)` from `cve_scans`, no state time-to-live;
+  `INSERT INTO critical_cves` filters `cvss_score >= 9.0` from `cve_findings`. Terraform creates
+  `cve_findings` (`sql/code-security/sink_cve_findings.sql`) and copies both INSERTs; `uv run
+  reset --use-case code-security` covers both.
+- `finding_id` now identifies a report; the column keeps its name.
+**Why.** Each finding costs one agent call and at most one patch, and a team that skips the
+dedup sees the cost: a `PATCH` on a repeat matches no `answer_key` record, so the score already
+counts it a false alarm.
+**Not checked live.** The insert-only plan, the watermark wait, and whether the `critical_cves`
+Kafka timestamp makes the wait show on the wall or eat into its 60 s give-up: issue 12 of
+`.scratch/code-security-incidents/`.
+**Impact.** `opsgen/findings.py`, `opsgen/finding_templates.py`, `opsgen/state.py`,
+`opsgen/sinks.py`, `opsgen/driver.py` and their tests; lab 6.1, `sink_cve_findings.sql`,
+`sink_critical_cves.sql`'s header, `statements.tf` and its tests, `scripts/reset.py`,
+`docs/data-flow.md` and the SQL tests. Amends D-070 (what a finding is, the generator, lab 6.1).

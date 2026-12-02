@@ -17,7 +17,7 @@ from typing import NamedTuple
 from opsgen.deployments import DeploymentState, highest
 from opsgen.distributions import binomial, mean_latency_ms, poisson
 from opsgen.engine import Config, Decision, Engine, Event
-from opsgen.findings import FIRST_NUMBER, NewFinding, ScanClock
+from opsgen.findings import FIRST_CVE_NUMBER, FIRST_NUMBER, NewFinding, ScanClock
 from opsgen.services import METRIC_SERVICES
 from opsgen.tickets import SOURCES, NewTicket, TicketClock
 
@@ -37,7 +37,8 @@ class Tick(NamedTuple):
     deployments: list[dict]  # service_deployments records: version changes and the 5 s re-emit
     events: list[Event]  # incident starts and ends, and deploys
     tickets: list[NewTicket]  # each a support_tickets record, and an answer_key record if truly HIGH
-    findings: list[NewFinding]  # each a cve_scans record (D-070), and an answer_key record if critical
+    findings: list[NewFinding]  # each a cve_scans record (D-070, D-088), and an answer_key record if a
+    # critical finding's first report
 
 
 class Simulation:
@@ -97,11 +98,13 @@ class Simulation:
             next_numbers={s.code: int(saved_numbers.get(s.code, s.first_number)) for s in SOURCES},
             on=not self.config.no_incidents,
         )
-        # The scan clock likewise (D-070): its own rng, off with --no-incidents, and one id
-        # counter that continues across restarts; a state file from before D-070 starts it at 1.
+        # The scan clock likewise (D-070): its own rng, off with --no-incidents, and its id
+        # counter and minted CVE counter continue across restarts (D-088); a state file from
+        # before D-070 starts the first at 1, one from before D-088 the second at 40000.
         self.scan_clock = ScanClock(
             rng=random.Random(None if seed is None else seed + 4),
             next_number=int((initial_state or {}).get("next_finding_number", FIRST_NUMBER)),
+            next_cve_number=int((initial_state or {}).get("next_cve_number", FIRST_CVE_NUMBER)),
             on=not self.config.no_incidents,
         )
         # Continue incident numbering across restarts: ops-wall pairs each incident's start
@@ -168,9 +171,9 @@ class Simulation:
 
     def tick(self, now: float, decisions: Iterable[Decision] = ()) -> Tick:
         """Advance one tick. Each of the `Tick`'s tickets is its `support_tickets` record and
-        its truth, and each of its findings its `cve_scans` record and its truth, all stamped
-        with the tick; a truly HIGH ticket and a critical finding also carry their
-        `answer_key` record (D-076).
+        its truth, and each of its findings a `cve_scans` record, a first report or a re-report
+        (D-088), and its truth, all stamped with the tick; a truly HIGH ticket and a critical
+        finding's first report also carry their `answer_key` record (D-076).
 
         `decisions` are the agent decisions read since the last tick. They are applied first
         (D-065), so a decision that resolves an incident ends it on this tick: this tick's
@@ -198,7 +201,8 @@ class Simulation:
     def state_snapshot(self) -> dict:
         """The persistable state: each metric service's deployment (versions, the highest
         version it has run, deployed_at), the last incident number used, the next ticket
-        number of each source (D-068) and the next finding number (D-070)."""
+        number of each source (D-068), the next finding number (D-070) and the next minted CVE
+        number (D-088)."""
         return {
             "services": {
                 name: {
@@ -213,4 +217,5 @@ class Simulation:
             "incident_counter": self.engine.incident_counter,
             "next_ticket_numbers": dict(self.ticket_clock.next_numbers),
             "next_finding_number": self.scan_clock.next_number,
+            "next_cve_number": self.scan_clock.next_cve_number,
         }

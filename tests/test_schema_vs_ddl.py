@@ -15,9 +15,9 @@ support_tickets' options, checked here too.
 The two ticket output tables (D-068) have no .avsc (Flink writes them), but they copy
 support_tickets' columns and options, so their DDL is checked against it here too, and so is
 lab 5.3's ticket_decisions (D-073), which carries the ticket's identifiers and the
-responder's decision. So do section 6's two (D-070): critical_cves copies cve_scans, and
-patch_decisions carries the finding, the security agent's decision and the patch agent's
-answer.
+responder's decision. So do section 6's three (D-070): cve_findings (D-088) and critical_cves
+copy cve_scans, and patch_decisions carries the finding, the security agent's decision and the
+patch agent's answer.
 
 The three decisions tables are upsert tables keyed by their leading columns (D-076). Their
 DDL is the append table's with exactly the key added: the primary key, the bucket distributed
@@ -347,6 +347,15 @@ def test_ticket_decisions_carries_the_ticket_then_the_decision():
     assert lines and all(" COMMENT '" in ln and ln.count("'") == 2 for ln in lines)
 
 
+def test_cve_findings_is_the_finding_as_it_came_in():
+    # Lab 6.1's deduplication copies each finding's first report out of cve_scans, column for
+    # column (D-088); every score, critical or not.
+    sql = (ROOT / "sql/code-security/sink_cve_findings.sql").read_text()
+    assert list(_ddl_columns(sql).items()) == FINDING_COLUMNS
+    assert list(_ddl_columns(sql).items()) == list(_ddl_columns(_sql("source_cve_scans.sql")).items())
+    assert _not_null_columns(sql) == []
+
+
 def test_critical_cves_is_the_finding_as_it_came_in():
     sql = (ROOT / "sql/code-security/sink_critical_cves.sql").read_text()
     assert list(_ddl_columns(sql).items()) == FINDING_COLUMNS
@@ -390,7 +399,7 @@ def test_the_decision_and_the_patch_status_name_their_three_values(column, value
         assert value in line, value
 
 
-@pytest.mark.parametrize("table", ["critical_cves", "patch_decisions"])
+@pytest.mark.parametrize("table", ["cve_findings", "critical_cves", "patch_decisions"])
 def test_the_cve_output_tables_take_support_tickets_options(table):
     # The WITH block of p1_tickets, which is support_tickets': append-only, read-uncommitted
     # so the security agent never waits about a minute for a commit (D-063), delete cleanup,
@@ -403,7 +412,7 @@ def test_the_cve_output_tables_take_support_tickets_options(table):
     assert _without_the_key(tail(f"sink_{table}.sql"), table) == tail("sink_p1_tickets.sql")
 
 
-@pytest.mark.parametrize("table", ["critical_cves", "patch_decisions"])
+@pytest.mark.parametrize("table", ["cve_findings", "critical_cves", "patch_decisions"])
 def test_every_cve_output_column_has_a_comment_without_an_apostrophe(table):
     sql = _sql(f"sink_{table}.sql")
     body = sql[sql.index("CREATE TABLE") :]
