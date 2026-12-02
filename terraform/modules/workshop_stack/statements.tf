@@ -16,16 +16,10 @@
 # (D-085).
 # Each statement is signed with the Global key and runs as that key's owner (principal_id).
 #
-# Each statement has a fixed name (D-077): its resource name with hyphens, such as
-# create-service-metrics-table or insert-progress. The Console, `confluent flink statement
-# list` and `uv run reset` then say what a statement is, instead of a generated tf-<id>. A name
-# is unique within an environment, and each stack has its own environment. Two consequences:
-# - The provider can't rename a statement: a changed name fails in place, so apply with
-#   `-replace`.
-# - A name can't be taken twice. When the provider's double POST answers 409 ("already
-#   exists"), the statement the first POST created holds the name, outside the state. A re-run
-#   doesn't clear that, as it did with generated names. Delete that statement (README, "If the
-#   apply stops"), then apply again.
+# No statement sets statement_name (D-087, reversing D-077): the provider generates a fresh
+# tf-<id> for each one. With fixed names, a statement an earlier attempt left behind (the
+# provider's double POST, a failed statement, a replace) kept its name outside the state, and
+# the re-run failed with 409 "already exists" until someone deleted it by hand.
 #
 # The DDL is all IF NOT EXISTS, so re-running apply is a no-op for anything already
 # there (e.g. after terminal statements are auto-deleted at 30 days). The same property
@@ -47,7 +41,6 @@
 # for the setup check's INSERT, through the twelve empty statements before it.
 
 resource "confluent_flink_statement" "create_service_metrics_table" {
-  statement_name = "create-service-metrics-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -89,7 +82,6 @@ resource "confluent_flink_statement" "create_service_metrics_table" {
 }
 
 resource "confluent_flink_statement" "create_service_deployments_table" {
-  statement_name = "create-service-deployments-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -135,7 +127,6 @@ resource "confluent_flink_statement" "create_service_deployments_table" {
 }
 
 resource "confluent_flink_statement" "create_answer_key_table" {
-  statement_name = "create-answer-key-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -181,7 +172,6 @@ resource "confluent_flink_statement" "create_answer_key_table" {
 }
 
 resource "confluent_flink_statement" "create_support_tickets_table" {
-  statement_name = "create-support-tickets-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -225,7 +215,6 @@ resource "confluent_flink_statement" "create_support_tickets_table" {
 }
 
 resource "confluent_flink_statement" "create_cve_scans_table" {
-  statement_name = "create-cve-scans-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -271,7 +260,6 @@ resource "confluent_flink_statement" "create_cve_scans_table" {
 }
 
 resource "confluent_flink_statement" "create_service_error_rate_table" {
-  statement_name = "create-service-error-rate-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -318,7 +306,6 @@ resource "confluent_flink_statement" "create_service_error_rate_table" {
 }
 
 resource "confluent_flink_statement" "create_service_health_table" {
-  statement_name = "create-service-health-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -372,7 +359,6 @@ resource "confluent_flink_statement" "create_service_health_table" {
 }
 
 resource "confluent_flink_statement" "create_remediation_decisions_table" {
-  statement_name = "create-remediation-decisions-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -417,7 +403,6 @@ resource "confluent_flink_statement" "create_remediation_decisions_table" {
 }
 
 resource "confluent_flink_statement" "create_p1_tickets_table" {
-  statement_name = "create-p1-tickets-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -461,7 +446,6 @@ resource "confluent_flink_statement" "create_p1_tickets_table" {
 }
 
 resource "confluent_flink_statement" "create_ticket_triage_table" {
-  statement_name = "create-ticket-triage-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -508,7 +492,6 @@ resource "confluent_flink_statement" "create_ticket_triage_table" {
 }
 
 resource "confluent_flink_statement" "create_ticket_decisions_table" {
-  statement_name = "create-ticket-decisions-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -554,7 +537,6 @@ resource "confluent_flink_statement" "create_ticket_decisions_table" {
 }
 
 resource "confluent_flink_statement" "create_critical_cves_table" {
-  statement_name = "create-critical-cves-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -600,7 +582,6 @@ resource "confluent_flink_statement" "create_critical_cves_table" {
 }
 
 resource "confluent_flink_statement" "create_patch_decisions_table" {
-  statement_name = "create-patch-decisions-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -677,7 +658,6 @@ resource "confluent_rtce_topic" "patch_decisions" {
 # below. It comes after the eight output tables, since its INSERT reads answer_key and the three
 # decision tables, and before the model, so the tables stay together.
 resource "confluent_flink_statement" "create_progress_table" {
-  statement_name = "create-progress-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -731,7 +711,6 @@ locals {
 }
 
 resource "confluent_flink_statement" "llm_textgen_model" {
-  statement_name = "llm-textgen-model"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -767,7 +746,6 @@ resource "confluent_flink_statement" "llm_textgen_model" {
 # other running statement, and a plain apply starts it again, as it does the labs' INSERTs
 # (D-071), so it needs no -replace. Not checked live.
 resource "confluent_flink_statement" "insert_progress" {
-  statement_name = "insert-progress"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -879,7 +857,6 @@ resource "confluent_flink_statement" "insert_progress" {
 # Infinite retention, because the INSERT below writes its record once, at apply time. The table
 # is copied like the other tables, with whitespace normalized (tests/test_platform_team_sync.py).
 resource "confluent_flink_statement" "create_hackathon_ready_table" {
-  statement_name = "create-hackathon-ready-table"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -921,7 +898,6 @@ resource "confluent_flink_statement" "create_hackathon_ready_table" {
 # show the latest. `uv run reset` and `uv run reset-all` never touch it: they match neither this
 # statement nor the topic. The labs' statements come after it.
 resource "confluent_flink_statement" "insert_hackathon_ready" {
-  statement_name = "insert-hackathon-ready"
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
   compute_pool { id = confluent_flink_compute_pool.main.id }
@@ -973,7 +949,6 @@ resource "confluent_flink_statement" "insert_hackathon_ready" {
 resource "confluent_flink_statement" "insert_service_error_rate" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "insert-service-error-rate"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1050,7 +1025,6 @@ resource "confluent_flink_statement" "insert_service_error_rate" {
 resource "confluent_flink_statement" "insert_service_health" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "insert-service-health"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1160,7 +1134,6 @@ resource "confluent_flink_statement" "insert_service_health" {
 resource "confluent_flink_statement" "create_release_agent" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "create-release-agent"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1219,7 +1192,6 @@ resource "confluent_flink_statement" "create_release_agent" {
 resource "confluent_flink_statement" "create_health_agent" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "create-health-agent"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1290,7 +1262,6 @@ resource "confluent_flink_statement" "create_health_agent" {
 resource "confluent_flink_statement" "insert_release_agent" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "insert-release-agent"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1352,7 +1323,6 @@ resource "confluent_flink_statement" "insert_release_agent" {
 resource "confluent_flink_statement" "insert_health_agent" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "insert-health-agent"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1435,7 +1405,6 @@ resource "confluent_flink_statement" "insert_health_agent" {
 resource "confluent_flink_statement" "insert_p1_tickets" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "insert-p1-tickets"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1466,7 +1435,6 @@ resource "confluent_flink_statement" "insert_p1_tickets" {
 resource "confluent_flink_statement" "create_ticket_classifier" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "create-ticket-classifier"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1541,7 +1509,6 @@ resource "confluent_flink_statement" "create_ticket_classifier" {
 resource "confluent_flink_statement" "insert_ticket_classifier" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "insert-ticket-classifier"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1593,7 +1560,6 @@ resource "confluent_flink_statement" "insert_ticket_classifier" {
 resource "confluent_flink_statement" "create_ticket_responder" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "create-ticket-responder"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1674,7 +1640,6 @@ resource "confluent_flink_statement" "create_ticket_responder" {
 resource "confluent_flink_statement" "insert_ticket_responder" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "insert-ticket-responder"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1731,7 +1696,6 @@ resource "confluent_flink_statement" "insert_ticket_responder" {
 resource "confluent_flink_statement" "insert_critical_cves" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "insert-critical-cves"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1770,7 +1734,6 @@ resource "confluent_flink_statement" "insert_critical_cves" {
 resource "confluent_flink_statement" "create_patch_agent_connection" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "create-patch-agent-connection"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1821,7 +1784,6 @@ resource "confluent_flink_statement" "create_patch_agent_connection" {
 resource "confluent_flink_statement" "create_patch_agent_tool" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "create-patch-agent-tool"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1856,7 +1818,6 @@ resource "confluent_flink_statement" "create_patch_agent_tool" {
 resource "confluent_flink_statement" "create_security_agent" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "create-security-agent"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }
@@ -1957,7 +1918,6 @@ resource "confluent_flink_statement" "create_security_agent" {
 resource "confluent_flink_statement" "insert_security_agent" {
   count = var.deploy_labs ? 1 : 0
 
-  statement_name = "insert-security-agent"
 
   organization { id = data.confluent_organization.main.id }
   environment { id = var.environment_id }

@@ -338,19 +338,11 @@ def test_model_statement_present():
     assert "driver_race_history" not in text  # dropped in this workshop (D-012)
 
 
-# Confluent Cloud's rule for a statement name: lowercase letters, digits and hyphens, starting
-# and ending with a letter or digit, at most 100 characters.
-_STATEMENT_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$")
-
-
-def test_each_statement_is_named_after_its_resource():
-    """D-077: every statement has a fixed name, its resource name with hyphens, so the Console,
-    the CLI and `uv run reset` say what it is instead of a generated tf-<id>."""
-    names = {}
-    for resource, body in _resource_bodies().items():
-        found = re.findall(r'^  statement_name += "([^"]*)"$', body, re.MULTILINE)
-        assert found == [resource.replace("_", "-")], resource
-        assert _STATEMENT_NAME.match(found[0]), found[0]
-        names[resource] = found[0]
-    assert len(names) == 34
-    assert len(set(names.values())) == len(names)
+def test_no_statement_sets_a_name():
+    """D-087: no statement sets statement_name, so the provider generates a fresh tf-<id> each
+    time. A fixed name stays taken by a statement an earlier attempt left outside the state,
+    and the re-run fails with 409 "already exists"."""
+    bodies = _resource_bodies()
+    assert len(bodies) == 34
+    for resource, body in bodies.items():
+        assert "statement_name" not in body, resource

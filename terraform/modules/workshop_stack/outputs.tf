@@ -37,9 +37,10 @@ locals {
 }
 
 # A test can't reach resources inside a module, so the roots' tests read the
-# statements' catalog, pool, principal and SQL from here. The name is the statement's fixed one
-# (D-077), as listed in the Console. The progress INSERT (D-076) and the setup check's table and
-# INSERT are listed always, the labs' statements only when deploy_labs is on (D-069).
+# statements' catalog, pool, principal and SQL from here. The name is the one the provider
+# generated (D-087), as listed in the Console. The progress INSERT (D-076) and the setup
+# check's table and INSERT are listed always, the labs' statements only when deploy_labs is on
+# (D-069).
 output "flink_statements" {
   value = {
     for key, s in merge({

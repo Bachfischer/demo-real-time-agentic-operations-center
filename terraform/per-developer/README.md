@@ -210,8 +210,7 @@ confluent flink statement list --environment <env-id> --cloud aws --region <regi
 ```
 
 Of the sixteen statements, fifteen should be `COMPLETED` and the progress `INSERT` `RUNNING`.
-Each is named after its Terraform resource, with hyphens: `create-service-metrics-table`, …,
-`llm-textgen-model`, `insert-progress` (D-077).
+Their names are generated `tf-…` ids (D-087): tell them apart by their SQL.
 
 ### If the apply stops
 
@@ -219,18 +218,14 @@ On a statement that failed with "technical difficulties on our end", re-run the 
 `plan -out` / `apply` / `rm` commands. It is transient, and the statements are `IF NOT
 EXISTS`, so a second run only adds what's missing.
 
-On `Statement with name "<name>" already exists`, a re-run alone doesn't help. Statement names
-are fixed (D-077), and the statement an earlier attempt created holds the name, but the apply
-never recorded it. This is the provider's double POST, or a re-run after a failed statement.
-Delete that statement, then re-run the commands:
+A re-run also gets past `Statement with name "tf-…" already exists` (the provider's double
+POST): no statement sets a name (D-087), so the re-run sends a fresh one. The statement the
+failed attempt created stays behind, outside the state. A `COMPLETED` one is harmless; if it is
+a `RUNNING` `INSERT`, delete it so only one copy writes:
 
 ```sh
 confluent flink statement delete <name> --environment <env-id> --cloud aws --region <region>
 ```
-
-Deleting a `CREATE` statement leaves its table, model or agent in place, and the re-run's `IF
-NOT EXISTS` is then a no-op. Deleting the progress `INSERT` means the re-run starts it again
-from the earliest offset.
 
 ### Updating stacks you built earlier
 
@@ -295,29 +290,14 @@ down. Not checked live: whether `patch_decisions`' Real-Time Context Engine topi
 table being dropped and created again. If it doesn't, add
 `-replace='module.developer["<email>"].module.workshop_stack.confluent_rtce_topic.patch_decisions'` to the plan.
 
-The statements got fixed names in place of the generated `tf-…` ones (D-077). The provider can't
-rename a statement, so on a stack applied before that, the plan shows every statement's
-`statement_name` changing in place, and the apply fails on the first one. Replace them all
-once instead:
-
-```sh
-terraform state list | grep '\.confluent_flink_statement\.' | sed 's/^/-replace=/' \
-  | tr '\n' '\0' | xargs -0 terraform plan -out=terraform.tfplan
-terraform apply terraform.tfplan
-rm terraform.tfplan
-```
-
-`xargs -0` passes each address as it is, quotes and brackets included. Every replaced statement
-is `IF NOT EXISTS` or an `INSERT`: the tables and the model stay, and the progress `INSERT`
-starts again from the earliest offset. In a demo stack ([`../demo/`](../demo/README.md)), run `uv
-run reset` first: it drops the agents, the tool and the connection, whose `CREATE` statements
-would otherwise fail. Not checked live.
+The statements no longer set a name (D-087). `statement_name` is computed, so on a stack
+applied while they did, the plan shows no change: each statement keeps its old name until it is
+next created, and then gets a generated one.
 
 The cluster, the pool, the pause, the statements and the RTCE topic moved from
 `modules/developer` into `modules/workshop_stack` (D-079), with no `moved` blocks. On a stack
 applied before that, the plan destroys those 20 resources (36 in a demo stack) and creates
-them again under `module.developer["<email>"].module.workshop_stack.…`. Statement names are
-fixed (D-077), so a new statement can fail with 409 if it starts before the old one is deleted.
+them again under `module.developer["<email>"].module.workshop_stack.…`.
 **Destroy and apply again rather than applying over the stack.** The developer then runs `uv
 run destroy` and `uv run deploy` again. Not checked live.
 

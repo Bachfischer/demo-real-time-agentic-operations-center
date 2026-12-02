@@ -5213,6 +5213,8 @@ holds one set of the 16 platform names, plus `create-patch-agent-connection` wit
 `patch_agent_url` and no other lab statement, and the names still can't collide. The statements live in `platform-team/modules/workshop_stack/statements.tf`, and every
 address gains `.module.workshop_stack`. `uv run reset --use-case` matches SQL too, never names.
 
+**Superseded by D-087.** The statements set no name again.
+
 ### D-078 · DECISION · The ops wall's rows show their record as JSON beside their table; a chart's hot mark dims the rest
 **What.** How the ops wall's tooltips work on the list rows and the metric charts, from the design
 in `inspiration/tooltip/` (a copy of `opswall.js` and `opswall.css` with these two features added).
@@ -5759,3 +5761,25 @@ the shared code beside them.
 **Impact.** The moves above; links and comments to the old paths in `shared-env/`, `demo/`,
 `scripts/preprovisioned/lookup.py`, `tests/test_preprovisioned_lookup.py` and the headers of five
 `sql/` files. Amends D-079 and D-084 (their paths).
+
+### D-087 · DECISION · Terraform's statements set no name again
+**What.** The fixed names of D-077 sometimes blocked re-applying the stack: a statement an
+earlier attempt left outside the state (the provider's double POST, a failed statement, one
+still being deleted) kept its name, and the re-run failed with 409 "already exists" until
+someone deleted it by hand. The user asked on 2026-12-01 for the statements to have no name.
+**Choice.** No `confluent_flink_statement` sets `statement_name`; the provider generates a
+`tf-…` name for each. `tests/test_platform_team_sync.py` (`test_no_statement_sets_a_name`)
+checks that none of the 34 does. The Python REST client (`scripts/common/flink.py`) keeps its
+names: the API needs one to poll a statement, and each call makes a new one.
+**Consequences.**
+- A re-run after a 409 sends a fresh name and goes through. The statement the failed attempt
+  created stays beside it; a `RUNNING` INSERT among those has to be deleted.
+- The Console and `confluent flink statement list` show `tf-…` ids again; tell statements
+  apart by their SQL. `uv run reset` matches SQL, never names (D-071), so it is unaffected.
+- `statement_name` is optional and computed, so a stack applied with the fixed names plans no
+  change: each statement keeps its name until it is next created.
+**Not checked live.** A re-run after a 409, and the no-change plan on a named stack.
+**Impact.** `modules/workshop_stack/statements.tf` (34 `statement_name`s and the header),
+`modules/workshop_stack/outputs.tf` (a comment), `per-developer/README.md` (the statements'
+names, "If the apply stops", "Updating stacks you built earlier"),
+`tests/test_platform_team_sync.py`. Supersedes D-077.
