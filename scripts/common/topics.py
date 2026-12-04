@@ -17,6 +17,7 @@ from __future__ import annotations
 import time
 import uuid
 
+from scripts.common.tls import tls_conf
 from scripts.common.topic_reader import decode_key, schema_registry
 
 # The five topics the generator writes to (checkout's tickets since D-068, the scanner's
@@ -80,6 +81,7 @@ def _kafka_config(card: dict) -> dict:
         "sasl.mechanisms": "PLAIN",
         "sasl.username": card["AIOPS_KAFKA_API_KEY"],
         "sasl.password": card["AIOPS_KAFKA_API_SECRET"],
+        **tls_conf(),
     }
 
 

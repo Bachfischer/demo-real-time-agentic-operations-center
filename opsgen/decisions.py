@@ -37,6 +37,7 @@ from confluent_kafka.schema_registry.avro import AvroDeserializer
 from confluent_kafka.serialization import MessageField, SerializationContext
 
 from opsgen.engine import Decision
+from scripts.common.tls import tls_conf
 from scripts.common.topic_reader import epoch_seconds
 
 DECISIONS_TOPIC = "remediation_decisions"
@@ -72,6 +73,7 @@ def _build_consumer(card: dict[str, str]) -> Consumer:
         "sasl.mechanisms": "PLAIN",
         "sasl.username": _need(card, "AIOPS_KAFKA_API_KEY"),
         "sasl.password": _need(card, "AIOPS_KAFKA_API_SECRET"),
+        **tls_conf(),
         "group.id": f"ops-sim-decisions-{uuid.uuid4().hex[:8]}",
         "enable.auto.commit": False,
         "auto.offset.reset": "latest",  # the assignment sets the offset anyway
@@ -84,6 +86,7 @@ def _schema_registry(card: dict[str, str]) -> SchemaRegistryClient:
     return SchemaRegistryClient({
         "url": _need(card, "AIOPS_SCHEMA_REGISTRY_URL"),
         "basic.auth.user.info": f"{_need(card, 'AIOPS_SR_API_KEY')}:{_need(card, 'AIOPS_SR_API_SECRET')}",
+        **tls_conf(),
     })  # fmt: skip
 
 
